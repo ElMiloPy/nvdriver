@@ -1670,6 +1670,22 @@ mod tests {
         );
         assert_eq!(&line[..len], b"rc=-5 addr=0x1000 hex=0xAB");
     }
+
+    #[test]
+    fn sr_meta_write_le_bytes_encodes_wire_fields() {
+        let mut meta = GspSrMeta::new(0x1234_5678_9abc_def0, 0x0caa_0000);
+        meta.flags = 1;
+        let mut buf = [0xffu8; GSP_FW_SR_META_BYTES];
+        assert!(meta.write_le_bytes(&mut buf[..255]).is_none());
+        assert_eq!(meta.write_le_bytes(&mut buf), Some(GSP_FW_SR_META_BYTES));
+        assert_eq!(&buf[0x00..0x08], &GSP_FW_SR_META_MAGIC.to_le_bytes());
+        assert_eq!(&buf[0x08..0x10], &GSP_FW_SR_META_REVISION.to_le_bytes());
+        assert_eq!(&buf[0x10..0x18], &0x1234_5678_9abc_def0u64.to_le_bytes());
+        assert_eq!(&buf[0x18..0x20], &0x0caa_0000u64.to_le_bytes());
+        assert_eq!(&buf[0xa0..0xa4], &1u32.to_le_bytes());
+        assert!(buf[0x20..0xa0].iter().all(|&b| b == 0));
+        assert!(buf[0xa4..256].iter().all(|&b| b == 0));
+    }
 }
 
 /// Exact 580.178.04 `nv_firmware_chip_family_t` enum from `common/inc/nv-firmware.h`.
@@ -2465,6 +2481,7 @@ pub fn format_libos_record(fmt: &[u8], args: &[u64], out: &mut [u8]) -> usize {
 /// restores the existing WPR2 image instead of cold-booting GSP-RM.
 pub const GSP_FW_SR_META_MAGIC: u64 = 0x8a3b_b9e6_c6c3_9d93;
 pub const GSP_FW_SR_META_REVISION: u64 = 2;
+pub const GSP_FW_SR_META_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GspSrMeta {
@@ -2501,5 +2518,30 @@ impl GspSrMeta {
         out[16..24].copy_from_slice(&self.sysmem_addr_of_suspend_resume_data.to_le_bytes());
         out[24..32].copy_from_slice(&self.size_of_suspend_resume_data.to_le_bytes());
         Some(32)
+    }
+
+    /// Serializes the full 256-byte `GspFwSRMeta` record (`_nv041404rm`: `+0x00` magic,
+    /// `+0x08` revision, `+0x10` radix3 DMA, `+0x18` byte length, `+0xa0` flags).
+    pub fn write_le_bytes(&self, out: &mut [u8]) -> Option<usize> {
+        let dst = out.get_mut(..GSP_FW_SR_META_BYTES)?;
+        for b in dst.iter_mut() {
+            *b = core::hint::black_box(0u8);
+        }
+        for (slot, val) in [
+            (0x00usize, self.magic),
+            (0x08, self.revision),
+            (0x10, self.sysmem_addr_of_suspend_resume_data),
+            (0x18, self.size_of_suspend_resume_data),
+        ] {
+            let le = val.to_le_bytes();
+            for i in 0..8 {
+                dst[slot + i] = le[i];
+            }
+        }
+        let fl = self.flags.to_le_bytes();
+        for i in 0..4 {
+            dst[0xa0 + i] = fl[i];
+        }
+        Some(GSP_FW_SR_META_BYTES)
     }
 }

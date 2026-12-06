@@ -131,6 +131,10 @@ const RPC_ABI: nv_rs_core::gpu::gsp_rpc::GspAbiVersion =
 const QUEUE_BYTES: u64 = 0x4_0000;
 const IMAGE_RUN: u64 = 0x20_0000;
 const MAX_IMAGE_RUNS: usize = 48;
+const MAX_SR_RUNS: usize = 160;
+const MAX_SR_DMA_CTXS: usize = 3;
+const MAX_FBSR_RUNS: usize = 96;
+const MAX_FBSR_DMA_CTXS: usize = 2;
 const VBIOS_BYTES: usize = 0x10_0000;
 const RPC_TIMEOUT_MS: u64 = 10_000;
 const INIT_DONE_TIMEOUT_MS: u64 = 15_000;
@@ -492,6 +496,18 @@ pub(crate) struct Ga10xGsp {
     /// Persistent 4 KiB coherent DMA page programmed into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
     /// (`0x100c10`/`0x100c40`) before GSP launch to prevent strict-IOMMU `IO_PAGE_FAULT`.
     sysmem_flush: DmaBuf,
+    /// S3/s2idle suspend/resume backing: `GspFwSRMeta`, Radix3 table, 2 MiB run buffers, and overflow DMA contexts.
+    sr_meta: DmaBuf,
+    sr_radix3: DmaBuf,
+    sr_runs: [DmaBuf; MAX_SR_RUNS],
+    sr_dma: [Option<LinuxDma>; MAX_SR_DMA_CTXS],
+    sr_run_count: usize,
+    /// R580 GSP FBSR sysmem backing (GSP heap + non-WPR + VGA + CBC) across S3/s2idle suspend/resume.
+    fbsr_runs: [DmaBuf; MAX_FBSR_RUNS],
+    fbsr_dma: [Option<LinuxDma>; MAX_FBSR_DMA_CTXS],
+    fbsr_run_count: usize,
+    fbsr_bytes: u64,
+    pub sr_active: bool,
     /// GB20x: the GSP-FMC image and its `GSP_FMC_BOOT_PARAMS`, both read by the FSP and the GSP at boot.
     fmc: DmaBuf,
     fmc_args: DmaBuf,
@@ -2516,14 +2532,8 @@ impl Ga10xGsp {
         self.fw_family.boot_mode() == Some(nv_rs_core::gpu::gsp_boot::GspBootMode::Fmc)
     }
 
-    /// Programs a persistent 4 KiB coherent DMA page into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
-    /// (`0x100c40`/`0x100c10`, matching `kmemsysProgramSysmemFlushBuffer_GA100`; on Turing
-    /// `kmemsysProgramSysmemFlushBuffer_GM107` uses `0x100c10` only and requires a 40-bit DMA
-    /// address) so `SYS_MEMBAR` and GSP boot flushes never trigger strict-IOMMU `IO_PAGE_FAULT`.
-    #[inline(never)]
-    fn program_sysmem_flush(&mut self) -> Result<(), i32> {
-        self.sysmem_flush.alloc_into(&mut self.dma, GSP_PAGE)?;
-        let addr = self.sysmem_flush.addr();
+    /// Programs `addr` into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`.
+    fn write_sysmem_flush_regs(&self, addr: u64) -> Result<(), i32> {
         if self.turing() {
             if (addr >> 40) != 0 {
                 self.error(
@@ -2542,6 +2552,18 @@ impl Ga10xGsp {
             self.wr(0x10_0c40, (addr >> 40) as u32);
             self.wr(0x10_0c10, (addr >> 8) as u32);
         }
+        Ok(())
+    }
+
+    /// Programs a persistent 4 KiB coherent DMA page into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
+    /// (`0x100c40`/`0x100c10`, matching `kmemsysProgramSysmemFlushBuffer_GA100`; on Turing
+    /// `kmemsysProgramSysmemFlushBuffer_GM107` uses `0x100c10` only and requires a 40-bit DMA
+    /// address) so `SYS_MEMBAR` and GSP boot flushes never trigger strict-IOMMU `IO_PAGE_FAULT`.
+    #[inline(never)]
+    fn program_sysmem_flush(&mut self) -> Result<(), i32> {
+        self.sysmem_flush.alloc_into(&mut self.dma, GSP_PAGE)?;
+        let addr = self.sysmem_flush.addr();
+        self.write_sysmem_flush_regs(addr)?;
         self.note(
             b"sysmem flush buffer programmed (dma, hi, lo)\0",
             addr,
@@ -2550,6 +2572,36 @@ impl Ga10xGsp {
             0,
         );
         Ok(())
+    }
+
+    /// Re-programs the already-allocated sysmem flush buffer on PM resume (`kmemsysProgramSysmemFlushBuffer`).
+    #[inline(never)]
+    fn reprogram_sysmem_flush(&self) -> Result<(), i32> {
+        if !self.sysmem_flush.live {
+            return Err(EINVAL);
+        }
+        self.write_sysmem_flush_regs(self.sysmem_flush.addr())
+    }
+
+    /// Polls `NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT` (`0x118234`) until GFW boot completes (`0xff`)
+    /// after D3/reset (`kgspWaitForGfwBootOk_TU102`).
+    #[inline(never)]
+    fn wait_gfw_boot_complete(&self) -> Result<(), i32> {
+        if poll_sleep(2_000_000, || {
+            let v = self.rd(0x11_8234);
+            v != u32::MAX && (v & 0xfff0_0000) != 0xbad0_0000 && (v & 0xff) == 0xff
+        }) {
+            Ok(())
+        } else {
+            self.error(
+                b"resume: GFW_BOOT timed out (0x118234)\0",
+                u64::from(self.rd(0x11_8234)),
+                0,
+                0,
+                0,
+            );
+            Err(ETIMEDOUT)
+        }
     }
 
     /// Runs `SecurescrubUcode_AD10X` on SEC2 before `FWSEC-FRTS` on cold-boot Ada Lovelace
@@ -3115,7 +3167,7 @@ impl Ga10xGsp {
             let un = [0u8; 8]; // rpc_unloading_guest_driver_v1F_07: bInPMTransition 0, bGc6Entering 0, newLevel 0
             let mut none = [0u8; 0];
             let r = self.rpc(function::UNLOADING_GUEST_DRIVER, &un, &mut none);
-            if !poll_sleep(2_000_000, || self.frd(GSP, 0x040) == 0x8000_0000) {
+            if !poll_sleep(2_000_000, || (self.frd(GSP, 0x040) & 0x8000_0000) != 0) {
                 self.error(
                     b"unload: GSP mailbox0 after UNLOADING_GUEST_DRIVER (want 80000000)\0",
                     u64::from(self.frd(GSP, 0x040)),
@@ -3235,7 +3287,364 @@ impl Ga10xGsp {
         booter_unload_ok
     }
     #[inline(never)]
+    fn free_sr_buffers(&mut self) {
+        self.sr_meta.free(&mut self.dma);
+        self.sr_radix3.free(&mut self.dma);
+        for i in 0..MAX_SR_RUNS {
+            if self.sr_runs[i].live {
+                if let Some(d) = self.sr_dma[i / 64].as_mut() {
+                    self.sr_runs[i].free(d);
+                }
+            }
+        }
+        for slot in self.sr_dma.iter_mut() {
+            if let Some(d) = slot.take() {
+                let _ = d.close();
+            }
+        }
+        self.sr_run_count = 0;
+        for i in 0..MAX_FBSR_RUNS {
+            if self.fbsr_runs[i].live {
+                if let Some(d) = self.fbsr_dma[i / 64].as_mut() {
+                    self.fbsr_runs[i].free(d);
+                }
+            }
+        }
+        for slot in self.fbsr_dma.iter_mut() {
+            if let Some(d) = slot.take() {
+                let _ = d.close();
+            }
+        }
+        self.fbsr_run_count = 0;
+        self.fbsr_bytes = 0;
+        self.sr_active = false;
+    }
+
+    fn ensure_sr_dma(&mut self, idx: usize) -> Result<&mut LinuxDma, i32> {
+        if idx >= MAX_SR_DMA_CTXS {
+            return Err(E2BIG);
+        }
+        if self.sr_dma[idx].is_none() {
+            let dma = match unsafe { LinuxDma::from_owned_pci(self.pci, 47) } {
+                Ok(d) => d,
+                Err(e) if e.0 == EBUSY => unsafe { LinuxDma::from_owned_pci(self.pci, 32) }
+                    .map_err(|err| err.0)?,
+                Err(e) => return Err(e.0),
+            };
+            self.sr_dma[idx] = Some(dma);
+        }
+        self.sr_dma[idx].as_mut().ok_or(ENODEV)
+    }
+
+    fn ensure_fbsr_dma(&mut self, idx: usize) -> Result<&mut LinuxDma, i32> {
+        if idx >= MAX_FBSR_DMA_CTXS {
+            return Err(E2BIG);
+        }
+        if self.fbsr_dma[idx].is_none() {
+            let dma = match unsafe { LinuxDma::from_owned_pci(self.pci, 47) } {
+                Ok(d) => d,
+                Err(e) if e.0 == EBUSY => unsafe { LinuxDma::from_owned_pci(self.pci, 32) }
+                    .map_err(|err| err.0)?,
+                Err(e) => return Err(e.0),
+            };
+            self.fbsr_dma[idx] = Some(dma);
+        }
+        self.fbsr_dma[idx].as_mut().ok_or(ENODEV)
+    }
+
+    pub fn abort_sr(&mut self) {
+        self.free_sr_buffers();
+    }
+
+    /// Step 1 of R580 GSP S3/s2idle suspend (`kgspPrepareSuspendResumeData_TU102`): allocates
+    /// `GspFwSRMeta` + Radix3 WPR2 sysmem backing and returns `sr_meta_dma` for `FBSR_INIT`.
+    #[inline(never)]
+    pub fn prepare_sr(&mut self) -> Result<u64, i32> {
+        if self.sr_active {
+            return Err(EBUSY);
+        }
+        if self.is_fmc_boot() || self.turing() || !self.booter_unload.buf.live || !self.running {
+            return Err(EOPNOTSUPP);
+        }
+        self.free_sr_buffers();
+        let sr_size = self.layout.sr_data_bytes().map_err(fw_errno)?;
+        let r3 = fw::Radix3::new(sr_size).map_err(fw_errno)?;
+        let runs = sr_size.div_ceil(IMAGE_RUN) as usize;
+        if runs > MAX_SR_RUNS || runs.div_ceil(64) > MAX_SR_DMA_CTXS {
+            return Err(E2BIG);
+        }
+        let prep: Result<(), i32> = (|| {
+            self.sr_radix3.alloc_into(&mut self.dma, r3.table_bytes())?;
+            let table_dma = self.sr_radix3.addr();
+            {
+                let elem =
+                    unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
+                let upper = &mut elem[..2 * GSP_PAGE as usize];
+                fw::zero(upper);
+                r3.write_upper(upper, table_dma).map_err(fw_errno)?;
+                self.sr_radix3.write(&mut self.dma, 0, upper)?;
+            }
+            let mut page = 0u64;
+            for run in 0..runs {
+                let off = run as u64 * IMAGE_RUN;
+                let len = (sr_size - off).min(IMAGE_RUN);
+                let base = {
+                    let _ = self.ensure_sr_dma(run / 64)?;
+                    let dma = self.sr_dma[run / 64].as_mut().ok_or(ENODEV)?;
+                    self.sr_runs[run].alloc_into(dma, len)?;
+                    self.sr_runs[run].addr()
+                };
+                self.sr_run_count = run + 1;
+                let pages = len.div_ceil(GSP_PAGE);
+                let elem =
+                    unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
+                let ptes = &mut elem[..(pages * 8) as usize];
+                for i in 0..pages {
+                    fw::wr64(ptes, (i * 8) as usize, base + i * GSP_PAGE).map_err(fw_errno)?;
+                }
+                self.sr_radix3.write(&mut self.dma, r3.l2_entry(page), ptes)?;
+                page += pages;
+            }
+            let mut meta = nv_rs_core::gpu::gsp_boot::GspSrMeta::new(table_dma, sr_size);
+            meta.flags = u32::from(self.wpr.flags);
+            self.sr_meta.alloc_into(&mut self.dma, GSP_PAGE)?;
+            let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
+            let bytes = &mut elem[..nv_rs_core::gpu::gsp_boot::GSP_FW_SR_META_BYTES];
+            meta.write_le_bytes(bytes).ok_or(EINVAL)?;
+            self.sr_meta.write(&mut self.dma, 0, bytes)?;
+            Ok(())
+        })();
+        if let Err(e) = prep {
+            self.free_sr_buffers();
+            return Err(e);
+        }
+        Ok(self.sr_meta.addr())
+    }
+
+    /// Allocates 2 MiB-chunked sysmem DMA runs for GSP's FBSR heap/non-WPR/VGA/CBC backup (`hSysMem`)
+    /// and returns the total 4 KiB page count.
+    #[inline(never)]
+    pub fn alloc_fbsr_runs(&mut self, bytes: u64) -> Result<u32, i32> {
+        let aligned = fw::align_up(bytes, GSP_PAGE);
+        if aligned == 0 {
+            return Err(EINVAL);
+        }
+        let pages = aligned / GSP_PAGE;
+        let runs = aligned.div_ceil(IMAGE_RUN) as usize;
+        if pages > u64::from(u16::MAX) || runs > MAX_FBSR_RUNS || runs.div_ceil(64) > MAX_FBSR_DMA_CTXS
+        {
+            return Err(E2BIG);
+        }
+        for run in 0..runs {
+            let off = run as u64 * IMAGE_RUN;
+            let len = (aligned - off).min(IMAGE_RUN);
+            let _ = self.ensure_fbsr_dma(run / 64)?;
+            let dma = self.fbsr_dma[run / 64].as_mut().ok_or(ENODEV)?;
+            self.fbsr_runs[run].alloc_into(dma, len)?;
+            self.fbsr_run_count = run + 1;
+        }
+        self.fbsr_bytes = aligned;
+        Ok(pages as u32)
+    }
+
+    /// Encodes 4 KiB DMA PFNs (`pa >> 12`) for the allocated `fbsr_runs` into `out_ptes`.
+    #[inline(never)]
+    pub fn write_fbsr_pfns(&self, out_ptes: &mut [u8]) -> Result<(), i32> {
+        let pages = (self.fbsr_bytes.div_ceil(GSP_PAGE)) as usize;
+        if pages == 0 || out_ptes.len() < pages.saturating_mul(8) {
+            return Err(EINVAL);
+        }
+        let mut idx = 0usize;
+        for run in 0..self.fbsr_run_count {
+            let off = run as u64 * IMAGE_RUN;
+            let len = (self.fbsr_bytes - off).min(IMAGE_RUN);
+            let d = &self.fbsr_runs[run];
+            if !d.live {
+                return Err(EINVAL);
+            }
+            let base = d.addr();
+            let run_pages = len.div_ceil(GSP_PAGE);
+            for p in 0..run_pages {
+                if idx >= pages {
+                    return Err(EINVAL);
+                }
+                fw::wr64(out_ptes, idx * 8, (base + p * GSP_PAGE) >> 12).map_err(fw_errno)?;
+                idx += 1;
+            }
+        }
+        if idx != pages {
+            return Err(EINVAL);
+        }
+        Ok(())
+    }
+
+    /// Finalizes GSP-RM suspend after FIFO scheduling disable + `FBSR_INIT`: sends
+    /// `UNLOADING_GUEST_DRIVER` (PM=1, level=3), waits for processor suspend, runs `fwsec-sb`
+    /// and `booter-unload(sr_meta_dma)`, and resets GSP/SEC2 while preserving SR/FBSR DMA backing.
+    #[inline(never)]
+    pub fn suspend_finish(&mut self) -> Result<(), i32> {
+        if self.sr_active {
+            return Ok(());
+        }
+        if !self.sr_meta.live || !self.running {
+            self.free_sr_buffers();
+            return Err(EINVAL);
+        }
+        let sr_size = self.layout.sr_data_bytes().map_err(fw_errno)?;
+        let runs = sr_size.div_ceil(IMAGE_RUN) as usize;
+        let un = fw::encode_unloading_guest_driver(true, false, 3);
+        let seq = self.rpc_seq;
+        self.rpc_seq = self.rpc_seq.wrapping_add(1);
+        let r = self.push(function::UNLOADING_GUEST_DRIVER, &un, seq).and_then(|()| {
+            let mut none = [0u8; 0];
+            self.wait(
+                function::UNLOADING_GUEST_DRIVER,
+                seq,
+                &mut none,
+                INIT_DONE_TIMEOUT_MS,
+            )
+        });
+        if !poll_sleep(2_000_000, || (self.frd(GSP, 0x040) & 0x8000_0000) != 0) {
+            self.error(
+                b"suspend: GSP mailbox0 after UNLOADING_GUEST_DRIVER (want bit31)\0",
+                u64::from(self.frd(GSP, 0x040)),
+                r.err().unwrap_or(0) as u64,
+                0,
+                0,
+            );
+            self.free_sr_buffers();
+            return Err(EIO);
+        }
+        self.running = false;
+        let _ = self.reset(GSP);
+        if self.fwsec_sb.buf.live {
+            let r = self.run(2, GSP, 0, None);
+            self.note(
+                b"suspend fwsec-sb: result, status\0",
+                r.err().unwrap_or(0) as u64,
+                u64::from(self.rd(0x1400 + 0x15 * 4) & 0xffff),
+                0,
+                0,
+            );
+        }
+        let meta_dma = self.sr_meta.addr();
+        let unload_rc = self.run(1, SEC2, meta_dma as u32, Some((meta_dma >> 32) as u32));
+        let wpr2_lo = self.rd(0x1f_a824);
+        let wpr2_hi = self.rd(0x1f_a828);
+        match unload_rc {
+            Ok((m0, _m1))
+                if fw::classify_booter_unload(m0, wpr2_lo, wpr2_hi)
+                    == fw::BooterUnloadOutcome::Clean => {}
+            Ok((m0, m1)) => {
+                self.error(
+                    b"suspend booter-unload: failed (mbox0, mbox1, WPR2 lo, hi)\0",
+                    u64::from(m0),
+                    u64::from(m1),
+                    u64::from(wpr2_lo),
+                    u64::from(wpr2_hi),
+                );
+                self.free_sr_buffers();
+                return Err(EIO);
+            }
+            Err(e) => {
+                self.error(
+                    b"suspend booter-unload: transport failed (errno, WPR2 lo, hi)\0",
+                    e as u64,
+                    u64::from(wpr2_lo),
+                    u64::from(wpr2_hi),
+                    0,
+                );
+                self.free_sr_buffers();
+                return Err(e);
+            }
+        }
+        let _ = self.reset(GSP);
+        let _ = self.reset(SEC2);
+        self.sr_active = true;
+        self.note(
+            b"GSP-RM suspended (runs, sr_kb)\0",
+            runs as u64,
+            sr_size >> 10,
+            0,
+            0,
+        );
+        Ok(())
+    }
+
+    /// Runs Booter Reload with `GspFwSRMeta`, waits for `EVENT_GSP_INIT_DONE` (which restores
+    /// GSP heap/non-WPR/VGA/CBC from FBSR sysmem), and releases the SR + FBSR sysmem buffers
+    /// (`gpuPowerManagementResume` -> `kgspBootstrap_TU102(SR_RESUME)`).
+    #[inline(never)]
+    pub fn resume(&mut self) -> Result<(), i32> {
+        if !self.sr_active || !self.sr_meta.live {
+            return Err(EINVAL);
+        }
+        let t0 = now_ns();
+        unsafe { nv_rs_pci_bus_master(self.pci, true) };
+        self.bus_master = true;
+        self.reprogram_sysmem_flush()?;
+        self.wait_gfw_boot_complete()?;
+        {
+            let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
+            let rm = &mut elem[..GSP_PAGE as usize];
+            fw::zero(rm);
+            self.queues
+                .write_rm_args_sr(rm, self.shm.addr(), 3, 0x8, true)
+                .map_err(fw_errno)?;
+            self.rmargs.write(&mut self.dma, 0, rm)?;
+        }
+        let meta_dma = self.sr_meta.addr();
+        let (m0, m1) = self.run(0, SEC2, meta_dma as u32, Some((meta_dma >> 32) as u32))?;
+        if m0 != 0 {
+            self.error(
+                b"resume booter-load: mailbox (mbox0, mbox1)\0",
+                u64::from(m0),
+                u64::from(m1),
+                0,
+                0,
+            );
+            self.dump(b"resume booter-load failed\0");
+            return Err(EIO);
+        }
+        self.fwr(GSP, 0x080, 0);
+        if !self.riscv_active() && (self.frd(GSP, 0x040) & 0x8000_0000) == 0 {
+            self.dump(b"resume: RISC-V not active after booter-load\0");
+            return Err(EIO);
+        }
+        self.running = true;
+        let mut none = [0u8; 0];
+        let (res, _) = self.wait(
+            function::EVENT_GSP_INIT_DONE,
+            u32::MAX,
+            &mut none,
+            INIT_DONE_TIMEOUT_MS,
+        )?;
+        if res != 0 {
+            self.running = false;
+            self.dump(b"resume: GSP_INIT_DONE reported an error\0");
+            return Err(EIO);
+        }
+        {
+            let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
+            let rm = &mut elem[..GSP_PAGE as usize];
+            fw::zero(rm);
+            let _ = self.queues.write_rm_args(rm, self.shm.addr());
+            let _ = self.rmargs.write(&mut self.dma, 0, rm);
+        }
+        self.free_sr_buffers();
+        self.note(
+            b"GSP-RM resumed (ms, wpr2_lo, wpr2_hi)\0",
+            (now_ns() - t0) / 1_000_000,
+            u64::from(self.rd(0x1f_a824)),
+            u64::from(self.rd(0x1f_a828)),
+            0,
+        );
+        Ok(())
+    }
+
+    #[inline(never)]
     fn free_all(&mut self) {
+        self.free_sr_buffers();
         self.shm_cpu = ptr::null_mut();
         self.shm_bytes = 0;
         let dma = &mut self.dma;

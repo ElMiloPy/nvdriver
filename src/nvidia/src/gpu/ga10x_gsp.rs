@@ -947,6 +947,19 @@ impl FbLayout {
         Ok(())
     }
 
+    /// Bytes saved/restored across S3/s2idle suspend (`[wpr2_start, frts_end)` matching `_nv041404rm`).
+    pub fn sr_data_bytes(&self) -> Result<u64> {
+        let frts_end = self
+            .frts_addr
+            .checked_add(self.frts_size)
+            .ok_or(Error::BadLayout)?;
+        let nonwpr_end = self
+            .nonwpr_addr
+            .checked_add(self.nonwpr_size)
+            .ok_or(Error::BadLayout)?;
+        frts_end.checked_sub(nonwpr_end).ok_or(Error::BadLayout)
+    }
+
     /// Fills `m` (zeroed) as the `GspFwWprMeta` for Booter Load, with the system-memory addresses of the radix3
     /// image, the bootloader and the signature (in place: the structure is 256 bytes).
     #[allow(clippy::too_many_arguments)]
@@ -1157,6 +1170,62 @@ impl Queues {
         wr64(page, 0x18, self.msgq)?;
         wr8(page, 0x30, 1)
     }
+
+    /// `GSP_ARGUMENTS_CACHED` with `GSP_SR_INIT_ARGUMENTS` (`_nv041388rm`: `+0x20` `oldLevel`,
+    /// `+0x24` `flags`, `+0x28` `bInPMTransition`). Caller passes a zeroed `page`.
+    pub fn write_rm_args_sr(
+        &self,
+        page: &mut [u8],
+        dma: u64,
+        old_level: u32,
+        flags: u32,
+        in_pm: bool,
+    ) -> Result<()> {
+        self.write_rm_args(page, dma)?;
+        wr32(page, 0x20, old_level)?;
+        wr32(page, 0x24, flags)?;
+        wr8(page, 0x28, u8::from(in_pm))
+    }
+}
+
+pub const CMD_INTERNAL_FBSR_INIT: u32 = 0x2080_0ac2;
+pub const CMD_INTERNAL_FIFO_TOGGLE_ACTIVE_CHANNEL_SCHEDULING: u32 = 0x2080_0ac3;
+pub const CMD_FB_GET_COMPBIT_STORE_INFO: u32 = 0x0080_1306;
+
+/// Encodes `NV2080_CTRL_INTERNAL_FBSR_INIT_PARAMS` (24 bytes: `+0x00` `hClient`, `+0x04` `hSysMem`,
+/// `+0x08` `bEnteringGcoffState`, `+0x10` `sysmemAddrOfSuspendResumeData`).
+pub fn encode_fbsr_init(
+    h_client: u32,
+    h_sysmem: u32,
+    entering_gcoff: bool,
+    sr_meta_dma: u64,
+) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    let _ = wr32(&mut out, 0x00, h_client);
+    let _ = wr32(&mut out, 0x04, h_sysmem);
+    let _ = wr8(&mut out, 0x08, u8::from(entering_gcoff));
+    let _ = wr64(&mut out, 0x10, sr_meta_dma);
+    out
+}
+
+/// Encodes `rpc_unloading_guest_driver_v1F_07` (8 bytes: `+0x00` `bInPMTransition`,
+/// `+0x01` `bGc6Entering`, `+0x04` `newLevel`).
+pub const fn encode_unloading_guest_driver(
+    in_pm_transition: bool,
+    gc6_entering: bool,
+    new_level: u32,
+) -> [u8; 8] {
+    let le = new_level.to_le_bytes();
+    [
+        if in_pm_transition { 1 } else { 0 },
+        if gc6_entering { 1 } else { 0 },
+        0,
+        0,
+        le[0],
+        le[1],
+        le[2],
+        le[3],
+    ]
 }
 
 // ---- RPC framing (GSP_MSG_QUEUE_ELEMENT + rpc_message_header_v) ----
@@ -1735,6 +1804,8 @@ pub struct StaticInfo {
     /// The client heap: the largest region that is not protected, less its reserved part.
     pub heap_base: u64,
     pub heap_limit: u64,
+    /// Exclusive end (`limit + 1`) of the selected FB region's reserved area.
+    pub rsvd_end: u64,
 }
 
 fn hex_digit(c: u8) -> Option<u8> {
@@ -1808,6 +1879,7 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
             best = len - reserved;
             s.heap_base = base;
             s.heap_limit = limit - reserved;
+            s.rsvd_end = limit.saturating_add(1);
         }
     }
     if best == 0 {
@@ -2865,5 +2937,33 @@ mod tests {
         // Short buffers rejected.
         assert_eq!(translate_perf_boost_2x(&req[..4], &mut out), Err(0x1f));
         assert_eq!(translate_perf_boost_2x(&req, &mut out[..4]), Err(0x1f));
+    }
+
+    #[test]
+    fn sr_wire_helpers_match_r580_layout() {
+        let mut lay = fb_layout(16_384, 0).unwrap();
+        lay.place_wpr2(0x1000, 0x478_3000, false).unwrap();
+        assert_eq!(
+            lay.sr_data_bytes().unwrap(),
+            (lay.frts_addr + lay.frts_size) - (lay.nonwpr_addr + lay.nonwpr_size)
+        );
+        let q = Queues::new(0x4_0000);
+        let mut page = [0u8; 4096];
+        q.write_rm_args_sr(&mut page, 0xfa5f_d000, 3, 0x8, true)
+            .unwrap();
+        assert_eq!(rd64(&page, 0).unwrap(), 0xfa5f_d000);
+        assert_eq!(rd32(&page, 0x20).unwrap(), 3);
+        assert_eq!(rd32(&page, 0x24).unwrap(), 0x8);
+        assert_eq!(page[0x28], 1);
+        assert_eq!(page[0x30], 1);
+        assert_eq!(
+            encode_unloading_guest_driver(true, false, 3),
+            [1, 0, 0, 0, 3, 0, 0, 0]
+        );
+        let fbsr = encode_fbsr_init(0xc200_0006, 0xabcd_f850, false, 0x1_2345_6789_abcd);
+        assert_eq!(rd32(&fbsr, 0x00).unwrap(), 0xc200_0006);
+        assert_eq!(rd32(&fbsr, 0x04).unwrap(), 0xabcd_f850);
+        assert_eq!(fbsr[0x08], 0);
+        assert_eq!(rd64(&fbsr, 0x10).unwrap(), 0x1_2345_6789_abcd);
     }
 }

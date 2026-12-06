@@ -284,6 +284,22 @@ pub(crate) unsafe fn ga10x_facts(gpu_id: u32, base: u64, last: u64, uuid: Option
     }
 }
 
+/// Visits every live physical VRAM segment `(phys_addr, bytes)` tracked in RMAPI for `gpu_id`.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn for_each_live_vram_segment(gpu_id: u32, f: impl FnMut(u64, u64)) {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        (*node_ptr)
+            .classes
+            .memory
+            .for_each_video_segment_for_gpu(gpu_id, f);
+    }
+}
+
 /// Updates `GpuFacts` and Linux `/sys/class/hwmon` from an active GSP-RM telemetry poll.
 /// The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]

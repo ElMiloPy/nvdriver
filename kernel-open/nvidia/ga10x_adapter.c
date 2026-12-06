@@ -371,6 +371,16 @@ bool nv_rs_os_is_ac_power(void)
 #endif
 }
 
+bool nv_rs_os_platform_supports_s0ix(void);
+bool nv_rs_os_platform_supports_s0ix(void)
+{
+#ifdef CONFIG_ACPI
+    return (acpi_gbl_FADT.flags & ACPI_FADT_LOW_POWER_S0) != 0;
+#else
+    return false;
+#endif
+}
+
 #if !defined(NV_RS_PCI_TEST_EDU) && IS_ENABLED(CONFIG_POWER_SUPPLY)
 extern void nv_rs_ga10x_sync_power_source(bool ac_online);
 static bool nv_rs_psy_registered;

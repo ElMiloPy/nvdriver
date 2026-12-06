@@ -819,6 +819,11 @@ module_param(compat_chardev_major, bool, 0444);
 MODULE_PARM_DESC(compat_chardev_major,
                  "Register stock major-195 /dev/nvidiactl (195:255) and /dev/nvidia<N> (195:N) nodes (default 0)");
 
+static int enable_s0ix_pm = -1;
+module_param(enable_s0ix_pm, int, 0444);
+MODULE_PARM_DESC(enable_s0ix_pm,
+                 "Enable S0ix-based power management: -1 = auto (default on S0ix notebooks), 0 = off, 1 = on");
+
 #define NV_RS_COMPAT_MAJOR 195U
 #define NV_RS_COMPAT_CTL_MINOR 255U
 static struct class *nv_rs_compat_class;
@@ -844,7 +849,23 @@ static DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
 #ifdef CONFIG_PROC_FS
 #ifndef NV_RS_PCI_TEST_EDU
 extern bool nv_rs_ga10x_gsp_enabled(void);
+extern bool nv_rs_os_platform_supports_s0ix(void);
+extern bool nv_rs_os_is_chassis_notebook(void);
 #endif
+static bool nv_rs_s0ix_pm_enabled(void)
+{
+#ifdef NV_RS_PCI_TEST_EDU
+    (void)enable_s0ix_pm;
+    return false;
+#else
+    if (enable_s0ix_pm > 0)
+        return true;
+    if (enable_s0ix_pm == 0)
+        return false;
+    return nv_rs_ga10x_gsp_enabled() && nv_rs_os_platform_supports_s0ix() &&
+           nv_rs_os_is_chassis_notebook();
+#endif
+}
 #ifdef LINUX_COMPILER
 #define NV_RS_COMPILER_STRING LINUX_COMPILER
 #else
@@ -955,7 +976,7 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
                "EnableUserNUMAManagement: 1\n"
                "RmProfilingAdminOnly: %u\n"
                "PreserveVideoMemoryAllocations: 0\n"
-               "EnableS0ixPowerManagement: 0\n"
+               "EnableS0ixPowerManagement: %u\n"
                "S0ixPowerManagementVideoMemoryThreshold: 256\n"
                "DynamicPowerManagement: 3\n"
                "DynamicPowerManagementVideoMemoryThreshold: 200\n"
@@ -974,6 +995,7 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
                "ExcludedGpus: \"\"\n",
                enable_msi,
                nv_rs_unpriv_profiling() ? 0u : 1u,
+               nv_rs_s0ix_pm_enabled() ? 1u : 0u,
                enable_gpu_fw,
                reg_dwords ? reg_dwords : "",
                reg_dwords_per_dev ? reg_dwords_per_dev : "");

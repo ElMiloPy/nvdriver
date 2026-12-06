@@ -731,6 +731,56 @@ int nv_rs_pci_bar1_zero(struct nv_rs_pci *p, u64 offset, u64 bytes)
     return 0;
 #endif
 }
+static int nv_rs_pci_bar1_xfer(struct nv_rs_pci *p, u64 offset, void *buf, u64 bytes, bool to_dev)
+{
+#if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)
+    (void)offset;
+    (void)to_dev;
+    if (!p || !buf || !bytes) return -EINVAL;
+    return -ENODEV;
+#else
+    u64 bar_len, done = 0;
+    const u64 max_chunk = 4ULL << 20;
+
+    if (!p || !buf || !bytes) return -EINVAL;
+    if (nv_rs_pci_is_removed(p)) return -ENODEV;
+    if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) || !pci_resource_start(p->pdev, 1))
+        return -ENXIO;
+    bar_len = pci_resource_len(p->pdev, 1);
+    if (bar_len < bytes || offset > bar_len - bytes)
+        return -ENXIO;
+    while (done < bytes) {
+        u64 chunk = min_t(u64, bytes - done, max_chunk);
+        u64 cur = offset + done;
+        u64 page_off = cur & 0xfffULL;
+        u64 map_off = cur - page_off;
+        u64 map_len = PAGE_ALIGN(page_off + chunk);
+        void __iomem *va = ioremap_wc(pci_resource_start(p->pdev, 1) + map_off, map_len);
+        if (!va)
+            return -ENOMEM;
+        if (to_dev) {
+            memcpy_toio((char __iomem *)va + page_off, (const char *)buf + done, chunk);
+            nv_rs_pci_context_wc_flush();
+            if (chunk >= 4)
+                (void)readl((char __iomem *)va + page_off + chunk - 4);
+        } else {
+            memcpy_fromio((char *)buf + done, (char __iomem *)va + page_off, chunk);
+        }
+        iounmap(va);
+        done += chunk;
+        cond_resched();
+    }
+    return 0;
+#endif
+}
+int nv_rs_pci_bar1_copy_from(struct nv_rs_pci *p, u64 offset, void *dst, u64 bytes)
+{
+    return nv_rs_pci_bar1_xfer(p, offset, dst, bytes, false);
+}
+int nv_rs_pci_bar1_copy_to(struct nv_rs_pci *p, u64 offset, const void *src, u64 bytes)
+{
+    return nv_rs_pci_bar1_xfer(p, offset, (void *)src, bytes, true);
+}
 int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
 {
 #if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)

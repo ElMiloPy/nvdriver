@@ -2344,6 +2344,34 @@ impl<A: RmAlloc> Table<A> {
         Ok(())
     }
 
+    /// Visits every physical VRAM segment `(phys_addr, bytes)` owned by non-duped `Backing::Video`
+    /// objects on `gpu` (used to save/restore client & modeset VRAM across S3/s2idle suspend).
+    pub fn for_each_video_segment_for_gpu(&self, gpu: u32, mut f: impl FnMut(u64, u64)) {
+        for obj in self.objects.iter().flatten() {
+            if obj.duped || obj.gpu != gpu {
+                continue;
+            }
+            if let Backing::Video {
+                offset,
+                bytes,
+                scatter_id,
+                ..
+            } = obj.backing
+            {
+                let _ = self.visit_video_extents(offset, bytes, scatter_id, |ext| {
+                    if let Some(len) = ext
+                        .last
+                        .checked_sub(ext.base)
+                        .and_then(|d| d.checked_add(1))
+                    {
+                        f(ext.base, len);
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+
     /// Pins a backing referenced by an FD export slot so freeing the source handle does not
     /// release OS pages / VRAM / user-page locks before a peer imports it.
     pub fn pin_export(&mut self, gpu: u32, backing: Backing) -> bool {

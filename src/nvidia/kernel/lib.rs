@@ -444,3 +444,45 @@ pub extern "C" fn nv_rs_ga10x_sync_power_source(ac_online: bool) {
         let _ = ac_online;
     }
 }
+
+/// True when `gpu_id` is an active GA10x+ GSP-RM GPU managed by `ga10x.rs`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_is_active(gpu_id: u32) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::is_ga10x(gpu_id)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        false
+    }
+}
+
+/// Suspends an active GA10x+ GSP-RM GPU using `GspFwSRMeta` and VRAM backup.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_pm_suspend(gpu_id: u32) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::pm_suspend(gpu_id)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        0
+    }
+}
+
+/// Resumes a suspended GA10x+ GSP-RM GPU via `GspFwSRMeta` and restores VRAM.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_pm_resume(gpu_id: u32) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::pm_resume(gpu_id)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        0
+    }
+}

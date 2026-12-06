@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsiz
 
 use crate::ga10x_events::Events;
 use crate::ga10x_gsp::{
-    self, Ga10xGsp, Heap, PciInfo, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EREMOTEIO,
+    self, Ga10xGsp, Heap, PciInfo, E2BIG, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EREMOTEIO,
 };
 use crate::ga10x_mem::Ga10xMem;
 use crate::ga10x_objects::{GoldenTemps, Objects, SysPool};
@@ -33,6 +33,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_unlock();
     fn nv_rs_os_is_chassis_notebook() -> bool;
     fn nv_rs_os_is_ac_power() -> bool;
+    fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
+    fn nv_rs_clock_store_free(buffer: *mut c_void) -> i32;
 }
 
 const MAX_GPUS: usize = 8;
@@ -81,6 +83,70 @@ pub(crate) struct DispInstBind {
     pub chn_num: u32,
     pub hash_slot: u16,
     pub inst_32b_idx: u16,
+}
+
+/// Saved VRAM segment backed by `nv_rs_clock_store_alloc` (`kvzalloc`) across S3/s2idle suspend.
+struct VramChunk {
+    next: *mut VramChunk,
+    phys: u64,
+    len: u64,
+    buf: *mut u8,
+}
+
+/// Host backup of kernel/client/modeset VRAM allocations during S3/s2idle.
+struct VramBackup {
+    head: *mut VramChunk,
+    saved_bytes: u64,
+    chunks: u32,
+}
+
+impl VramBackup {
+    fn clear(&mut self) {
+        while !self.head.is_null() {
+            let node = self.head;
+            self.head = unsafe { (*node).next };
+            let buf = unsafe { (*node).buf };
+            if !buf.is_null() {
+                unsafe { nv_rs_clock_store_free(buf.cast()) };
+            }
+            drop(unsafe { Heap::from_raw(node) });
+        }
+        self.saved_bytes = 0;
+        self.chunks = 0;
+    }
+
+    fn save_range(&mut self, mem: &crate::ga10x_mem::Ga10xMem, phys: u64, len: u64) -> Result<(), i32> {
+        const MAX_CHUNK: u64 = 16 << 20;
+        let mut off = 0u64;
+        while off < len {
+            let sub_len = (len - off).min(MAX_CHUNK);
+            let sub_phys = phys + off;
+            let buf = unsafe { nv_rs_clock_store_alloc(sub_len as usize) }.cast::<u8>();
+            if buf.is_null() {
+                return Err(ENOMEM);
+            }
+            if let Err(e) = mem.copy_from_bar1(sub_phys, buf, sub_len) {
+                unsafe { nv_rs_clock_store_free(buf.cast()) };
+                return Err(e);
+            }
+            let Some(mut node) = (unsafe { Heap::<VramChunk>::zeroed() }) else {
+                unsafe { nv_rs_clock_store_free(buf.cast()) };
+                return Err(ENOMEM);
+            };
+            {
+                let c = node.get();
+                c.next = self.head;
+                c.phys = sub_phys;
+                c.len = sub_len;
+                c.buf = buf;
+            }
+            self.head = node.into_raw();
+            self.saved_bytes += sub_len;
+            self.chunks += 1;
+            off += sub_len;
+        }
+        Ok(())
+    }
 }
 
 /// One GA10x GPU. Valid all-zero.
@@ -136,6 +202,9 @@ pub(crate) struct Ga10xGpu {
     pub hwmon_temp_crit_c: u32,
     /// Last power source synced to GSP-RM (`0` = unset, `1` = battery, `2` = AC).
     last_ac_power: u8,
+    /// S3/s2idle suspend flag and host VRAM backup.
+    pub suspended: bool,
+    vram_backup: VramBackup,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -424,6 +493,56 @@ impl Ga10xGpu {
         hdr.encode(&[phys_addr], b).map_err(|_| EINVAL)?;
         let (res, _) = self.rpc_scratch(nv_rs_core::gpu::gsp_rpc::func::ALLOC_MEMORY, len)?;
         Ok(res)
+    }
+
+    /// Registers multi-page `NV01_MEMORY_LIST_SYSTEM` (`0x0081`) sysmem PFNs for GSP FBSR S/R
+    /// using `rpc_inplace_staged` (splitting automatically across `CONTINUATION_RECORD` frames).
+    #[inline(never)]
+    fn rm_alloc_fbsr_sysmem(
+        &mut self,
+        h_memory: u32,
+        fbsr_bytes: u64,
+        page_count: u32,
+    ) -> Result<u32, i32> {
+        use nv_rs_core::gpu::gsp_rpc::{self, ALLOC_MEMORY_HEADER_BYTES};
+        if self.gsp.is_null() {
+            return Err(ENODEV);
+        }
+        let total = ALLOC_MEMORY_HEADER_BYTES
+            .checked_add((page_count as usize).checked_mul(8).ok_or(E2BIG)?)
+            .ok_or(E2BIG)?;
+        let raw = ga10x_gsp::alloc_zeroed(total);
+        if raw.is_null() {
+            return Err(ENOMEM);
+        }
+        let res = (|| -> Result<u32, i32> {
+            let buf = unsafe { core::slice::from_raw_parts_mut(raw, total) };
+            let flags = if page_count > 1 {
+                0x4000_0010u32
+            } else {
+                0x4000_0000u32
+            };
+            fw::wr32(buf, 0x00, self.mem.info.client).map_err(|_| EINVAL)?;
+            fw::wr32(buf, 0x04, self.mem.info.device).map_err(|_| EINVAL)?;
+            fw::wr32(buf, 0x08, h_memory).map_err(|_| EINVAL)?;
+            fw::wr32(buf, 0x0c, 0x0081).map_err(|_| EINVAL)?;
+            fw::wr32(buf, 0x10, flags).map_err(|_| EINVAL)?;
+            fw::wr32(buf, 0x14, 0).map_err(|_| EINVAL)?;
+            fw::wr32(buf, 0x18, 0).map_err(|_| EINVAL)?;
+            fw::wr64(buf, 0x20, fbsr_bytes).map_err(|_| EINVAL)?;
+            fw::wr32(buf, 0x28, page_count).map_err(|_| EINVAL)?;
+            let n16 = u16::try_from(page_count).map_err(|_| E2BIG)?.to_le_bytes();
+            buf[0x32] = n16[0];
+            buf[0x33] = n16[1];
+            unsafe { (*self.gsp).write_fbsr_pfns(&mut buf[ALLOC_MEMORY_HEADER_BYTES..total])? };
+            let (rpc_res, _) = unsafe {
+                (*self.gsp).rpc_inplace_staged(gsp_rpc::func::ALLOC_MEMORY, buf, total)
+            }
+            .map_err(|(e, _)| e)?;
+            Ok(rpc_res)
+        })();
+        ga10x_gsp::free(raw);
+        res
     }
 
     /// `FREE` (`rpc_free_v03_00`): the RM status.
@@ -1391,6 +1510,8 @@ impl Ga10xGpu {
     /// recoverable HBM baseline restore failures.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
+        self.vram_backup.clear();
+        self.suspended = false;
         crate::ga10x_events::stop(self);
         crate::ga10x_objects::release_all(self);
         for i in [3usize, 4, 5, 6, 10, 11] {
@@ -1792,4 +1913,223 @@ pub(crate) fn sync_power_source_all(ac_online: bool) {
     unsafe { nv_rs_rmapi_node_lock() };
     each_active(|g| g.sync_power_source(ac_online));
     unsafe { nv_rs_rmapi_node_unlock() };
+}
+
+/// Prepares `GspFwSRMeta`, disables FIFO scheduling, initializes GSP FBSR (`0x2080_0ac2`),
+/// backs up kernel/client/modeset VRAM over BAR1, quiesces events, and suspends GSP-RM.
+#[inline(never)]
+pub(crate) fn pm_suspend(gpu_id: u32) -> i32 {
+    unsafe { nv_rs_rmapi_node_lock() };
+    let rc = (|| -> Result<(), i32> {
+        let Some(g) = get(gpu_id) else {
+            return Ok(());
+        };
+        if g.suspended {
+            return Ok(());
+        }
+        if g.gsp.is_null() {
+            return Err(ENODEV);
+        }
+        g.vram_backup.clear();
+
+        let sr_meta_dma = unsafe { (*g.gsp).prepare_sr() }?;
+        let mut fifo_disabled = false;
+        let prep_res = (|| -> Result<(), i32> {
+            let mut toggle = [1u8];
+            g.internal_control(
+                fw::CMD_INTERNAL_FIFO_TOGGLE_ACTIVE_CHANNEL_SCHEDULING,
+                &mut toggle,
+            )?;
+            fifo_disabled = true;
+
+            let (nonwpr_end, vga_size) = unsafe {
+                let lay = &(*g.gsp).layout;
+                (lay.nonwpr_addr.saturating_add(lay.nonwpr_size), lay.vga_size)
+            };
+            let rsvd_end = if g.mem.info.rsvd_end != 0 {
+                g.mem.info.rsvd_end
+            } else {
+                g.mem.info.heap_limit.saturating_add(1)
+            };
+            let (client, device) = (g.mem.info.client, g.mem.info.device);
+            let cbc_size = match g.rm_control_in_scratch(
+                client,
+                device,
+                fw::CMD_FB_GET_COMPBIT_STORE_INFO,
+                0x50,
+                |_| Ok(()),
+            ) {
+                Ok((0, Some(out))) => fw::rd64(out, 0x00)
+                    .unwrap_or(0)
+                    .max(fw::rd64(out, 0x48).unwrap_or(0)),
+                _ => 0,
+            };
+            let raw_fbsr = nonwpr_end
+                .saturating_sub(rsvd_end)
+                .saturating_add(vga_size)
+                .saturating_add(cbc_size);
+            let fbsr_bytes = (raw_fbsr + 0xfff) & !0xfff;
+            ga10x_gsp::note(
+                g.pci,
+                b"pm_suspend FBSR init (rsvd_end, nonwpr_end, cbc_kb, fbsr_kb)\0",
+                rsvd_end,
+                nonwpr_end,
+                cbc_size >> 10,
+                fbsr_bytes >> 10,
+            );
+            let fbsr_pages = unsafe { (*g.gsp).alloc_fbsr_runs(fbsr_bytes) }?;
+            let aligned_bytes = u64::from(fbsr_pages) << 12;
+            const H_FBSR_SYSMEM: u32 = 0xabcd_f850;
+            match g.rm_alloc_fbsr_sysmem(H_FBSR_SYSMEM, aligned_bytes, fbsr_pages)? {
+                0 => {}
+                st => {
+                    ga10x_gsp::error(
+                        g.pci,
+                        b"pm_suspend FBSR ALLOC_MEMORY failed (status, pages)\0",
+                        u64::from(st),
+                        u64::from(fbsr_pages),
+                        0,
+                        0,
+                    );
+                    return Err(EREMOTEIO);
+                }
+            }
+            let mut fbsr_params =
+                fw::encode_fbsr_init(g.mem.info.client, H_FBSR_SYSMEM, false, sr_meta_dma);
+            let init_rc = g.internal_control(fw::CMD_INTERNAL_FBSR_INIT, &mut fbsr_params);
+            let _ = g.rm_free(g.mem.info.client, g.mem.info.device, H_FBSR_SYSMEM);
+            init_rc?;
+
+            let mut save_err: Result<(), i32> = Ok(());
+            let mem_ptr: *const crate::ga10x_mem::Ga10xMem = &g.mem;
+            let bak_ptr: *mut VramBackup = &mut g.vram_backup;
+            g.mem.for_each_allocated_run(|phys, len| {
+                if save_err.is_ok() {
+                    save_err = unsafe { (*bak_ptr).save_range(&*mem_ptr, phys, len) };
+                }
+            });
+            if save_err.is_ok() {
+                unsafe {
+                    crate::rmapi_node::for_each_live_vram_segment(gpu_id, |phys, len| {
+                        if save_err.is_ok() {
+                            save_err = (*bak_ptr).save_range(&*mem_ptr, phys, len);
+                        }
+                    });
+                }
+            }
+            save_err
+        })();
+        if let Err(e) = prep_res {
+            g.vram_backup.clear();
+            if fifo_disabled {
+                let mut re = [0u8];
+                let _ = g.internal_control(
+                    fw::CMD_INTERNAL_FIFO_TOGGLE_ACTIVE_CHANNEL_SCHEDULING,
+                    &mut re,
+                );
+            }
+            unsafe { (*g.gsp).abort_sr() };
+            return Err(e);
+        }
+
+        crate::ga10x_events::stop(g);
+        if let Err(e) = unsafe { (*g.gsp).suspend_finish() } {
+            g.vram_backup.clear();
+            unsafe { (*g.gsp).abort_sr() };
+            if unsafe { (*g.gsp).running } {
+                let _ = crate::ga10x_events::setup(g);
+                let mut re = [0u8];
+                let _ = g.internal_control(
+                    fw::CMD_INTERNAL_FIFO_TOGGLE_ACTIVE_CHANNEL_SCHEDULING,
+                    &mut re,
+                );
+            }
+            return Err(e);
+        }
+        g.suspended = true;
+        ga10x_gsp::note(
+            g.pci,
+            b"pm_suspend saved VRAM (chunks, saved_kb)\0",
+            u64::from(g.vram_backup.chunks),
+            g.vram_backup.saved_bytes >> 10,
+            0,
+            0,
+        );
+        Ok(())
+    })();
+    unsafe { nv_rs_rmapi_node_unlock() };
+    rc.err().unwrap_or(0)
+}
+
+/// Resumes GSP-RM via `GspFwSRMeta`, rebuilds BAR1 tables, restores saved VRAM, re-enables
+/// FIFO scheduling (`0x2080_0ac3`), and restarts events/AC sync.
+#[inline(never)]
+pub(crate) fn pm_resume(gpu_id: u32) -> i32 {
+    unsafe { nv_rs_rmapi_node_lock() };
+    let rc = (|| -> Result<(), i32> {
+        let Some(g) = get(gpu_id) else {
+            return Ok(());
+        };
+        if !g.suspended {
+            return Ok(());
+        }
+        if g.gsp.is_null() {
+            g.vram_backup.clear();
+            return Err(ENODEV);
+        }
+        if let Err(e) = unsafe { (*g.gsp).resume() } {
+            g.vram_backup.clear();
+            return Err(e);
+        }
+        if let Err(e) = g.mem.rebuild_bar1() {
+            g.vram_backup.clear();
+            return Err(e);
+        }
+        let mut cur = g.vram_backup.head;
+        while !cur.is_null() {
+            let (phys, len, buf) = unsafe { ((*cur).phys, (*cur).len, (*cur).buf) };
+            if let Err(e) = g.mem.copy_to_bar1(phys, buf, len) {
+                g.vram_backup.clear();
+                return Err(e);
+            }
+            cur = unsafe { (*cur).next };
+        }
+        let _ = g.mem.fb_flush();
+        let _ = g.mem.tlb_invalidate(0);
+        let chunks = g.vram_backup.chunks;
+        let saved_kb = g.vram_backup.saved_bytes >> 10;
+        g.vram_backup.clear();
+        let mut toggle = [0u8];
+        if let Err(e) = g.internal_control(
+            fw::CMD_INTERNAL_FIFO_TOGGLE_ACTIVE_CHANNEL_SCHEDULING,
+            &mut toggle,
+        ) {
+            ga10x_gsp::error(
+                g.pci,
+                b"resume FIFO enable failed (error)\0",
+                e as u64,
+                0,
+                0,
+                0,
+            );
+        }
+        if let Err(e) = crate::ga10x_events::setup(g) {
+            ga10x_gsp::error(g.pci, b"resume events off (error)\0", e as u64, 0, 0, 0);
+        }
+        g.last_ac_power = 0;
+        g.sync_power_source(unsafe { nv_rs_os_is_ac_power() });
+        g.poll_telemetry_locked(false);
+        g.suspended = false;
+        ga10x_gsp::note(
+            g.pci,
+            b"pm_resume restored VRAM (chunks, restored_kb)\0",
+            u64::from(chunks),
+            saved_kb,
+            0,
+            0,
+        );
+        Ok(())
+    })();
+    unsafe { nv_rs_rmapi_node_unlock() };
+    rc.err().unwrap_or(0)
 }
