@@ -3082,7 +3082,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
             escape,
             control_node,
         };
-        match (&*node).prepare_with_file_owner(&call, file_owner, block(top, top_length)) {
+        let top_slice = block(top, top_length);
+        #[cfg(not(nv_rs_edu_guest))]
+        let gsp_parent = escape == nv_rs_core::rmapi::escape::RM_ALLOC
+            && top_slice.len() >= 8
+            && crate::gsp_route::has_object(
+                u32::from_le_bytes([top_slice[0], top_slice[1], top_slice[2], top_slice[3]]),
+                u32::from_le_bytes([top_slice[4], top_slice[5], top_slice[6], top_slice[7]]),
+            );
+        #[cfg(nv_rs_edu_guest)]
+        let gsp_parent = false;
+        match (&*node).prepare_with_file_owner_gsp(&call, file_owner, top_slice, gsp_parent) {
             Step::Finish(value) => {
                 ptr::write(result, value);
                 1
@@ -3719,7 +3729,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             // rm_perform_version_check; nv.c accepts it on the control node only.
             return if control_node {
                 let _ver_guard = VersionLockGuard::acquire();
-                (&mut *node).check_version_str(file_owner, top)
+                (&mut *node).check_version_str_for_pid(file_owner, caller_pid, top)
             } else {
                 EINVAL
             };
@@ -5282,5 +5292,29 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
         if !memory.has_backing_ref(p.gpu, backing) {
             memory.release_video_scatter(backing);
         }
+    }
+}
+
+/// Returns `true` if the current TGID has a recorded negotiated or `CMD_BUILD_VERSION*`
+/// version >= 620 in `RMAPI_NODE_PTR`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock()`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_current_pid_is_r620() -> bool {
+    #[cfg(nv_rs_edu_guest)]
+    {
+        false
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let node = RMAPI_NODE_PTR;
+        if !valid(node) {
+            return false;
+        }
+        unsafe extern "C" {
+            fn nv_rs_os_tgid() -> u32;
+        }
+        (&*node).pid_is_r620(nv_rs_os_tgid())
     }
 }

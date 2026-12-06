@@ -218,6 +218,21 @@ struct NegotiatedVersion {
     version: [u8; 64],
 }
 
+const MAX_PID_VERSIONS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct PidNegotiatedVersion {
+    pid: u32,
+    len: u8,
+    version: [u8; 64],
+}
+
+const EMPTY_PID_VERSION: PidNegotiatedVersion = PidNegotiatedVersion {
+    pid: 0,
+    len: 0,
+    version: [0; 64],
+};
+
 pub struct ControlNode<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     pub server: Server<C, R, A>,
     pub gpus: GpuTable,
@@ -231,6 +246,9 @@ pub struct ControlNode<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc
     exports: ExportFdTable<A>,
     /// Per-file (`owner`) negotiated driver version from `NV_ESC_CHECK_VERSION_STR` (`0xd2`).
     negotiated_versions: Slab<NegotiatedVersion, 0, A>,
+    /// Last negotiated or `CMD_BUILD_VERSION*`-served version per TGID (`pid`), kept across probe fd closes.
+    pid_negotiated_versions: [PidNegotiatedVersion; MAX_PID_VERSIONS],
+    pid_negotiated_next: usize,
     /// Optional isolated policy store for unit tests.
     #[cfg(test)]
     test_version_store: Option<client::VersionStore>,
@@ -346,6 +364,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             memblock_size: 0,
             exports: ExportFdTable::new(),
             negotiated_versions: Slab::new(),
+            pid_negotiated_versions: [EMPTY_PID_VERSION; MAX_PID_VERSIONS],
+            pid_negotiated_next: 0,
             #[cfg(test)]
             test_version_store: None,
             gpu_nice: GpuNiceTable::new(),
@@ -477,6 +497,70 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     #[inline(never)]
+    fn copy_pid_negotiated_version(&self, pid: u32, out: &mut [u8; 64]) -> usize {
+        if pid == 0 {
+            return 0;
+        }
+        for entry in self.pid_negotiated_versions.iter() {
+            if entry.pid == pid {
+                let len = usize::from(entry.len).min(63);
+                let mut i = 0usize;
+                while i < len {
+                    out[i] = core::hint::black_box(entry.version[i]);
+                    i += 1;
+                }
+                out[len] = 0;
+                return len;
+            }
+        }
+        0
+    }
+
+    #[inline(never)]
+    fn record_pid_version_in(
+        entries: &mut [PidNegotiatedVersion; MAX_PID_VERSIONS],
+        next: &mut usize,
+        pid: u32,
+        version: &[u8],
+    ) {
+        let len = version.len().min(63);
+        if pid == 0 || len == 0 {
+            return;
+        }
+        let mut target_idx = None;
+        let mut empty_idx = None;
+        let mut idx = 0usize;
+        while idx < MAX_PID_VERSIONS {
+            let entry_pid = entries[idx].pid;
+            if entry_pid == pid {
+                target_idx = Some(idx);
+                break;
+            }
+            if entry_pid == 0 && empty_idx.is_none() {
+                empty_idx = Some(idx);
+            }
+            idx += 1;
+        }
+        let slot_idx = match target_idx.or(empty_idx) {
+            Some(i) => i,
+            None => {
+                let i = *next % MAX_PID_VERSIONS;
+                *next = i + 1;
+                i
+            }
+        };
+        let entry = &mut entries[slot_idx];
+        entry.pid = pid;
+        entry.len = len as u8;
+        let mut i = 0usize;
+        while i < len {
+            entry.version[i] = core::hint::black_box(version[i]);
+            i += 1;
+        }
+        entry.version[len] = 0;
+    }
+
+    #[inline(never)]
     fn set_negotiated_version_in(
         slots: &mut Slab<NegotiatedVersion, 0, A>,
         owner: u64,
@@ -530,21 +614,43 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         parse_version_major(&buf[..len])
     }
 
-    /// `true` when the issuing file explicitly negotiated R620 or later (`620.x`, `630.x`, ...),
-    /// the first release line whose `NV_CHANNEL_ALLOC_PARAMS` carries `hHandleVASpace`.
+    /// `true` when the issuing file, `caller_owner`, or an earlier probe fd from `pid`
+    /// explicitly negotiated or received via `CMD_BUILD_VERSION*` an R620+ version
+    /// (`620.x`, `630.x`, ...), the first release line whose `NV_CHANNEL_ALLOC_PARAMS`
+    /// carries `hHandleVASpace`.
     ///
-    /// Inspects `file_owner` (the physical issuing fd) first so a registered control file that
-    /// negotiated R580 does not inherit a different version from `caller_owner`. When `file_owner`
-    /// never negotiated (e.g. a device node fd `/dev/nvidia0` registered via `NV_ESC_REGISTER_FD`
-    /// to a control fd, which cannot run `0xd2` itself), falls back to `caller_owner`'s explicit
-    /// negotiation. Never falls back to the driver's advertised version, so an unnegotiated legacy
-    /// caller keeps the 368-byte R580 layout even on a host advertising R620.
-    pub fn userspace_from_r620_for(&self, file_owner: u64, caller_owner: u64) -> bool {
+    /// Inspects `file_owner` (the physical issuing fd) first, then `caller_owner` (for device
+    /// nodes registered to a control fd via `NV_ESC_REGISTER_FD`), then `pid` (for R620+
+    /// libraries that run `CMD_BUILD_VERSION` on a temporary `/dev/nvidiactl` probe fd and
+    /// close it before opening the long-lived control fd). Never falls back to the driver's
+    /// advertised version, so an unnegotiated legacy caller keeps the 368-byte R580 layout
+    /// even on a host advertising R620.
+    pub fn userspace_from_r620_for_pid(
+        &self,
+        file_owner: u64,
+        caller_owner: u64,
+        pid: u32,
+    ) -> bool {
         let mut buf = [0u8; 64];
         let mut len = self.copy_negotiated_version(file_owner, &mut buf);
         if len == 0 && file_owner != caller_owner {
             len = self.copy_negotiated_version(caller_owner, &mut buf);
         }
+        if len == 0 {
+            len = self.copy_pid_negotiated_version(pid, &mut buf);
+        }
+        parse_version_major(&buf[..len]).is_some_and(|major| major >= 620)
+    }
+
+    pub fn userspace_from_r620_for(&self, file_owner: u64, caller_owner: u64) -> bool {
+        self.userspace_from_r620_for_pid(file_owner, caller_owner, 0)
+    }
+
+    /// `true` when `pid` has a recorded negotiated or `CMD_BUILD_VERSION*`-served version
+    /// from R620 or later (`620.x`, `630.x`, ...).
+    pub fn pid_is_r620(&self, pid: u32) -> bool {
+        let mut buf = [0u8; 64];
+        let len = self.copy_pid_negotiated_version(pid, &mut buf);
         parse_version_major(&buf[..len]).is_some_and(|major| major >= 620)
     }
 
@@ -562,8 +668,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .is_some_and(|facts| facts.uses_gsp_rm())
     }
 
-    /// Executes `NV_ESC_CHECK_VERSION_STR` (`0xd2`) for file `owner`.
-    pub fn check_version_str(&mut self, owner: u64, bytes: &mut [u8]) -> i32 {
+    /// Executes `NV_ESC_CHECK_VERSION_STR` (`0xd2`) for file `owner` and process `pid`.
+    pub fn check_version_str_for_pid(&mut self, owner: u64, pid: u32, bytes: &mut [u8]) -> i32 {
         let mut cur_buf = [0u8; 64];
         let cur_len = self.copy_negotiated_version(owner, &mut cur_buf);
         let cur_slice = (cur_len > 0).then_some(&cur_buf[..cur_len]);
@@ -575,9 +681,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         #[cfg(not(test))]
         let store = client::global_version_store();
         let slots = &mut self.negotiated_versions;
+        let pid_versions = &mut self.pid_negotiated_versions;
+        let pid_next = &mut self.pid_negotiated_next;
         store.perform_version_check(bytes, cur_slice, |negotiated| {
-            Self::set_negotiated_version_in(slots, owner, negotiated)
+            let ok = Self::set_negotiated_version_in(slots, owner, negotiated);
+            if ok {
+                Self::record_pid_version_in(pid_versions, pid_next, pid, negotiated);
+            }
+            ok
         })
+    }
+
+    /// Executes `NV_ESC_CHECK_VERSION_STR` (`0xd2`) for file `owner`.
+    pub fn check_version_str(&mut self, owner: u64, bytes: &mut [u8]) -> i32 {
+        self.check_version_str_for_pid(owner, 0, bytes)
     }
 
     /// The cache key of a request the cache may answer or keep: the command is cacheable
@@ -637,6 +754,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// selection while keeping `call.caller.owner` (which may be a `NV_ESC_REGISTER_FD` target)
     /// for RM handle checks.
     pub fn prepare_with_file_owner(&self, call: &Call, file_owner: u64, top: &mut [u8]) -> Step {
+        self.prepare_with_file_owner_gsp(call, file_owner, top, false)
+    }
+
+    /// [`Self::prepare_with_file_owner`] with an optional `parent_is_gsp_override` for parents
+    /// owned by the GSP-RM mirror (such as `0xa06c` TSGs that are absent from `self.classes`).
+    pub fn prepare_with_file_owner_gsp(
+        &self,
+        call: &Call,
+        file_owner: u64,
+        top: &mut [u8],
+        parent_is_gsp_override: bool,
+    ) -> Step {
         let Call {
             caller,
             escape,
@@ -675,8 +804,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         // native server builds, keeps the table's R580 size.
                         let len = if len as usize == r620_translate::SIZE_580_CHANNEL_ALLOC
                             && r620_translate::is_channel_alloc_class(class)
-                            && self.userspace_from_r620_for(file_owner, caller.owner)
-                            && self.alloc_parent_is_gsp(top)
+                            && self.userspace_from_r620_for_pid(
+                                file_owner,
+                                caller.owner,
+                                caller.pid,
+                            )
+                            && (parent_is_gsp_override || self.alloc_parent_is_gsp(top))
                         {
                             r620_translate::SIZE_620_CHANNEL_ALLOC as u32
                         } else {
@@ -2901,7 +3034,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return self.handle_os_unix_fd_control(os, caller, request, params);
             }
             // Commands of the client object read the GPU table and no object state.
-            self.server.control_with_version(
+            let st = self.server.control_with_version(
                 caller,
                 request,
                 params,
@@ -2910,7 +3043,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 writes,
                 store,
                 neg_slice,
-            )
+            );
+            if st == status::OK
+                && ((request.cmd == client::CMD_BUILD_VERSION && writes.count > 0)
+                    || request.cmd == client::CMD_BUILD_VERSION_V2)
+            {
+                let mut eff_buf = [0u8; 64];
+                let eff_len = store.copy_effective(&mut eff_buf, neg_slice);
+                if neg_slice.is_none() {
+                    let _ = Self::set_negotiated_version_in(
+                        &mut self.negotiated_versions,
+                        file_owner,
+                        &eff_buf[..eff_len],
+                    );
+                }
+                Self::record_pid_version_in(
+                    &mut self.pid_negotiated_versions,
+                    &mut self.pid_negotiated_next,
+                    caller.pid,
+                    &eff_buf[..eff_len],
+                );
+            }
+            st
         } else if request.cmd == 0x00da_0001 {
             self.handle_semsurf_ref_memory(caller, request, params)
         } else if matches!(request.cmd, 0x00da_0003..=0x00da_0005) {
@@ -4235,14 +4389,18 @@ mod version_negotiation_tests {
     use super::*;
     use nv_rs_abi::{RmApiVersion, Wire};
 
-    fn caller_for(owner: u64) -> Caller {
+    fn caller_for_pid(owner: u64, pid: u32) -> Caller {
         Caller {
             owner,
-            pid: 0,
+            pid,
             admin: false,
             gpu_access: 0,
             pinned: false,
         }
+    }
+
+    fn caller_for(owner: u64) -> Caller {
+        caller_for_pid(owner, 0)
     }
 
     fn read_cstr(bytes: &[u8]) -> &[u8] {
@@ -4443,6 +4601,164 @@ mod version_negotiation_tests {
         // Unnegotiated standalone file keeps 368 B even when the host advertises 620.73.04.
         assert_eq!(prepare_channel(plain_fd, plain_fd, true), 368);
         assert!(!node.userspace_from_r620(plain_fd));
+    }
+
+    #[test]
+    fn r620_channel_alloc_under_gsp_tsg_parent_not_in_classes() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"620.70.10");
+
+        let (owner_a, owner_b, plain_fd) = (0x8001u64, 0x8002u64, 0x8003u64);
+        assert_eq!(
+            run_version_ioctl(&mut node, owner_a, true, 0, b"620.70.10").0,
+            0
+        );
+        assert_eq!(
+            run_version_ioctl(&mut node, owner_b, true, 0, b"580.178.04").0,
+            0
+        );
+
+        let client = 0xc1d0_0001u32;
+        alloc_root(&mut node, owner_a, client);
+        let tsg_parent = 0x5c00_0013u32; // Mirrored in gsp_route, absent from node.classes
+
+        let prepare_channel = |owner: u64, parent_is_gsp: bool| {
+            let mut top = [0u8; 48];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, tsg_parent);
+            set_word(&mut top, 8, 0x5c00_001a);
+            set_word(&mut top, 12, 0xc56f);
+            top[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+            let call = Call {
+                caller: caller_for(owner),
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            };
+            match node.prepare_with_file_owner_gsp(&call, owner, &mut top, parent_is_gsp) {
+                Step::Copy { len, .. } => len,
+                Step::Finish(rc) => panic!("RM_ALLOC refused: {rc}"),
+            }
+        };
+
+        assert_eq!(prepare_channel(owner_a, true), 376);
+        assert_eq!(prepare_channel(owner_b, true), 368);
+        assert_eq!(prepare_channel(plain_fd, true), 368);
+        assert_eq!(prepare_channel(owner_a, false), 368);
+    }
+
+    #[test]
+    fn build_version_query_records_r620_abi_for_channel_alloc() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"620.70.10");
+
+        let (owner, plain_fd) = (0x9001u64, 0x9002u64);
+        let client = 0xc1d0_0001u32;
+        alloc_root(&mut node, owner, client);
+
+        // Before calling CMD_BUILD_VERSION (0x101) or 0xd2, neither fd recorded an R620 ABI.
+        assert!(!node.userspace_from_r620(owner));
+        assert!(!node.userspace_from_r620(plain_fd));
+
+        // libcuda.so.620.70.10 queries CMD_BUILD_VERSION (0x0000_0101) without 0xd2.
+        let v1 = query_build_version_v1(&mut node, owner, client);
+        assert_eq!(read_cstr(&v1), b"620.70.10");
+
+        // Now `owner` recorded R620 from CMD_BUILD_VERSION, while `plain_fd` did not.
+        assert!(node.userspace_from_r620(owner));
+        assert!(!node.userspace_from_r620(plain_fd));
+
+        let prepare_channel = |fd_owner: u64| {
+            let mut atop = [0u8; 48];
+            set_word(&mut atop, 0, client);
+            set_word(&mut atop, 4, 0x5c00_0013); // TSG in GSP mirror
+            set_word(&mut atop, 8, 0x5c00_001a);
+            set_word(&mut atop, 12, 0xc56f);
+            atop[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+            let acall = Call {
+                caller: caller_for(fd_owner),
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            };
+            match node.prepare_with_file_owner_gsp(&acall, fd_owner, &mut atop, true) {
+                Step::Copy { len, .. } => len,
+                Step::Finish(rc) => panic!("RM_ALLOC refused: {rc}"),
+            }
+        };
+
+        assert_eq!(prepare_channel(owner), 376);
+        assert_eq!(prepare_channel(plain_fd), 368);
+    }
+
+    #[test]
+    fn build_version_on_closed_probe_fd_preserves_r620_abi_for_same_pid() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"620.70.10");
+
+        let (probe_fd, long_fd, other_pid_fd) = (0x9101u64, 0x9102u64, 0x9103u64);
+        let (probe_client, main_client, other_client) =
+            (0xc1d0_1001u32, 0xc1d0_1002u32, 0xc1d0_1003u32);
+        let (cuda_pid, other_pid) = (4242u32, 5353u32);
+
+        // Process opens a short-lived probe /dev/nvidiactl fd, allocates a temporary client,
+        // queries CMD_BUILD_VERSION (0x101), and closes the probe fd.
+        alloc_root(&mut node, probe_fd, probe_client);
+
+        let mut top = [0u8; 32];
+        set_word(&mut top, 0, probe_client);
+        set_word(&mut top, 4, probe_client);
+        set_word(&mut top, 8, client::CMD_BUILD_VERSION);
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        set_word(&mut top, 24, 40);
+        let mut params = [0u8; 40];
+        set_word(&mut params, 0, 80);
+        for index in 0..3 {
+            params[8 + 8 * index..16 + 8 * index]
+                .copy_from_slice(&(0x1000u64 * (index as u64 + 1)).to_le_bytes());
+        }
+        let mut writes = UserWrites::default();
+        assert_eq!(
+            node.execute(
+                &Call {
+                    caller: caller_for_pid(probe_fd, cuda_pid),
+                    escape: escape::RM_CONTROL,
+                    control_node: true,
+                },
+                &mut top,
+                &mut params,
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&top, 28), status::OK.0);
+        assert_eq!(read_cstr(writes.text(0)), b"620.70.10");
+
+        node.close(probe_fd);
+
+        // Same PID opens a fresh /dev/nvidiactl fd and allocates 0xc56f without repeating 0x101/0xd2.
+        alloc_root(&mut node, long_fd, main_client);
+        alloc_root(&mut node, other_pid_fd, other_client);
+
+        let prepare_channel = |fd_owner: u64, pid: u32, hclient: u32| {
+            let mut atop = [0u8; 48];
+            set_word(&mut atop, 0, hclient);
+            set_word(&mut atop, 4, 0x5c00_0013);
+            set_word(&mut atop, 8, 0x5c00_001a);
+            set_word(&mut atop, 12, 0xc56f);
+            atop[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+            let acall = Call {
+                caller: caller_for_pid(fd_owner, pid),
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            };
+            match node.prepare_with_file_owner_gsp(&acall, fd_owner, &mut atop, true) {
+                Step::Copy { len, .. } => len,
+                Step::Finish(rc) => panic!("RM_ALLOC refused: {rc}"),
+            }
+        };
+
+        assert_eq!(prepare_channel(long_fd, cuda_pid, main_client), 376);
+        // Unnegotiated other PID still gets the R580 368-byte struct layout.
+        assert_eq!(prepare_channel(other_pid_fd, other_pid, other_client), 368);
     }
 
     fn ga102_gpu() -> system::Gpu {
