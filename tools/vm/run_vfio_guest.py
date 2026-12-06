@@ -396,13 +396,55 @@ def stage_busybox(fs: Path, src: Path | None = None) -> None:
             shutil.copy2(Path(os.path.realpath(real)), target)
 
 
-def stock_drm_preload_line(kver: str) -> str:
+def stock_drm_preload_line(kver: str, staged_drm: bool = False) -> str:
     """The `insmod drm.ko` that must precede stock `nvidia.ko`.
 
     Best-effort on purpose: CONFIG_DRM is built in on PVE and several distro kernels, so
     `drm.ko` does not exist there, and a hard `insmod ... && \\` chain aborts the whole stock
     arm before `nvidia.ko` is ever tried."""
+    if staged_drm:
+        return "insmod /kmods/drm.ko 2>/dev/null || true"
     return f"insmod /usr/lib/modules/{kver}/kernel/drivers/gpu/drm/drm.ko 2>/dev/null || true"
+
+
+def stage_stock_kmods(
+    kbase: Path,
+    builtin_lines: set[str],
+    initramfs_kmods_dir: Path,
+    host_stock_dir: Path,
+) -> Tuple[bool, bool]:
+    """Stages host `drm.ko` (when modular) and decompresses compressed DKMS `nvidia*.ko.*`.
+
+    Returns `(staged_drm, staged_stock)`. `staged_stock` is True when both `updates/dkms/nvidia.ko`
+    and `updates/dkms/nvidia-uvm.ko` exist on the host and at least one is compressed
+    (`.zst`/`.xz`/`.gz`), in which case both are materialized as uncompressed `.ko` files under
+    `host_stock_dir` for the guest's `insmod`.
+    """
+    drm_kind, drm_src = resolve_host_kmod_kind(kbase, "kernel/drivers/gpu/drm/drm.ko", builtin_lines)
+    if drm_kind not in ("builtin", "missing") and drm_src is not None:
+        initramfs_kmods_dir.mkdir(parents=True, exist_ok=True)
+        stage_host_kmod(drm_kind, drm_src, initramfs_kmods_dir / "drm.ko")
+        staged_drm = True
+    else:
+        staged_drm = False
+
+    nv_kind, nv_src = resolve_host_kmod_kind(kbase, "updates/dkms/nvidia.ko", builtin_lines)
+    uvm_kind, uvm_src = resolve_host_kmod_kind(kbase, "updates/dkms/nvidia-uvm.ko", builtin_lines)
+    if (
+        nv_kind not in ("builtin", "missing")
+        and uvm_kind not in ("builtin", "missing")
+        and nv_src is not None
+        and uvm_src is not None
+        and (nv_kind != "raw" or uvm_kind != "raw")
+    ):
+        host_stock_dir.mkdir(parents=True, exist_ok=True)
+        stage_host_kmod(nv_kind, nv_src, host_stock_dir / "nvidia.ko")
+        stage_host_kmod(uvm_kind, uvm_src, host_stock_dir / "nvidia-uvm.ko")
+        staged_stock = True
+    else:
+        staged_stock = False
+
+    return staged_drm, staged_stock
 
 
 def resolve_host_kmod_kind(kbase: Path, rel_ko: str, builtin_lines: Optional[set[str]] = None) -> Tuple[str, Optional[Path]]:
@@ -518,10 +560,19 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
 
     if driver == "stock":
+        host_stock_dir = out_dir / "stock-kmods"
+        staged_drm, staged_stock = stage_stock_kmods(kbase, builtin_lines, fs / "kmods", host_stock_dir)
+        if staged_stock:
+            rel_stock = host_stock_dir.relative_to(ROOT).as_posix()
+            stock_dir_init = f"""STOCK_DIR="/repo/{rel_stock}"
+[ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms"
+[ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/repo/target/stock-580-kmods\""""
+        else:
+            stock_dir_init = f"""STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms"
+[ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/repo/target/stock-580-kmods\""""
         load_block = f"""
-STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms"
-[ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/repo/target/stock-580-kmods"
-{stock_drm_preload_line(kver)}
+{stock_dir_init}
+{stock_drm_preload_line(kver, staged_drm=staged_drm)}
 insmod "$STOCK_DIR/nvidia.ko" {extra_modparams} && \\
 insmod "$STOCK_DIR/nvidia-uvm.ko" && \\
 echo "NV_RS_VFIO_INSMOD_OK $GPU_BDFS stock" || {{ echo "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS stock"; dmesg | tail -n 40; poweroff -f; }}
@@ -843,6 +894,50 @@ def run_self_check() -> int:
             "missing kmod resolution",
         )
 
+        # Stock drm.ko + compressed DKMS nvidia.ko.xz/nvidia-uvm.ko.xz staging.
+        _check(
+            stock_drm_preload_line("7.1.13", staged_drm=False)
+            == "insmod /usr/lib/modules/7.1.13/kernel/drivers/gpu/drm/drm.ko 2>/dev/null || true",
+            "unstaged stock drm preload line",
+        )
+        _check(
+            stock_drm_preload_line("7.1.13", staged_drm=True) == "insmod /kmods/drm.ko 2>/dev/null || true",
+            "staged stock drm preload line",
+        )
+        (kbase / "kernel/drivers/gpu/drm").mkdir(parents=True)
+        (kbase / "updates/dkms").mkdir(parents=True)
+        with lzma.open(kbase / "kernel/drivers/gpu/drm/drm.ko.xz", "wb") as f:
+            f.write(b"\x7fELFdrm-xz")
+        with lzma.open(kbase / "updates/dkms/nvidia.ko.xz", "wb") as f:
+            f.write(b"\x7fELFnv-xz")
+        with lzma.open(kbase / "updates/dkms/nvidia-uvm.ko.xz", "wb") as f:
+            f.write(b"\x7fELFuvm-xz")
+        init_kmods = kbase / "init_kmods"
+        host_stock = kbase / "host_stock"
+        _check(
+            stage_stock_kmods(kbase, set(), init_kmods, host_stock) == (True, True),
+            "stage compressed stock kmods",
+        )
+        _check((init_kmods / "drm.ko").read_bytes() == b"\x7fELFdrm-xz", "staged drm.ko bytes")
+        _check((host_stock / "nvidia.ko").read_bytes() == b"\x7fELFnv-xz", "staged nvidia.ko bytes")
+        _check((host_stock / "nvidia-uvm.ko").read_bytes() == b"\x7fELFuvm-xz", "staged nvidia-uvm.ko bytes")
+
+        # Raw DKMS .ko files do not need decompression into host_stock.
+        kbase_raw = kbase / "raw_host"
+        (kbase_raw / "kernel/drivers/gpu/drm").mkdir(parents=True)
+        (kbase_raw / "updates/dkms").mkdir(parents=True)
+        (kbase_raw / "kernel/drivers/gpu/drm/drm.ko").write_bytes(b"\x7fELFdrm-raw")
+        (kbase_raw / "updates/dkms/nvidia.ko").write_bytes(b"\x7fELFnv-raw")
+        (kbase_raw / "updates/dkms/nvidia-uvm.ko").write_bytes(b"\x7fELFuvm-raw")
+        init_kmods_raw = kbase / "init_kmods_raw"
+        host_stock_raw = kbase / "host_stock_raw"
+        _check(
+            stage_stock_kmods(kbase_raw, set(), init_kmods_raw, host_stock_raw) == (True, False),
+            "raw stock kmods should not duplicate into host_stock",
+        )
+        _check((init_kmods_raw / "drm.ko").read_bytes() == b"\x7fELFdrm-raw", "staged raw drm.ko bytes")
+        _check(not host_stock_raw.exists(), "raw host_stock dir should not be created")
+
     # 5. Active /dev/nvidia* holder scan: detects holders, tolerates vanishing pids, fails closed on errors.
     with tempfile.TemporaryDirectory() as td:
         proc = Path(td)
@@ -995,17 +1090,23 @@ def main() -> int:
 
     t0 = time.monotonic()
     timed_out = False
-    try:
-        proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=args.timeout)
-        out = proc.stdout + proc.stderr
-        rc = proc.returncode
-    except subprocess.TimeoutExpired as e:
-        timed_out = True
-        out = (e.stdout or b"").decode(errors="replace") + (e.stderr or b"").decode(errors="replace")
-        rc = None
+    log_out.parent.mkdir(parents=True, exist_ok=True)
+    with log_out.open("wb") as log_f:
+        try:
+            proc = subprocess.run(
+                qemu_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                timeout=args.timeout,
+            )
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            rc = None
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
-    log_out.write_text(out)
+    out = log_out.read_text(errors="replace")
     run_rc = None
     suite_json = None
     for line in out.splitlines():

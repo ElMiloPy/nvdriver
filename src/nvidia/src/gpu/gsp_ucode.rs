@@ -253,6 +253,7 @@ mod tests {
             assert_ne!(l, ol, "{f:?}");
         }
         assert!(booters_for(Tu10x, GspFwRelease::V620_73_04).is_none());
+        assert!(booters_for(Ga10x, GspFwRelease::V620_70_10).is_none());
     }
 
     #[test]
