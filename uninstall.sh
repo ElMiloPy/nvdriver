@@ -64,6 +64,7 @@ fi
 
 echo "== remove host configuration =="
 for f in \
+  /etc/modprobe.d/10-nvdriver-softdep.conf \
   /etc/modprobe.d/nvdriver.conf \
   /etc/modules-load.d/nvdriver.conf \
   /etc/udev/rules.d/70-nvdriver.rules \
