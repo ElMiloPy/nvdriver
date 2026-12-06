@@ -19,7 +19,9 @@ use crate::rmapi::status;
 
 pub const CMD_DISP_SYSTEM_GET_ACTIVE: u32 = 0x0073_010c;
 pub const CMD_DISP_SPECIFIC_HDCP_CTRL: u32 = 0x0073_0282;
+pub const CMD_DISP_DFP_INIT_MUX_DATA: u32 = 0x0073_1158;
 pub const CMD_DISP_DP_GET_CAPS: u32 = 0x0073_1369;
+pub const CMD_DISP_IS_MODE_POSSIBLE: u32 = 0xc372_0101;
 pub const CMD_GPU_GET_INFO_V2: u32 = 0x2080_0102;
 pub const CMD_GPU_GET_NAME_STRING: u32 = 0x2080_0110;
 pub const CMD_GPU_QUERY_ECC_STATUS: u32 = 0x2080_012f;
@@ -49,6 +51,24 @@ const DP_GET_CAPS_HEAD_BYTES: usize = 32;
 const DP_GET_CAPS_DSC_OFFSET_580: usize = 32;
 const DP_GET_CAPS_DSC_OFFSET_620: usize = 36;
 const DP_GET_CAPS_DSC_BYTES: usize = 28;
+
+pub const SIZE_580_DFP_INIT_MUX_DATA: usize = 12;
+pub const SIZE_620_DFP_INIT_MUX_DATA: usize = 16;
+
+// `NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS` (`0xc372_0101`): 2,048 B in both R580 and R620.
+// R620 inserted `NvBool bBiCubicScalingAllowed` at `+0x44` inside each 92-byte
+// `NVC372_CTRL_IMP_HEAD`, shifting `minFrameIdle..=dscTargetBppX16` (10 B) from
+// `+0x44..+0x4e` (R580) to `+0x46..+0x50` (R620) before `possibleDscSliceCountMask` (`+0x50`).
+pub const SIZE_IMP: usize = 2_048;
+const IMP_HEADS_OFFSET: usize = 8;
+const IMP_HEAD_COUNT: usize = 8;
+const IMP_HEAD_STRIDE: usize = 92;
+const IMP_HEAD_PREFIX: usize = 0x44;
+const IMP_HEAD_SHIFTED_580: usize = 0x44;
+const IMP_HEAD_SHIFTED_620: usize = 0x46;
+const IMP_HEAD_SHIFTED_LEN: usize = 10;
+const IMP_HEAD_TAIL: usize = 0x50;
+const IMP_WINDOWS_OFFSET: usize = 744;
 
 pub const SIZE_580_GPU_GET_INFO_V2: usize = 564;
 pub const SIZE_620_GPU_GET_INFO_V2: usize = 588;
@@ -287,6 +307,9 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
     match (cmd, params_len) {
         (CMD_DISP_SYSTEM_GET_ACTIVE, SIZE_620_DISP_GET_ACTIVE) => Some(SIZE_580_DISP_GET_ACTIVE),
         (CMD_DISP_SPECIFIC_HDCP_CTRL, SIZE_620_HDCP_CTRL) => Some(SIZE_580_HDCP_CTRL),
+        (CMD_DISP_DFP_INIT_MUX_DATA, SIZE_620_DFP_INIT_MUX_DATA) => {
+            Some(SIZE_580_DFP_INIT_MUX_DATA)
+        }
         (CMD_DISP_DP_GET_CAPS, SIZE_620_DISP_DP_GET_CAPS) => Some(SIZE_580_DISP_DP_GET_CAPS),
         (CMD_GPU_GET_INFO_V2, SIZE_620_GPU_GET_INFO_V2) => Some(SIZE_580_GPU_GET_INFO_V2),
         (CMD_GPU_GET_NAME_STRING, SIZE_620_GPU_GET_NAME) => Some(SIZE_580_GPU_GET_NAME),
@@ -359,12 +382,49 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             copy(v580_out, &r620_in[..SIZE_580_DISP_GET_ACTIVE]);
             Ok(())
         }
+        CMD_DISP_DFP_INIT_MUX_DATA
+            if r620_in.len() == SIZE_620_DFP_INIT_MUX_DATA
+                && v580_out.len() == SIZE_580_DFP_INIT_MUX_DATA =>
+        {
+            copy(v580_out, &r620_in[..SIZE_580_DFP_INIT_MUX_DATA]);
+            Ok(())
+        }
         CMD_DISP_DP_GET_CAPS
             if r620_in.len() == SIZE_620_DISP_DP_GET_CAPS
                 && v580_out.len() == SIZE_580_DISP_DP_GET_CAPS =>
         {
             // Input fields: subDeviceInstance (+0) and sorIndex (+4).
             copy(&mut v580_out[..8], &r620_in[..8]);
+            Ok(())
+        }
+        CMD_DISP_IS_MODE_POSSIBLE if r620_in.len() == SIZE_IMP && v580_out.len() == SIZE_IMP => {
+            copy(
+                &mut v580_out[..IMP_HEADS_OFFSET],
+                &r620_in[..IMP_HEADS_OFFSET],
+            );
+            let mut i = 0usize;
+            while i < IMP_HEAD_COUNT {
+                let h = IMP_HEADS_OFFSET + i * IMP_HEAD_STRIDE;
+                copy(
+                    &mut v580_out[h..h + IMP_HEAD_PREFIX],
+                    &r620_in[h..h + IMP_HEAD_PREFIX],
+                );
+                copy(
+                    &mut v580_out
+                        [h + IMP_HEAD_SHIFTED_580..h + IMP_HEAD_SHIFTED_580 + IMP_HEAD_SHIFTED_LEN],
+                    &r620_in
+                        [h + IMP_HEAD_SHIFTED_620..h + IMP_HEAD_SHIFTED_620 + IMP_HEAD_SHIFTED_LEN],
+                );
+                copy(
+                    &mut v580_out[h + IMP_HEAD_TAIL..h + IMP_HEAD_STRIDE],
+                    &r620_in[h + IMP_HEAD_TAIL..h + IMP_HEAD_STRIDE],
+                );
+                i += 1;
+            }
+            copy(
+                &mut v580_out[IMP_WINDOWS_OFFSET..SIZE_IMP],
+                &r620_in[IMP_WINDOWS_OFFSET..SIZE_IMP],
+            );
             Ok(())
         }
         CMD_GPU_GET_NAME_STRING
@@ -520,6 +580,14 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             zero(&mut r620_out[SIZE_580_DISP_GET_ACTIVE..SIZE_620_DISP_GET_ACTIVE]);
             Ok(())
         }
+        CMD_DISP_DFP_INIT_MUX_DATA
+            if v580_in.len() == SIZE_580_DFP_INIT_MUX_DATA
+                && r620_out.len() == SIZE_620_DFP_INIT_MUX_DATA =>
+        {
+            copy(&mut r620_out[..SIZE_580_DFP_INIT_MUX_DATA], v580_in);
+            zero(&mut r620_out[SIZE_580_DFP_INIT_MUX_DATA..SIZE_620_DFP_INIT_MUX_DATA]);
+            Ok(())
+        }
         CMD_DISP_DP_GET_CAPS
             if v580_in.len() == SIZE_580_DISP_DP_GET_CAPS
                 && r620_out.len() == SIZE_620_DISP_DP_GET_CAPS =>
@@ -535,6 +603,15 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                     ..DP_GET_CAPS_DSC_OFFSET_620 + DP_GET_CAPS_DSC_BYTES],
                 &v580_in[DP_GET_CAPS_DSC_OFFSET_580
                     ..DP_GET_CAPS_DSC_OFFSET_580 + DP_GET_CAPS_DSC_BYTES],
+            );
+            Ok(())
+        }
+        CMD_DISP_IS_MODE_POSSIBLE if v580_in.len() == SIZE_IMP && r620_out.len() == SIZE_IMP => {
+            // Keep caller's R620 `head[]` intact; outputs (`bIsPossible` at +1904 onward)
+            // match bit-for-bit from `window[]` (+744) through end of struct.
+            copy(
+                &mut r620_out[IMP_WINDOWS_OFFSET..SIZE_IMP],
+                &v580_in[IMP_WINDOWS_OFFSET..SIZE_IMP],
             );
             Ok(())
         }
@@ -1826,5 +1903,79 @@ mod tests {
         assert_eq!(rd32(&ctl_r620, 0x3114), 0x1);
         assert_eq!(rd32(&ctl_r620, 0x35f0), 0x1);
         assert_eq!(rd32(&ctl_r620, 0x3118), 0xdead_beef);
+
+        // 0x0073_1158 (DFP_INIT_MUX_DATA): 16 B <-> 12 B.
+        let mut mux_r620 = [0u8; SIZE_620_DFP_INIT_MUX_DATA];
+        let mut mux_v580 = [0u8; SIZE_580_DFP_INIT_MUX_DATA];
+        mux_r620[..SIZE_580_DFP_INIT_MUX_DATA]
+            .copy_from_slice(&[1, 2, 3, 4, 0x10, 0x20, 0x30, 0x40, 0xaa, 0xbb, 0xcc, 0xdd]);
+        mux_r620[12..16].copy_from_slice(&[0xee, 0xff, 0, 0]);
+        encode_single_req(CMD_DISP_DFP_INIT_MUX_DATA, &mux_r620, &mut mux_v580).unwrap();
+        assert_eq!(
+            &mux_v580,
+            &[1, 2, 3, 4, 0x10, 0x20, 0x30, 0x40, 0xaa, 0xbb, 0xcc, 0xdd]
+        );
+        mux_r620.fill(0x55);
+        decode_single_reply(CMD_DISP_DFP_INIT_MUX_DATA, &mux_v580, &mut mux_r620).unwrap();
+        assert_eq!(
+            &mux_r620[..12],
+            &[1, 2, 3, 4, 0x10, 0x20, 0x30, 0x40, 0xaa, 0xbb, 0xcc, 0xdd]
+        );
+        assert_eq!(&mux_r620[12..16], &[0, 0, 0, 0]);
+
+        // 0xc372_0101 (IS_MODE_POSSIBLE): 92-byte NVC372_CTRL_IMP_HEAD shift (+0x46 -> +0x44).
+        let mut imp_r620 = vec![0u8; SIZE_IMP];
+        let mut imp_v580 = vec![0u8; SIZE_IMP];
+        imp_r620[4] = 1; // numHeads
+        imp_r620[5] = 2; // numWindows
+        for idx in [0usize, 7usize] {
+            let h = IMP_HEADS_OFFSET + idx * IMP_HEAD_STRIDE;
+            imp_r620[h] = idx as u8;
+            wr32(&mut imp_r620, h + 0x04, 594_000); // maxPixelClkKHz (4K60)
+            imp_r620[h + 0x43] = 1; // bLtmAllowed
+            imp_r620[h + 0x44] = 1; // R620 bBiCubicScalingAllowed
+            imp_r620[h + 0x45] = 0x77; // R620 pad
+                                       // R620 minFrameIdle (leading=90, trailing=8 -> u16 LE), lut=2, cursor=8, tileMask=1, bEnableDsc=1, dscBpp=0x0080
+            imp_r620[h + 0x46..h + 0x4a].copy_from_slice(&[90, 0, 8, 0]);
+            imp_r620[h + 0x4a] = 2; // lut (NVC372_CTRL_IMP_LUT_USAGE_1025)
+            imp_r620[h + 0x4b] = 8; // cursorSize32p
+            imp_r620[h + 0x4c] = 1; // tileMask
+            imp_r620[h + 0x4d] = 1; // bEnableDsc
+            imp_r620[h + 0x4e..h + 0x50].copy_from_slice(&[0x80, 0x00]); // dscTargetBppX16
+            wr32(&mut imp_r620, h + 0x50, 0x5); // possibleDscSliceCountMask
+            imp_r620[h + 0x5b] = 1; // bDisableMidFrameAndDWCFWatermark
+        }
+        imp_r620[IMP_WINDOWS_OFFSET + 8] = 0x42;
+        wr32(&mut imp_r620, 1896, 0x2); // options = NEED_MIN_VPSTATE
+        encode_single_req(CMD_DISP_IS_MODE_POSSIBLE, &imp_r620, &mut imp_v580).unwrap();
+        for idx in [0usize, 7usize] {
+            let h = IMP_HEADS_OFFSET + idx * IMP_HEAD_STRIDE;
+            assert_eq!(rd32(&imp_v580, h + 0x04), 594_000);
+            assert_eq!(imp_v580[h + 0x43], 1);
+            assert_eq!(&imp_v580[h + 0x44..h + 0x48], &[90, 0, 8, 0]);
+            assert_eq!(imp_v580[h + 0x48], 2); // R580 lut
+            assert_eq!(imp_v580[h + 0x49], 8); // R580 cursorSize32p
+            assert_eq!(imp_v580[h + 0x4a], 1); // R580 tileMask
+            assert_eq!(imp_v580[h + 0x4b], 1); // R580 bEnableDsc
+            assert_eq!(&imp_v580[h + 0x4c..h + 0x4e], &[0x80, 0x00]); // dscTargetBppX16
+            assert_eq!(&imp_v580[h + 0x4e..h + 0x50], &[0, 0]); // R580 alignment pad
+            assert_eq!(rd32(&imp_v580, h + 0x50), 0x5);
+            assert_eq!(imp_v580[h + 0x5b], 1);
+        }
+        assert_eq!(imp_v580[IMP_WINDOWS_OFFSET + 8], 0x42);
+        assert_eq!(rd32(&imp_v580, 1896), 0x2);
+
+        imp_v580[1904] = 1; // bIsPossible = TRUE
+        wr32(&mut imp_v580, 1924, 1_500_000); // minRequiredBandwidthKBPS
+        wr32(&mut imp_v580, 1972, 675_000); // dispClkKHz
+        imp_v580[2036..2044].copy_from_slice(b"HUBCLK\0\0"); // worstCaseDomain
+        decode_single_reply(CMD_DISP_IS_MODE_POSSIBLE, &imp_v580, &mut imp_r620).unwrap();
+        // Reply decode preserves R620 head inputs and copies output block.
+        assert_eq!(imp_r620[IMP_HEADS_OFFSET + 0x44], 1);
+        assert_eq!(imp_r620[IMP_HEADS_OFFSET + 0x4a], 2);
+        assert_eq!(imp_r620[1904], 1);
+        assert_eq!(rd32(&imp_r620, 1924), 1_500_000);
+        assert_eq!(rd32(&imp_r620, 1972), 675_000);
+        assert_eq!(&imp_r620[2036..2044], b"HUBCLK\0\0");
     }
 }

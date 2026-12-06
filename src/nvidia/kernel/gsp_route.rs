@@ -1679,8 +1679,15 @@ pub(crate) fn pre(
         );
         return None; // other controls with user pointers: nvdriver's own
     }
-    if let Some(target_len) = nv_rs_core::rmapi::r620_translate::target_580_size(cmd, params.len())
-    {
+    let r620_target = nv_rs_core::rmapi::r620_translate::target_580_size(cmd, params.len()).or_else(
+        || {
+            (cmd == nv_rs_core::rmapi::r620_translate::CMD_DISP_IS_MODE_POSSIBLE
+                && params.len() == nv_rs_core::rmapi::r620_translate::SIZE_IMP
+                && node.is_r620_owner(owner))
+            .then_some(nv_rs_core::rmapi::r620_translate::SIZE_IMP)
+        },
+    );
+    if let Some(target_len) = r620_target {
         return forward_r620_resized_gsp(g, client, object, cmd, target_len, top, params);
     }
     let r = g.rm_control_with_copyback(client, object, cmd, params);
