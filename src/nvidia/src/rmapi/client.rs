@@ -484,6 +484,16 @@ impl VersionStore {
             -22
         }
     }
+
+    /// Adopts `version` as the active auto-mode driver version (used when an in-kernel R620+
+    /// modeset bridge completes its `nv_rs_modeset_get_rm_ops_r620` handshake while
+    /// `driver_version=auto` is enabled and `strict_version_check` is off).
+    pub fn adopt_auto_version(&self, version: &[u8]) {
+        if !version.is_empty() && self.is_auto_mode() && !self.is_strict_check() {
+            self.set_override(version);
+            self.auto_negotiated.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// The userspace release that still supports pre-GSP GPUs (R590+ dropped Maxwell..Volta).
@@ -535,6 +545,11 @@ pub fn strict_version_check() -> bool {
 
 pub fn set_auto_driver_version(auto: bool) {
     GLOBAL_VERSION_STORE.set_auto_mode(auto);
+}
+
+/// Adopts `version` in `auto` mode (`driver_version=auto`, `strict_version_check=0`).
+pub fn adopt_auto_driver_version(version: &[u8]) {
+    GLOBAL_VERSION_STORE.adopt_auto_version(version);
 }
 
 pub fn is_auto_driver_version() -> bool {
@@ -2300,5 +2315,38 @@ pub(crate) mod tests {
             store.perform_version_check(&mut bad, Some(b"580.999.99"), |_| true),
             -22
         );
+    }
+
+    #[test]
+    fn adopt_auto_version_updates_auto_non_strict_only() {
+        let store = VersionStore::new();
+        let mut out = [0u8; 64];
+
+        // Auto + non-strict adopts R620 bridge version.
+        store.set_auto_mode(true);
+        store.set_strict_check(false);
+        store.set_configured(b"620.73.04");
+        store.set_override(b"620.73.04");
+        store.adopt_auto_version(b"620.70.10");
+        let len = store.copy_version(&mut out);
+        assert_eq!(&out[..len], b"620.70.10");
+
+        // Pre-GSP auto preference no longer overrides once auto_negotiated is set.
+        assert!(!store.prefer_pre_gsp_auto_default());
+
+        // Strict mode ignores adopt_auto_version.
+        store.set_strict_check(true);
+        store.set_override(b"620.73.04");
+        store.adopt_auto_version(b"620.70.10");
+        let len = store.copy_version(&mut out);
+        assert_eq!(&out[..len], b"620.73.04");
+
+        // Explicit non-auto mode ignores adopt_auto_version.
+        store.set_strict_check(false);
+        store.set_auto_mode(false);
+        store.set_override(b"580.178.04");
+        store.adopt_auto_version(b"620.70.10");
+        let len = store.copy_version(&mut out);
+        assert_eq!(&out[..len], b"580.178.04");
     }
 }

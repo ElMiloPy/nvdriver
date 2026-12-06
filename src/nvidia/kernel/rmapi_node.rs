@@ -3483,6 +3483,8 @@ pub(crate) unsafe fn set_modeset_negotiated_version(version: &[u8]) {
                 version,
             );
         }
+        let _ver_guard = VersionLockGuard::acquire();
+        nv_rs_core::rmapi::client::adopt_auto_driver_version(version);
     }
 }
 
