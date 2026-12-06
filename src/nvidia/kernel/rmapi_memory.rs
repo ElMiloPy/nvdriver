@@ -123,6 +123,12 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
         -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_num_phys_pages(token: u64, num_pages: *mut u32) -> u32;
+    fn nv_rs_rmapi_os_get_phys_pages(
+        token: u64,
+        pages_out_addr: u64,
+        num_pages: *mut u32,
+    ) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
@@ -504,6 +510,27 @@ impl OsMemory for KernelOs {
         // SAFETY: the out pointer is a live local; the caller holds the node mutex.
         match unsafe { nv_rs_rmapi_os_page_dma(gpu, pages, page_index, &mut dma) } {
             0 => Ok(dma),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn num_phys_pages(&mut self, pages: OsToken) -> Result<u32, NvStatus> {
+        let mut num_pages = 0u32;
+        // SAFETY: the out pointer is a live local; the caller holds the node mutex.
+        match unsafe { nv_rs_rmapi_os_num_phys_pages(pages, &mut num_pages) } {
+            0 => Ok(num_pages),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn get_phys_pages(
+        &mut self,
+        pages: OsToken,
+        pages_out_addr: u64,
+        max_pages: u32,
+    ) -> Result<u32, NvStatus> {
+        let mut num_pages = max_pages;
+        // SAFETY: `pages_out_addr` is supplied by kernel caller (`nvidia-modeset`); node mutex held.
+        match unsafe { nv_rs_rmapi_os_get_phys_pages(pages, pages_out_addr, &mut num_pages) } {
+            0 => Ok(num_pages),
             error => Err(NvStatus(error)),
         }
     }

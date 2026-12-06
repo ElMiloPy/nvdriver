@@ -636,9 +636,11 @@ static u64 nv_rs_rmapi_total_max_pages(void)
 #define NV_RS_STATUS_INSUFFICIENT_RESOURCES 0x1a
 #define NV_RS_STATUS_INVALID_ADDRESS 0x1e
 #define NV_RS_STATUS_INVALID_ARGUMENT 0x1f
+#define NV_RS_STATUS_INVALID_STATE 0x40
 #define NV_RS_STATUS_NO_MEMORY 0x51
 #define NV_RS_STATUS_NOT_SUPPORTED 0x56
 #define NV_RS_STATUS_OBJECT_NOT_FOUND 0x57
+#define NV_RS_STATUS_OUT_OF_RANGE 0x5b
 #define NV_RS_STATUS_STATE_IN_USE 0x63
 /* Rust-owned allocation/refcount/budget registry (src/nvidia/kernel/rmapi_memory.rs). */
 bool nv_rs_alloc_reg_can_admit(u64 count, bool user_pinned, u64 pool_pages,
@@ -1860,6 +1862,8 @@ u32 nv_rs_rmapi_os_kernel_read_u64(u64 token, u64 offset, u64 *val_out);
 void nv_rs_rmapi_os_kernel_unmap_io(u64 address);
 u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t length);
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
+u32 nv_rs_rmapi_os_num_phys_pages(u64 token, u32 *num_pages);
+u32 nv_rs_rmapi_os_get_phys_pages(u64 token, u64 pages_out_addr, u32 *num_pages);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
 u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
 void nv_rs_rmapi_os_flush_gpu_cache(void);
@@ -2746,6 +2750,57 @@ u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys)
         *phys = alloc->external_dma_addrs[page_index];
     else
         *phys = (u64)page_to_phys(alloc->pages[page_index]);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
+}
+
+/* Returns the 4 KiB page count of a backing sysmem allocation (0x003e_0102).
+ * External DMA allocations (OS_SGT_PTR) do not own host struct page pointers and
+ * return NV_RS_STATUS_INVALID_STATE, matching stock osGetNumMemoryPages. */
+u32 nv_rs_rmapi_os_num_phys_pages(u64 token, u32 *num_pages)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    u32 rc = 0;
+
+    if (!num_pages)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc || alloc->external_dma)
+        rc = NV_RS_STATUS_INVALID_STATE;
+    else if (alloc->count > (u64)U32_MAX)
+        rc = NV_RS_STATUS_OUT_OF_RANGE;
+    else
+        *num_pages = (u32)alloc->count;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
+}
+
+/* Copies struct page * pointers of a backing sysmem allocation into a kernel buffer
+ * supplied by nvidia-modeset (0x003e_0103), updating *num_pages to the copied count. */
+u32 nv_rs_rmapi_os_get_phys_pages(u64 token, u64 pages_out_addr, u32 *num_pages)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    struct page **pages_out = (struct page **)(uintptr_t)pages_out_addr;
+    u32 rc = 0;
+
+    if (!num_pages || !pages_out)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc || alloc->external_dma) {
+        rc = NV_RS_STATUS_INVALID_STATE;
+    } else {
+        u32 avail = (alloc->count > (u64)U32_MAX) ? U32_MAX : (u32)alloc->count;
+        u32 page_count = (*num_pages < avail) ? *num_pages : avail;
+        u32 i;
+
+        for (i = 0; i < page_count; i++)
+            pages_out[i] = alloc->pages[i];
+        *num_pages = page_count;
+    }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return rc;
 }

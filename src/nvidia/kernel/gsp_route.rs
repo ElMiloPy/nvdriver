@@ -742,6 +742,11 @@ pub(crate) fn pre(
         return None;
     }
     let (client, object, cmd) = (rd(top, 0), rd(top, 4), rd(top, 8));
+    // Kernel-only sysmem `struct page *` queries (`NV003E_CTRL_CMD_GET_SURFACE_*PHYS_PAGES`):
+    // resolved directly against the host `nv_rs_rmapi_alloc` page array.
+    if matches!(cmd, 0x003e_0102 | 0x003e_0103) {
+        return None;
+    }
     // Host-side Display Context DMA instance memory controls (580.196.07
     // `ctxdmaCtrlCmd{Bind,Unbind,Update}Contextdma_IMPL` -> `instmem{Bind,Unbind,Update}ContextDma_IMPL`):
     // `0x0002` (`NV01_CONTEXT_DMA`) lives 100% host-side in open-RM and is not mirrored on GSP-RM.

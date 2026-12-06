@@ -1904,6 +1904,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if request.flags & CONTROL_FLAG_SERIALIZED != 0 {
             return status::LIB_RM_VERSION_MISMATCH;
         }
+        if matches!(
+            request.cmd,
+            crate::rmapi::memory::CMD_SYSMEM_NUM_PHYS_PAGES
+                | crate::rmapi::memory::CMD_SYSMEM_PHYS_PAGES
+        ) && !caller.is_kernel()
+        {
+            return status::INSUFFICIENT_PERMISSIONS;
+        }
         if object.internal_class != CLIENT_CLASS_ID {
             return objects.control(&object, method, params);
         }

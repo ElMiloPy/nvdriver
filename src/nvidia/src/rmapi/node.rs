@@ -5768,4 +5768,426 @@ mod version_negotiation_tests {
             status::OK
         );
     }
+
+    #[test]
+    fn sysmem_phys_pages_controls_enforce_kernel_and_return_page_ptrs() {
+        use crate::rmapi::memory::OsToken;
+        const EXT_TOKEN: u64 = 0xE777;
+        const SYS_TOKEN: u64 = 0x5155;
+        const PAGE_COUNT: u32 = 4;
+        const FAKE_KBUF: u64 = 0xffff_8881_2345_6000;
+
+        struct PageOs {
+            ext_locked: bool,
+            force_invalid_state: bool,
+            last_out_addr: u64,
+            last_max_pages: u32,
+        }
+        impl OsMemory for PageOs {
+            fn alloc_pages(
+                &mut self,
+                _: u32,
+                count: u64,
+                _: u64,
+                _: bool,
+                _: u32,
+                _: i32,
+            ) -> Result<OsToken, NvStatus> {
+                assert_eq!(count, u64::from(PAGE_COUNT));
+                Ok(SYS_TOKEN)
+            }
+            fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+            fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+                Ok(())
+            }
+            fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+            fn user_map(
+                &mut self,
+                _: OsToken,
+                _: u64,
+                _: u32,
+                _: u64,
+                _: u32,
+            ) -> Result<u64, NvStatus> {
+                Ok(0x4000_0000)
+            }
+            fn user_unmap(&mut self, _: OsToken, _: u64) {}
+            fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+                None
+            }
+            fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+                status::OK
+            }
+            fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unlock_user_pages(&mut self, lock: OsToken, _: u64, _: bool) {
+                if lock == EXT_TOKEN {
+                    self.ext_locked = false;
+                }
+            }
+            fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn register_user_pages(
+                &mut self,
+                _: u32,
+                lock: OsToken,
+                _: u64,
+                _: bool,
+            ) -> Result<OsToken, NvStatus> {
+                Ok(lock)
+            }
+            fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+            fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+                status::OK
+            }
+            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unmap_video(&mut self, _: u32, _: u64) {}
+            fn num_phys_pages(&mut self, pages: OsToken) -> Result<u32, NvStatus> {
+                if self.force_invalid_state {
+                    return Err(status::INVALID_STATE);
+                }
+                match pages {
+                    SYS_TOKEN => Ok(PAGE_COUNT),
+                    EXT_TOKEN => Err(status::INVALID_STATE),
+                    _ => Err(status::INVALID_ARGUMENT),
+                }
+            }
+            fn get_phys_pages(
+                &mut self,
+                pages: OsToken,
+                pages_out_addr: u64,
+                max_pages: u32,
+            ) -> Result<u32, NvStatus> {
+                self.last_out_addr = pages_out_addr;
+                self.last_max_pages = max_pages;
+                if self.force_invalid_state {
+                    return Err(status::INVALID_STATE);
+                }
+                match pages {
+                    SYS_TOKEN => Ok(max_pages.min(PAGE_COUNT)),
+                    EXT_TOKEN => Err(status::INVALID_STATE),
+                    _ => Err(status::INVALID_ARGUMENT),
+                }
+            }
+        }
+
+        let mut node = ControlNode::<0, 0>::new();
+        node.gpus.add(ga102_gpu()).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut os = PageOs {
+            ext_locked: true,
+            force_invalid_state: false,
+            last_out_addr: 0,
+            last_max_pages: 0,
+        };
+        let mut eng = NoEngine;
+        let mut writes = UserWrites::default();
+
+        let kernel_owner = crate::rmapi::server::KERNEL_MODESET_OWNER;
+        let user_owner = 0x4444u64;
+        let h_client = 0xc1d0_0010u32;
+        let h_user_client = 0xc1d0_0020u32;
+        alloc_root(&mut node, kernel_owner, h_client);
+        let h_dev = alloc_device(&mut node, kernel_owner, h_client);
+        alloc_root(&mut node, user_owner, h_user_client);
+        let h_user_dev = alloc_device(&mut node, user_owner, h_user_client);
+
+        let kernel_caller = Caller {
+            owner: kernel_owner,
+            pid: 0,
+            euid: 0,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let user_caller = Caller {
+            owner: user_owner,
+            pid: 123,
+            euid: 1000,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+
+        // Allocate sysmem (0x3e) and vidmem (0x40) on the kernel client, plus sysmem on user client.
+        let alloc_mem = |node: &mut ControlNode<0, 0>,
+                         os: &mut PageOs,
+                         eng: &mut NoEngine,
+                         writes: &mut UserWrites,
+                         caller: Caller,
+                         client: u32,
+                         parent: u32,
+                         class: u32,
+                         attr: u32|
+         -> u32 {
+            let mut top = [0u8; 48];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, parent);
+            set_word(&mut top, 8, 0);
+            set_word(&mut top, 12, class);
+            top[16..24].copy_from_slice(&0x7000_0200u64.to_le_bytes());
+            let mut params = [0u8; 128];
+            set_word(&mut params, 0, client); // owner
+            set_word(&mut params, 24, attr); // attr (location in bits 26:25)
+            let size = u64::from(PAGE_COUNT) * 0x1000;
+            params[64..72].copy_from_slice(&size.to_le_bytes());
+            let call = Call {
+                caller,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            };
+            assert_eq!(
+                node.execute_full(os, eng, &call, &mut top, &mut params, &mut [], writes),
+                0
+            );
+            assert_eq!(word(&top, 40), status::OK.0, "alloc class 0x{class:x}");
+            word(&top, 8)
+        };
+
+        // attr bits 26:25 = 1 -> PCI/SYSMEM
+        let h_sys_k = alloc_mem(
+            &mut node,
+            &mut os,
+            &mut eng,
+            &mut writes,
+            kernel_caller,
+            h_client,
+            h_dev,
+            memory::CLASS_SYSTEM,
+            1 << 25,
+        );
+        let h_vid_k = 0x1000_0040u32;
+        assert_eq!(
+            node.register_external_video_memory(h_client, h_dev, h_vid_k, 0, 0x10_0000, 0x1000, 0),
+            status::OK
+        );
+        let h_sys_u = alloc_mem(
+            &mut node,
+            &mut os,
+            &mut eng,
+            &mut writes,
+            user_caller,
+            h_user_client,
+            h_user_dev,
+            memory::CLASS_SYSTEM,
+            1 << 25,
+        );
+
+        let run_ctrl = |node: &mut ControlNode<0, 0>,
+                        os: &mut PageOs,
+                        eng: &mut NoEngine,
+                        writes: &mut UserWrites,
+                        caller: Caller,
+                        client: u32,
+                        object: u32,
+                        cmd: u32,
+                        params: &mut [u8]|
+         -> u32 {
+            let mut top = [0u8; 32];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, object);
+            set_word(&mut top, 8, cmd);
+            top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            set_word(&mut top, 24, params.len() as u32);
+            let call = Call {
+                caller,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            assert_eq!(
+                node.execute_full(os, eng, &call, &mut top, params, &mut [], writes),
+                0
+            );
+            word(&top, 28)
+        };
+
+        // 1. Userspace caller is rejected on both controls.
+        let mut p_num = [0u8; 4];
+        assert_eq!(
+            run_ctrl(
+                &mut node,
+                &mut os,
+                &mut eng,
+                &mut writes,
+                user_caller,
+                h_user_client,
+                h_sys_u,
+                memory::CMD_SYSMEM_NUM_PHYS_PAGES,
+                &mut p_num,
+            ),
+            status::INSUFFICIENT_PERMISSIONS.0
+        );
+        let mut p_pages = [0u8; 16];
+        assert_eq!(
+            run_ctrl(
+                &mut node,
+                &mut os,
+                &mut eng,
+                &mut writes,
+                user_caller,
+                h_user_client,
+                h_sys_u,
+                memory::CMD_SYSMEM_PHYS_PAGES,
+                &mut p_pages,
+            ),
+            status::INSUFFICIENT_PERMISSIONS.0
+        );
+
+        // 2. Kernel caller succeeds on 0x003e_0102 for sysmem.
+        assert_eq!(
+            run_ctrl(
+                &mut node,
+                &mut os,
+                &mut eng,
+                &mut writes,
+                kernel_caller,
+                h_client,
+                h_sys_k,
+                memory::CMD_SYSMEM_NUM_PHYS_PAGES,
+                &mut p_num,
+            ),
+            status::OK.0
+        );
+        assert_eq!(word(&p_num, 0), PAGE_COUNT);
+
+        // 3. Kernel caller with NULL pPages returns INVALID_ARGUMENT.
+        p_pages = [0u8; 16];
+        set_word(&mut p_pages, 8, PAGE_COUNT);
+        assert_eq!(
+            run_ctrl(
+                &mut node,
+                &mut os,
+                &mut eng,
+                &mut writes,
+                kernel_caller,
+                h_client,
+                h_sys_k,
+                memory::CMD_SYSMEM_PHYS_PAGES,
+                &mut p_pages,
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+
+        // 4. Kernel caller with capacity >= PAGE_COUNT and < PAGE_COUNT passes address & clamps.
+        p_pages[0..8].copy_from_slice(&FAKE_KBUF.to_le_bytes());
+        set_word(&mut p_pages, 8, 6);
+        assert_eq!(
+            run_ctrl(
+                &mut node,
+                &mut os,
+                &mut eng,
+                &mut writes,
+                kernel_caller,
+                h_client,
+                h_sys_k,
+                memory::CMD_SYSMEM_PHYS_PAGES,
+                &mut p_pages,
+            ),
+            status::OK.0
+        );
+        assert_eq!(os.last_out_addr, FAKE_KBUF);
+        assert_eq!(os.last_max_pages, 6);
+        assert_eq!(word(&p_pages, 8), PAGE_COUNT);
+        set_word(&mut p_pages, 8, 2);
+        assert_eq!(
+            run_ctrl(
+                &mut node,
+                &mut os,
+                &mut eng,
+                &mut writes,
+                kernel_caller,
+                h_client,
+                h_sys_k,
+                memory::CMD_SYSMEM_PHYS_PAGES,
+                &mut p_pages,
+            ),
+            status::OK.0
+        );
+        assert_eq!(os.last_max_pages, 2);
+        assert_eq!(word(&p_pages, 8), 2);
+
+        // 5. Vidmem (0x40) and external-DMA (0x71) return NOT_SUPPORTED; OS INVALID_STATE propagates.
+        assert_eq!(
+            run_ctrl(
+                &mut node,
+                &mut os,
+                &mut eng,
+                &mut writes,
+                kernel_caller,
+                h_client,
+                h_vid_k,
+                memory::CMD_SYSMEM_NUM_PHYS_PAGES,
+                &mut p_num,
+            ),
+            status::NOT_SUPPORTED.0
+        );
+        let h_ext = 0x1000_0055u32;
+        assert_eq!(
+            node.register_external_user_pages(h_client, h_dev, h_ext, 0, EXT_TOKEN, 0x2000),
+            status::OK
+        );
+        assert_eq!(
+            run_ctrl(
+                &mut node,
+                &mut os,
+                &mut eng,
+                &mut writes,
+                kernel_caller,
+                h_client,
+                h_ext,
+                memory::CMD_SYSMEM_NUM_PHYS_PAGES,
+                &mut p_num,
+            ),
+            status::NOT_SUPPORTED.0
+        );
+        set_word(&mut p_pages, 8, 2);
+        assert_eq!(
+            run_ctrl(
+                &mut node,
+                &mut os,
+                &mut eng,
+                &mut writes,
+                kernel_caller,
+                h_client,
+                h_ext,
+                memory::CMD_SYSMEM_PHYS_PAGES,
+                &mut p_pages,
+            ),
+            status::NOT_SUPPORTED.0
+        );
+        os.force_invalid_state = true;
+        assert_eq!(
+            run_ctrl(
+                &mut node,
+                &mut os,
+                &mut eng,
+                &mut writes,
+                kernel_caller,
+                h_client,
+                h_sys_k,
+                memory::CMD_SYSMEM_NUM_PHYS_PAGES,
+                &mut p_num,
+            ),
+            status::INVALID_STATE.0
+        );
+        assert_eq!(
+            run_ctrl(
+                &mut node,
+                &mut os,
+                &mut eng,
+                &mut writes,
+                kernel_caller,
+                h_client,
+                h_sys_k,
+                memory::CMD_SYSMEM_PHYS_PAGES,
+                &mut p_pages,
+            ),
+            status::INVALID_STATE.0
+        );
+    }
 }

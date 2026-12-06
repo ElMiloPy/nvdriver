@@ -64,6 +64,19 @@ impl Drop for VersionLockGuard {
 }
 
 #[inline(always)]
+fn is_host_sysmem_pages_control(escape: u32, top: &[u8]) -> bool {
+    if escape != 0x2a || top.len() < 12 {
+        return false;
+    }
+    let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+    matches!(
+        cmd,
+        nv_rs_core::rmapi::memory::CMD_SYSMEM_NUM_PHYS_PAGES
+            | nv_rs_core::rmapi::memory::CMD_SYSMEM_PHYS_PAGES
+    )
+}
+
+#[inline(always)]
 fn is_build_version_escape(escape: u32, top: &[u8]) -> bool {
     if escape != 0x2a || top.len() < 12 {
         return false;
@@ -3628,6 +3641,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                         matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
                     });
             if !local_mem_free
+                && !is_host_sysmem_pages_control(escape, top)
                 && crate::gsp_bringup::any_active_session()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {
@@ -3832,6 +3846,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                         matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
                     });
             if !local_mem_free
+                && !is_host_sysmem_pages_control(escape, top)
                 && crate::gsp_bringup::any_active_session()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {
