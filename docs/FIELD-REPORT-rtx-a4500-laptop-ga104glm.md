@@ -1,6 +1,6 @@
-# Field report: RTX A4500 Laptop GPU (`GA104GLM`, 16 GB), Debian 13, kernel 7.1.13 — GA104 GSP-RM bring-up, R620 CUDA/UVM/NVML parity, and Vulkan 1.4
+# Field report: RTX A4500 Laptop GPU (`GA104GLM`, 16 GB), Debian 13, kernel 7.1.13 — GA104 GSP-RM bring-up, 77/77 R620 CUDA/NVENC/NVDEC parity, and Vulkan 1.4 / OpenGL 4.6
 
-Status: **working on live silicon via VFIO QEMU/KVM** (GSP-RM boot/unload, `nvidia-smi` under both `580.178.04` and host `620.70.10` userspace, 6/6 `ga10x_cuda_smoke.py` compute/event/UVM/graph/VMM checks, 3× module-reload CUDA soak, Vulkan 1.4 transfer + compute, and DRM/NVKMS render/buffer/sync primitives verified).
+Status: **working on live silicon via VFIO QEMU/KVM** (GSP-RM boot/unload, `nvidia-smi` under both `580.178.04` and host `620.70.10` userspace, 6/6 `ga10x_cuda_smoke.py` + 3× module-reload soak, **77/77 `cuda_parity_suite` 0-diff** with CUDA 13.5 libraries, **NVENC & NVDEC H.264/HEVC 0-diff** bitstream & YUV parity, **R620 `modeset_bridge` (`MODESET_BRIDGE_ABI=620`) + stock `620.70.10` `nvidia-modeset.ko`/`nvidia-drm.ko` 0-diff** on **Vulkan 1.4 3D/sparse** and **OpenGL 4.6 / EGL 1.5 FBO**, plus standalone `nvidia_rs_modeset.ko`/`nvidia_rs_drm.ko` DRM/Vulkan 1.4 3D/sparse).
 Tested 2026-12-05 on branch `ga104glm-a4500-laptop` based on `e0bcddc` (`e0bcddcdbbac1b720141d84ca9956c824c72523c`). Everything below was directly measured inside disposable VFIO QEMU/KVM VMs (`tools/vm/run_vfio_guest.py --bdf 0000:01:00.0 --rombar-off`); evidence categories are tagged `[O]` (observed on live silicon) vs `[A]` (static analysis / header or disassembly derivation).
 
 Host identifiers (hostname, GPU UUID, serial number, local user paths) are redacted.
@@ -11,8 +11,8 @@ Host identifiers (hostname, GPU UUID, serial number, local user paths) are redac
 - **IOMMU / VFIO setup:** `0000:01:00.0` (VGA) and `0000:01:00.1` (GA104 High Definition Audio, `10de:228b`) sit in an isolated IOMMU group bound to `vfio-pci`; SeaBIOS hangs if VGA option ROM is enabled in passthrough, so `--rombar-off` (`rombar=0`) is required.
 - **OS:** Debian 13, kernel `7.1.13+deb13-amd64` (x86_64, `NV_RS_KERNEL_IBT` offline gate enforced).
 - **Firmware:** `nvidia/580.178.04/gsp_ga10x.bin` (`0x4783000` bytes `.fwimage`) for default `ga10x_gsp=1`; host also carries `nvidia/620.70.10/gsp_ga10x.bin` (`.fwversion` `"620.70.10"`).
-- **Userspace:** Both unmodified host `620.70.10` (`nvidia-smi`, `libnvidia-ml.so.620.70.10`, `libcuda.so.620.70.10`, Vulkan ICD `1.4.357`) and staged `580.178.04` binaries (`nvidia-smi`, `libcuda.so.580.178.04`, `libnvidia-ml.so.580.178.04`, `libnvidia-ptxjitcompiler.so.580.178.04`).
-- **Stock baseline:** Stock host `620.70.10` open kernel modules (`nvidia.ko`, `nvidia-uvm.ko`) run inside the same `--driver stock --rombar-off` VFIO harness.
+- **Userspace:** Both unmodified host `620.70.10` (`nvidia-smi`, `libnvidia-ml.so.620.70.10`, `libcuda.so.620.70.10`, `libnvidia-encode.so.1`, `libnvcuvid.so.1`, CUDA 13.5 math/NVRTC libraries, Vulkan ICD `1.4.357`, OpenGL `4.6.0` / EGL `1.5`) and staged `580.178.04` binaries (`nvidia-smi`, `libcuda.so.580.178.04`, `libnvidia-ml.so.580.178.04`, `libnvidia-ptxjitcompiler.so.580.178.04`).
+- **Stock baseline:** Stock host `620.70.10` open kernel modules (`nvidia.ko`, `nvidia-uvm.ko`, `nvidia-modeset.ko`, `nvidia-drm.ko`) run inside the same `--driver stock --rombar-off` VFIO harness.
 
 ## What worked `[O]`
 
@@ -50,6 +50,9 @@ Every test run completed with `rmmod_ok: true` and `clean_unload: true`, with ho
 | `ga10x_cuda_smoke.py` (6/6 checks) | `GA10X_CUDA_SMOKE_PASS` (`0.413 ms` D2D) | `GA10X_CUDA_SMOKE_PASS` (`0.436 ms` D2D) | `GA10X_CUDA_SMOKE_PASS` (`1.258 ms` explicit / `0.438 ms` auto) |
 | 3× unload/reload CUDA soak | — | — | 3/3 `GA10X_CUDA_SMOKE_PASS` (`clean_unload: true`) |
 | `driver_version=auto` (`nvidia-smi && ga10x_cuda_smoke.py`) | — | — | `GA10X_CUDA_SMOKE_PASS` (`clean_unload: true`) |
+| **77/77 CUDA Parity Suite (`cuda_parity_suite`, `sm_86`, CUDA 13.5)** | `passed: true` (`7889.4 ms`), `clean_unload: true` | — | **0-diff** (`passed: true`, `6835.9 ms`, `clean_unload: true`) |
+| **NVENC + NVDEC H.264 (`cuda_nvdec_nvenc_bitstream_parity`)** | `7810` B (`2ac2fa856679b2ed`) / YUV `393216` B (`9d852bb7ffbe0c43`) | — | **0-diff** (`2ac2fa856679b2ed` / `9d852bb7ffbe0c43`, `clean_unload: true`) |
+| **NVENC + NVDEC HEVC (`cuda_nvdec_nvenc_bitstream_parity --hevc`)** | `16484` B (`65f5c04290f33638`) / YUV `393216` B (`5a19092fbb2ab150`) | — | **0-diff** (`65f5c04290f33638` / `5a19092fbb2ab150`, `clean_unload: true`) |
 
 All 6 `ga10x_cuda_smoke.py` sub-checks passed:
 
@@ -60,15 +63,20 @@ All 6 `ga10x_cuda_smoke.py` sub-checks passed:
 - `UVM_MANAGED: OK count=1024`
 - `CUDA_GRAPH: OK count=2048` (exercises `cuMemCreate` / `cuMemMap` / `cuMemSetAccess` VMM paths)
 
-### 3. Vulkan 1.4 & DRM / NVKMS (`driver_version=620.70.10`, `modeset=1`) `[O]`
+And all **77/77 `cuda_parity_suite` checks** matched stock `620.70.10` with **0-diff** across compute/math/memory digests (memset, H2D/D2H, D2D 16 MiB, zero-copy, 2D/pitch async, WMMA/shfl `2719744`, cuBLAS `0x9ae69dc5`/`0xea699dc5`/`0xebb69dc5`, cuBLASLt `0x4a699dc5`, cuFFT 1D/2D `0xa040fd07`/`0x172a25d6`, cuRAND `0x3322e91b`, cuSPARSE `0xb8b96ac5`, cuSOLVER `0x1f2ae445`, NVRTC `0x33558dc5`, UVM managed `0x5050221f`, global/tex2d/surf3d, VMM/async pool/graphs/capture `0x3c903805`, FP64 3D `0xd2c288f6f678df96`, multi-stream `0x18c9d885`, multi-ctx `0x033caa97`, IPC events & MP). Only metadata attribute diffs remain: `pageable_memory_access` (`0` vs `1` stock) and `total_mem` (`16313483264` vs `16781344768` stock).
 
-- **`vulkan_smoke /dev/dri/card0`** (host `620.70.10` ICD, `api=1.4.357`):
-  `DRM_OK node=/dev/dri/card0 dev=226:0 driver=nvidia-drm gpu_id=0x100 primary=0 alloc=1 fence_err=0 dmabuf_err=0 cap1_rc=0 cap1=0`
-  `VK_DEVICE name="NVIDIA RTX A4500 Laptop GPU" vendor=0x10de device=0x24ba api=1.4.357`
-  `VK_TRANSFER_OK dwords=256 pattern=0xdeadbeef`
-  `VK_COMPUTE_OK dwords=256 sample0=307 sample255=1072`
-  `VK_SMOKE_PASS`
-- **`desktop_drm_smoke /dev/dri/card0`**: `14/16` checks passed (`open_drm`, `version`, `client_caps`, `resources`, `dumb_fb`, `dev_info`, `dmabuf_fence_supported`, `gem_nvkms`, `prime_dmabuf`, `gem_usermem`, `semsurf_sync`, `dpy_conn_roundtrip`, `crtc_crc32`, `unique_id` all `true`; `counts: {"crtcs": 4, "connectors": 8, "encoders": 8, "modes": 0}` on the unattached VFIO dGPU).
+### 3. Vulkan 1.4, OpenGL 4.6 / EGL 1.5 & DRM / NVKMS (`driver_version=620.70.10`, `modeset=1`) `[O]`
+
+- **R620 `modeset_bridge` (`MODESET_BRIDGE_ABI=620`) + stock `620.70.10` `nvidia-modeset.ko` + `nvidia-drm.ko modeset=1`**:
+  - Cleanly initialized `card0` and `renderD128` with zero `nvidia-modeset` / `nvidia-drm` errors (`0xc370_0901` and `0x0073_1369` `status=0x0`, `clean_unload: true`).
+  - **`vulkan_smoke /dev/dri/card0`** (host `620.70.10` ICD, `api=1.4.357`): `DRM_OK` / `VK_TRANSFER_OK` / `VK_COMPUTE_OK` / `VK_SMOKE_PASS`.
+  - **`vk_3d_sparse_smoke`** (256×256 Vulkan graphics pipeline render + 2 MiB `SPARSE_BINDING` buffer bind & readback): **0-diff vs stock `620.70.10`** (`render_digest: 0xa7378ee4141831eb`, `sparse_digest: 0x9f5d65c8bba22325`, `corner_rgba: 0x0d1440ff`, `center_rgba: 0x434576ff`, `sparse_binding=1`, `sparse_residency_buffer=1`, `clean_unload: true`).
+  - **`egl_gl_smoke`** (`EGL 1.5` NVIDIA device via `EGL_KHR_no_config_context` + `OpenGL 4.6.0 NVIDIA 620.70.10` FBO triangle render): **0-diff vs stock `620.70.10`** (`fbo_digest: 0x10636f2a796a3f43`, `corner_rgba: [13,13,25,255]`, `center_rgba: [67,69,118,255]`, `gl_err: 0`, `clean_unload: true`).
+- **Standalone `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko modeset=1`**:
+  - **`vulkan_smoke /dev/dri/card0`**: `VK_SMOKE_PASS`.
+  - **`vk_3d_sparse_smoke`**: **0-diff vs stock `620.70.10`** (`render_digest: 0xa7378ee4141831eb`, `sparse_digest: 0x9f5d65c8bba22325`), `clean_unload: true`.
+  - **`desktop_drm_smoke /dev/dri/card0`**: `14/16` checks passed (`open_drm`, `version`, `client_caps`, `resources`, `dumb_fb`, `dev_info`, `dmabuf_fence_supported`, `gem_nvkms`, `prime_dmabuf`, `gem_usermem`, `semsurf_sync`, `dpy_conn_roundtrip`, `crtc_crc32`, `unique_id` all `true`; `counts: {"crtcs": 4, "connectors": 8, "encoders": 8, "modes": 0}` on the unattached VFIO dGPU).
+  - **`egl_gl_smoke` (honest `[O]` limitation on 580-ABI standalone `nvidia_rs_modeset.ko` vs 620 userspace)**: returns `fbo_incomplete` (`fb_status=36061` = `GL_FRAMEBUFFER_UNSUPPORTED`) with zero RM failures (`clean_unload: true`). Full OpenGL 4.6 parity on 620 userspace uses R620 `modeset_bridge` above.
 
 ## Fixes landed for R620 userspace on GA10x (`[A]` + `[O]`)
 
@@ -81,14 +89,19 @@ All 6 `ga10x_cuda_smoke.py` sub-checks passed:
    - Added verified layouts for `0x2080_852e` (528 ↔ 1,432 B), `0x2080_852f` (776 ↔ 844 B), `0x2080_853a` (1,456 ↔ 17,392 B), `0x2080_853b` (1,832 ↔ 76,540 B), `0x2080_a612` (11,680 ↔ 54,352 B), `0x2080_a613` (16,916 ↔ 79,936 B), and `0x2080_a618` (8,620 ↔ 20,512 B), eliminating all `ERR!` fields in `nvidia-smi`.
 4. **VFIO runner `.ko.{xz,zst,gz}` support & `620.70.10` firmware enum (`tools/vm/run_vfio_guest.py`, `src/nvidia/src/gpu/gsp_image.rs`, `gsp_ucode.rs`)**:
    - Added compressed host `.ko.{xz,zst,gz}` staging for `--driver stock` on modern Debian/Arch/Fedora kernels and registered `GspFwRelease::V620_70_10` (`"620.70.10"`).
+5. **Opt-in R620 `modeset_bridge` ABI (`MODESET_BRIDGE_ABI=620`) & display control/event parity (`kernel-open/modeset_bridge/*`, `src/nvidia/src/gpu/display.rs`, `src/nvidia/kernel/{modeset_ffi.rs,gsp_route.rs,rmapi_node.rs}`, `src/nvidia/src/rmapi/r620_translate.rs`)**:
+   - Added `NvGpuInfo.is_soc_disp` (replacing implicit padding at byte 13 while keeping 24 B / 580 layout unchanged), `nv_rs_modeset_get_rm_ops_r620` + `ControlNode::set_negotiated_version`, and `MODESET_BRIDGE_ABI` (`580` default preserved, `620` adds R620 `nvidia_modeset_rm_ops_t` `open_gpu`/`close_gpu(..., reset_aware)` + `is_soc_disp` zeroing).
+   - Fixed `NV_RM_KERNEL_OP_ALLOC` trace status dword index (`p[6]` → `p[10]` at `+0x28`), added `0x0073_1369` (`CMD_DISP_DP_GET_CAPS`, 60 B ↔ 64 B, `DSC` @ `+32` → `+36`) translation, and implemented host-side `0xc370_0901` (`NVC370_CTRL_CMD_EVENT_SET_NOTIFICATION`) display event arming in `gsp_route.rs`.
+6. **CUDA 13 library fallbacks in parity suite (`tools/cuda_parity_suite.c`)**:
+   - Added `.so.13`/`.so.12` `dlopen` fallbacks for cuBLAS, cuBLASLt, cuFFT, NVRTC, and cuSOLVER so `cuda_parity_suite` runs unmodified on CUDA 13.5 toolkits.
 
 ## Open items / Remaining gaps `[O]`
 
 1. **`t=0` first-sample power reading (`751W`) & `nvidia-smi -q` `Average Power Draw: N/A` (`0x2080_a613`)**:
    Immediately upon first open (before GSP-RM completes a ~1 s PMU sampling window), the first `0x2080_a613` call from R580 GSP-RM returns `totalGpuPowermW = 751573` (`0xb77d5` mW = `751W`), settling to `31W` (`31213–31260 mW`) 1 s later. Additionally, `Average Power Draw` and `Requested Power Limit` print `N/A` / `Invalid Argument` in `nvidia-smi -q`.
 2. **Cold-start CUDA under `driver_version=auto` without prior `nvidia-smi`**:
-   On a freshly loaded `nvidia_rs.ko driver_version=auto`, running `ga10x_cuda_smoke.py` before any `0xd2` (`NV_ESC_CHECK_VERSION_STR`) caller fails `cuInit` with `CUresult=803` because `libcuda.so.620.70.10` queries `CMD_BUILD_VERSION` (`0x101`) first while the initial auto store serves the default `620.73.04` (`gsp_abi=620`). Passing `driver_version=620.70.10` or running `nvidia-smi` first works cleanly.
+   On a freshly loaded `nvidia_rs.ko driver_version=auto`, running `cuda_parity_suite` or `ga10x_cuda_smoke.py` before any `0xd2` (`NV_ESC_CHECK_VERSION_STR`) caller fails `cuInit` with `CUresult=803`. `DUMP_TRACE=1` shows `libcuda.so.620.70.10` issues `0x101` (`CMD_BUILD_VERSION`) twice with zero `0xd2` calls before returning `803` against the default `620.73.04` store; audited `nvidia_kernel_rmapi_ops_t` (`72` B, `params` @ `+8`) `NVOS*` struct sizes/offsets in R620 headers match R580 (`execute_kernel_rmapi_op`). Passing `driver_version=620.70.10` or running `nvidia-smi` first works cleanly.
 3. **Alternate `ga10x_gsp=0` + `gsp_abi=620` path**:
    Probing `ga10x_gsp=0 gsp_abi=620 driver_version=620.70.10` missed `nvidia/620.70.06/gsp_ga10x.bin` (`-2`) and `nvidia/ga102/gsp/booter_load-580.bin` (`-2`) and failed `cuInit` with `CUresult=100` (with `CleanUnload` still succeeding).
-4. **Desktop scanout in VFIO (`modes=0`)**:
-   In the headless VFIO guest with no physical panel or external display attached to the dGPU (laptop panel is muxed to `i915` on the host), `desktop_drm_smoke` reports `counts.modes = 0` (`connector: false`, `modeset_ioctl: false`). Render-node Vulkan 1.4 still passed cleanly via `/dev/dri/card0`.
+4. **Desktop scanout in VFIO (`modes=0`) & headless `0x0073_0282` / standalone EGL FBO**:
+   In the headless VFIO guest with no physical panel or external display attached to the dGPU (laptop panel is muxed to `i915` on the host), `desktop_drm_smoke` reports `counts.modes = 0` (`connector: false`, `modeset_ioctl: false`) and `0x0073_0282` (`HDCP_CTRL`, `2600` B vs `2608` B in 620) returns non-fatal `0x1f` while `nvidia-modeset`/`nvidia-drm` still load and initialize render nodes cleanly. Standalone `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko` passes Vulkan 1.4 3D/sparse (`0xa7378ee4141831eb`/`0x9f5d65c8bba22325`) while `egl_gl_smoke` returns `fbo_incomplete` (`fb_status=36061` = `GL_FRAMEBUFFER_UNSUPPORTED`); R620 `modeset_bridge` achieves 0-diff parity on both Vulkan 1.4 3D/sparse and OpenGL 4.6 / EGL 1.5.
