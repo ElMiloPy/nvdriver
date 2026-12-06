@@ -1371,6 +1371,7 @@ pub mod function {
     pub const DUP_OBJECT: u32 = 21;
     pub const UNLOADING_GUEST_DRIVER: u32 = 47;
     pub const GET_GSP_STATIC_INFO: u32 = 65;
+    pub const CONTINUATION_RECORD: u32 = 71;
     pub const GSP_SET_SYSTEM_INFO: u32 = 72;
     pub const SET_REGISTRY: u32 = 73;
     pub const GSP_RM_CONTROL: u32 = 76;

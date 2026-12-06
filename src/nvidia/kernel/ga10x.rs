@@ -141,7 +141,7 @@ enum SubdevCtrlErr {
     RmPermanent,
 }
 
-const SCRATCH_BYTES: usize = fw::MAX_ELEMENT_BYTES;
+const SCRATCH_BYTES: usize = 256 * 1024;
 
 impl Ga10xGpu {
     /// Drains unsolicited async events from GSP-RM's message queue into `posted_events`.

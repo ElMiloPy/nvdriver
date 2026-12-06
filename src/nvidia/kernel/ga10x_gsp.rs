@@ -1997,12 +1997,91 @@ impl Ga10xGsp {
             return Err((ENODEV, false));
         }
         let tx_len = tx_len.min(buf.len());
-        let seq = self.rpc_seq;
+        let max_body = fw::max_rpc_payload(RPC_ABI);
+        if tx_len <= max_body {
+            let seq = self.rpc_seq;
+            self.rpc_seq = self.rpc_seq.wrapping_add(1);
+            self.push(function, &buf[..tx_len], seq)
+                .map_err(|e| (e, false))?;
+            return self
+                .wait(function, seq, buf, RPC_TIMEOUT_MS)
+                .map_err(|e| (e, true));
+        }
+
+        let first_seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
-        self.push(function, &buf[..tx_len], seq)
+        self.push(function, &buf[..max_body], first_seq)
             .map_err(|e| (e, false))?;
-        self.wait(function, seq, buf, RPC_TIMEOUT_MS)
-            .map_err(|e| (e, true))
+
+        let rem = tx_len - max_body;
+        let record_count = rem.div_ceil(max_body) as u32;
+        let mut off = max_body;
+        let mut pushed_records = 0u32;
+        while off < tx_len {
+            let chunk_end = (off + max_body).min(tx_len);
+            let seq = self.rpc_seq;
+            self.rpc_seq = self.rpc_seq.wrapping_add(1);
+            if let Err(e) = self.push(fw::function::CONTINUATION_RECORD, &buf[off..chunk_end], seq)
+            {
+                self.mark_stale(function, first_seq);
+                let mut k = 0u32;
+                while k < pushed_records {
+                    self.mark_stale(fw::function::CONTINUATION_RECORD, first_seq.wrapping_add(1 + k));
+                    k += 1;
+                }
+                return Err((e, true));
+            }
+            pushed_records += 1;
+            off = chunk_end;
+        }
+
+        let (res, first_n) = match self.wait(function, first_seq, buf, RPC_TIMEOUT_MS) {
+            Ok(v) => v,
+            Err(e) => {
+                let mut k = 0u32;
+                while k < record_count {
+                    self.mark_stale(fw::function::CONTINUATION_RECORD, first_seq.wrapping_add(1 + k));
+                    k += 1;
+                }
+                return Err((e, true));
+            }
+        };
+
+        let mut got = first_n.min(buf.len());
+        if first_n >= max_body && got < tx_len {
+            let mut rec_idx = 0u32;
+            while rec_idx < record_count && got < tx_len {
+                let rec_seq = first_seq.wrapping_add(1 + rec_idx);
+                let (_rec_res, chunk_n) =
+                    match self.wait(
+                        fw::function::CONTINUATION_RECORD,
+                        rec_seq,
+                        &mut buf[got..tx_len],
+                        RPC_TIMEOUT_MS,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let mut k = rec_idx + 1;
+                            while k < record_count {
+                                self.mark_stale(
+                                    fw::function::CONTINUATION_RECORD,
+                                    first_seq.wrapping_add(1 + k),
+                                );
+                                k += 1;
+                            }
+                            return Err((e, true));
+                        }
+                    };
+                let advance = chunk_n.min(tx_len - got);
+                got += advance;
+                if chunk_n < max_body {
+                    break;
+                }
+                rec_idx += 1;
+            }
+        }
+
+        Ok((res, got))
     }
 
     /// Whether the DMA context is closed: GSP-RM and the falcons are stopped and their system memory freed.
