@@ -72,6 +72,12 @@ if [ -z "${UNLOAD_STOCK+x}" ]; then
 fi
 EXTRACT_FIRMWARE=${EXTRACT_FIRMWARE:-1}
 MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
+if [ "$STOCK_MODESET_BRIDGE" = "1" ]; then
+  case " $MODPROBE_ARGS " in
+    *" compat_chardev_major="*) ;;
+    *) MODPROBE_ARGS="$MODPROBE_ARGS compat_chardev_major=1" ;;
+  esac
+fi
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}
 VOLTA_FOREVER_VERSION=${VOLTA_FOREVER_VERSION:-0.1.6}
@@ -389,11 +395,15 @@ if [ "$CONFIGURE_UDEV" = "1" ]; then
 # Note: /dev/nvidia* symlinks are intentionally omitted because nvidia-ctk cdi generate skips
 # symlinks (#158); nvdriver-devnodes.service creates real bind mounts at boot.
 # /dev/char/195:* symlinks are published so NVML char-major-195 lookups succeed (#178).
-KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666", SYMLINK+="char/195:255"
+KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666"
+KERNEL=="nvidia-rs-rmapi-ctl", TEST!="/sys/class/nvidia-rs-compat/nvidiactl", SYMLINK+="char/195:255"
 KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="char/504:0"
 KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="char/195:254"
 KERNEL=="nvidia-modeset", MODE="0666"
-KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666", SYMLINK+="char/195:%n"
+KERNEL=="nvidiactl", MODE="0666"
+KERNEL=="nvidia[0-9]*", MODE="0666"
+KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666"
+KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", TEST!="/sys/class/nvidia-rs-compat/nvidiactl", SYMLINK+="char/195:%n"
 # Standalone DRM KMS/render nodes exposed by nvidia_rs_drm
 SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660"
 SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"

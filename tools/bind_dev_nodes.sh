@@ -51,6 +51,12 @@ unbind_one() {
     fi
 }
 
+is_compat_major195() {
+    local p="$1"
+    [ -c "$p" ] && ! mountpoint -q "$p" 2>/dev/null || return 1
+    [ "$(stat -Lc '%t' "$p" 2>/dev/null || true)" = "c3" ]
+}
+
 case "$MODE" in
     --bind)
         if [ -d /sys/module/nvidia ]; then
@@ -69,17 +75,36 @@ case "$MODE" in
             echo "ABORT: /dev/nvidia-rs-rmapi-ctl not found (is nvidia_rs loaded?)." >&2
             exit 1
         fi
-        bind_one /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl
+        if ! is_compat_major195 /dev/nvidiactl; then
+            bind_one /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl
+        fi
         if [ -c /dev/nvidia-rs-uvm ] && [ ! -d /sys/module/nvidia_uvm ]; then
             bind_one /dev/nvidia-rs-uvm /dev/nvidia-uvm
         fi
         for src in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
             [ -c "$src" ] || continue
             idx="${src#/dev/nvidia-rs-rmapi-gpu}"
-            bind_one "$src" "/dev/nvidia${idx}"
+            if ! is_compat_major195 "/dev/nvidia${idx}"; then
+                bind_one "$src" "/dev/nvidia${idx}"
+            fi
         done
         if [ -c /dev/nvidia-rs-modeset ] && [ ! -d /sys/module/nvidia_modeset ]; then
             bind_one /dev/nvidia-rs-modeset /dev/nvidia-modeset
+        elif [ -d /sys/module/nvidia_modeset ]; then
+            if mountpoint -q /dev/nvidia-modeset 2>/dev/null; then
+                umount /dev/nvidia-modeset
+            fi
+            if [ -L /dev/nvidia-modeset ] || { [ -e /dev/nvidia-modeset ] && [ "$(stat -Lc '%t:%T' /dev/nvidia-modeset 2>/dev/null || true)" != "c3:fe" ]; }; then
+                rm -f /dev/nvidia-modeset
+            fi
+            if [ ! -c /dev/nvidia-modeset ]; then
+                mknod -m 666 /dev/nvidia-modeset c 195 254
+            else
+                chmod 666 /dev/nvidia-modeset
+            fi
+            if [ -d /dev/char ]; then
+                ln -sf ../nvidia-modeset /dev/char/195:254
+            fi
         fi
         caps_major=$(awk '/^Character devices:/{c=1;next} /^Block devices:/{c=0} c && $2 == "nvidia-caps" { print $1; exit }' /proc/devices 2>/dev/null || true)
         if [ -n "$caps_major" ]; then
@@ -98,6 +123,9 @@ case "$MODE" in
                 fi
                 if [ ! -c "$cap_node" ]; then
                     mknod -m 444 "$cap_node" c "$caps_major" "$minor"
+                fi
+                if [ -d /dev/char ] && [ ! -e "/dev/char/${caps_major}:${minor}" ]; then
+                    ln -sf "../nvidia-caps/nvidia-cap${minor}" "/dev/char/${caps_major}:${minor}"
                 fi
             done
         fi
