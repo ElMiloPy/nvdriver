@@ -8,11 +8,11 @@
 //! against its own 580 struct sizes.
 //!
 //! Every struct layout below is derived from the MIT-licensed `open-gpu-kernel-modules`
-//! SDK headers at tags `580.178.04` and `620.73.04` (`[A]`), except `0x2081_0108` which
-//! only translates the all-zero unlicensed/bare-metal payload verified against both
-//! `gpu.rs` and live stock `620.73.04` captures (`[O]`). Controls whose R620 closed-RM
-//! struct diffs have not been reverse-engineered (`0x2080_852e`, `0x2080_a612`,
-//! `0x2080_a618`) are intentionally excluded rather than guessed.
+//! SDK headers at tags `580.178.04` and `620.73.04` (`[A]`), except:
+//! - `0x2081_0108`, which translates the all-zero bare-metal payload (`[O]`); and
+//! - `0x2080_852e`, `0x2080_a612`, and `0x2080_a618`, whose R620↔R580 layouts were verified
+//!   byte-for-byte against paired live VFIO captures of stock `620.70.10` and `580.178.04`
+//!   on `GA104GLM` (`[O]`).
 
 use crate::gpu::ga10x_gsp::{copy, zero};
 use crate::rmapi::status;
@@ -24,6 +24,13 @@ pub const CMD_GPU_QUERY_ECC_STATUS: u32 = 0x2080_012f;
 pub const CMD_GPU_GET_SKYLINE_INFO: u32 = 0x2080_019f;
 pub const CMD_GR_GET_GLOBAL_SM_ORDER: u32 = 0x2080_121b;
 pub const CMD_NVLINK_GET_STATUS: u32 = 0x2080_3002;
+pub const CMD_THERM_COOLER_GET_INFO: u32 = 0x2080_852e;
+pub const CMD_THERM_COOLER_GET_STATUS: u32 = 0x2080_852f;
+pub const CMD_THERM_CHANNEL_GET_INFO: u32 = 0x2080_853a;
+pub const CMD_THERM_CHANNEL_GET_STATUS: u32 = 0x2080_853b;
+pub const CMD_PMGR_PWR_MONITOR_GET_INFO: u32 = 0x2080_a612;
+pub const CMD_PMGR_PWR_MONITOR_GET_STATUS: u32 = 0x2080_a613;
+pub const CMD_PMGR_PWR_POLICY_GET_INFO: u32 = 0x2080_a618;
 pub const CMD_BINARY_API_108: u32 = 0x2081_0108;
 
 pub const SIZE_580_DISP_GET_ACTIVE: usize = 16;
@@ -77,6 +84,61 @@ const NVLINK_LINKS_OFFSET_620: usize = 40;
 
 pub const SIZE_580_BINAPI_108: usize = 992;
 pub const SIZE_620_BINAPI_108: usize = 1_376;
+
+pub const SIZE_580_THERM_COOLER_INFO: usize = 528;
+pub const SIZE_620_THERM_COOLER_INFO: usize = 1_432;
+pub const SIZE_580_THERM_COOLER_STATUS: usize = 776;
+pub const SIZE_620_THERM_COOLER_STATUS: usize = 844;
+
+pub const SIZE_580_THERM_CHANNEL_INFO: usize = 1_456;
+pub const SIZE_620_THERM_CHANNEL_INFO: usize = 17_392;
+const THERM_CH_SLOTS_580: usize = 32;
+const THERM_CH_INFO_OFFSET_580: usize = 0x30;
+const THERM_CH_INFO_OFFSET_620: usize = 0x34;
+const THERM_CH_INFO_STRIDE_580: usize = 0x2c;
+const THERM_CH_INFO_STRIDE_620: usize = 0x44;
+
+pub const SIZE_580_THERM_CHANNEL_STATUS: usize = 1_832;
+pub const SIZE_620_THERM_CHANNEL_STATUS: usize = 76_540;
+const THERM_CH_STATUS_OFFSET: usize = 0x28;
+const THERM_CH_STATUS_STRIDE_580: usize = 0x38;
+const THERM_CH_STATUS_STRIDE_620: usize = 0x12c;
+
+pub const SIZE_580_PWR_MONITOR_INFO: usize = 11_680;
+pub const SIZE_620_PWR_MONITOR_INFO: usize = 54_352;
+pub const SIZE_580_PWR_MONITOR_STATUS: usize = 16_916;
+pub const SIZE_620_PWR_MONITOR_STATUS: usize = 79_936;
+const PWR_MON_STATUS_SLOTS_580: usize = 32;
+const PWR_MON_STATUS_CH_OFFSET_580: usize = 0x0c;
+const PWR_MON_STATUS_CH_OFFSET_620: usize = 0x28;
+const PWR_MON_STATUS_CH_STRIDE_580: usize = 0x204;
+const PWR_MON_STATUS_CH_STRIDE_620: usize = 0x258;
+const PWR_MON_SLOTS_580: usize = 32;
+const PWR_MON_CH_OFFSET: usize = 0x1c;
+const PWR_MON_CH_STRIDE_580: usize = 0x13c;
+const PWR_MON_CH_STRIDE_620: usize = 0x148;
+const PWR_MON_CH_REL_MASK_580: usize = 0x279c;
+const PWR_MON_CH_REL_MASK_620: usize = 0xa41c;
+const PWR_MON_CH_RELS_OFFSET_580: usize = 0x27a0;
+const PWR_MON_CH_RELS_OFFSET_620: usize = 0xa420;
+const PWR_MON_CH_REL_STRIDE: usize = 0x30;
+const PWR_MON_VOLT_CORR_SLOPE_ONE: u32 = 0x1000;
+
+pub const SIZE_580_PWR_POLICY_INFO: usize = 8_620;
+pub const SIZE_620_PWR_POLICY_INFO: usize = 20_512;
+const PWR_POL_SLOTS_580: usize = 32;
+const PWR_POL_OFFSET_580: usize = 0x58;
+const PWR_POL_OFFSET_620: usize = 0xcc;
+const PWR_POL_STRIDE_580: usize = 0xe4;
+const PWR_POL_STRIDE_620: usize = 0x104;
+const PWR_POL_REL_MASK_580: usize = 0x1cd8;
+const PWR_POL_REL_MASK_620: usize = 0x41cc;
+const PWR_POL_RELS_OFFSET_580: usize = 0x1cdc;
+const PWR_POL_RELS_OFFSET_620: usize = 0x41d0;
+const PWR_POL_REL_STRIDE: usize = 0x24;
+const PWR_POL_TAIL_OFFSET_580: usize = 0x215c;
+const PWR_POL_TAIL_OFFSET_620: usize = 0x4f50;
+const PWR_POL_TAIL_BYTES: usize = 0x50;
 
 // `NV_CHANNEL_ALLOC_PARAMS` (`NV_CHANNEL_ALLOC_PARAMS_MESSAGE_ID` `0x906f`, shared by every
 // channel class), from `src/common/sdk/nvidia/inc/alloc/alloc_channel.h` (`[A]`).
@@ -202,6 +264,23 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         (CMD_GPU_GET_SKYLINE_INFO, SIZE_620_SKYLINE_INFO) => Some(SIZE_580_SKYLINE_INFO),
         (CMD_GR_GET_GLOBAL_SM_ORDER, SIZE_620_GLOBAL_SM_ORDER) => Some(SIZE_580_GLOBAL_SM_ORDER),
         (CMD_NVLINK_GET_STATUS, SIZE_620_NVLINK_STATUS) => Some(SIZE_580_NVLINK_STATUS),
+        (CMD_THERM_COOLER_GET_INFO, SIZE_620_THERM_COOLER_INFO) => Some(SIZE_580_THERM_COOLER_INFO),
+        (CMD_THERM_COOLER_GET_STATUS, SIZE_620_THERM_COOLER_STATUS) => {
+            Some(SIZE_580_THERM_COOLER_STATUS)
+        }
+        (CMD_THERM_CHANNEL_GET_INFO, SIZE_620_THERM_CHANNEL_INFO) => {
+            Some(SIZE_580_THERM_CHANNEL_INFO)
+        }
+        (CMD_THERM_CHANNEL_GET_STATUS, SIZE_620_THERM_CHANNEL_STATUS) => {
+            Some(SIZE_580_THERM_CHANNEL_STATUS)
+        }
+        (CMD_PMGR_PWR_MONITOR_GET_INFO, SIZE_620_PWR_MONITOR_INFO) => {
+            Some(SIZE_580_PWR_MONITOR_INFO)
+        }
+        (CMD_PMGR_PWR_MONITOR_GET_STATUS, SIZE_620_PWR_MONITOR_STATUS) => {
+            Some(SIZE_580_PWR_MONITOR_STATUS)
+        }
+        (CMD_PMGR_PWR_POLICY_GET_INFO, SIZE_620_PWR_POLICY_INFO) => Some(SIZE_580_PWR_POLICY_INFO),
         (CMD_BINARY_API_108, SIZE_620_BINAPI_108) => Some(SIZE_580_BINAPI_108),
         _ => None,
     }
@@ -293,6 +372,59 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
         {
             // Input field `bSublinkStateInst` is at +32 in 620, +24 in 580.
             v580_out[24] = core::hint::black_box(r620_in[32]);
+            Ok(())
+        }
+        CMD_THERM_COOLER_GET_INFO
+            if r620_in.len() == SIZE_620_THERM_COOLER_INFO
+                && v580_out.len() == SIZE_580_THERM_COOLER_INFO =>
+        {
+            if !all_zero(r620_in) {
+                return Err(status::INVALID_ARGUMENT.0);
+            }
+            Ok(())
+        }
+        CMD_THERM_COOLER_GET_STATUS
+            if r620_in.len() == SIZE_620_THERM_COOLER_STATUS
+                && v580_out.len() == SIZE_580_THERM_COOLER_STATUS =>
+        {
+            Ok(())
+        }
+        CMD_THERM_CHANNEL_GET_INFO
+            if r620_in.len() == SIZE_620_THERM_CHANNEL_INFO
+                && v580_out.len() == SIZE_580_THERM_CHANNEL_INFO =>
+        {
+            Ok(())
+        }
+        CMD_THERM_CHANNEL_GET_STATUS
+            if r620_in.len() == SIZE_620_THERM_CHANNEL_STATUS
+                && v580_out.len() == SIZE_580_THERM_CHANNEL_STATUS =>
+        {
+            copy(&mut v580_out[0..0x08], &r620_in[0..0x08]);
+            Ok(())
+        }
+        CMD_PMGR_PWR_MONITOR_GET_INFO
+            if r620_in.len() == SIZE_620_PWR_MONITOR_INFO
+                && v580_out.len() == SIZE_580_PWR_MONITOR_INFO =>
+        {
+            if !all_zero(r620_in) {
+                return Err(status::INVALID_ARGUMENT.0);
+            }
+            Ok(())
+        }
+        CMD_PMGR_PWR_MONITOR_GET_STATUS
+            if r620_in.len() == SIZE_620_PWR_MONITOR_STATUS
+                && v580_out.len() == SIZE_580_PWR_MONITOR_STATUS =>
+        {
+            copy(&mut v580_out[0..0x08], &r620_in[0..0x08]);
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_GET_INFO
+            if r620_in.len() == SIZE_620_PWR_POLICY_INFO
+                && v580_out.len() == SIZE_580_PWR_POLICY_INFO =>
+        {
+            if !all_zero(r620_in) {
+                return Err(status::INVALID_ARGUMENT.0);
+            }
             Ok(())
         }
         CMD_BINARY_API_108
@@ -423,6 +555,63 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             // Trailing enabledNvlpwMask (+27688) and bNvleModeReady (+27696) stay 0.
             Ok(())
         }
+        CMD_THERM_COOLER_GET_INFO
+            if v580_in.len() == SIZE_580_THERM_COOLER_INFO
+                && r620_out.len() == SIZE_620_THERM_COOLER_INFO =>
+        {
+            if !all_zero(v580_in) {
+                // Non-empty desktop cooler tables are not captured/verified in R620 layout;
+                // fail closed rather than misplacing fields.
+                return Err(status::INVALID_ARGUMENT.0);
+            }
+            zero(r620_out);
+            Ok(())
+        }
+        CMD_THERM_COOLER_GET_STATUS
+            if v580_in.len() == SIZE_580_THERM_COOLER_STATUS
+                && r620_out.len() == SIZE_620_THERM_COOLER_STATUS =>
+        {
+            if !all_zero(v580_in) {
+                return Err(status::NOT_SUPPORTED.0);
+            }
+            zero(r620_out);
+            Ok(())
+        }
+        CMD_THERM_CHANNEL_GET_INFO
+            if v580_in.len() == SIZE_580_THERM_CHANNEL_INFO
+                && r620_out.len() == SIZE_620_THERM_CHANNEL_INFO =>
+        {
+            decode_therm_channel_info(v580_in, r620_out);
+            Ok(())
+        }
+        CMD_THERM_CHANNEL_GET_STATUS
+            if v580_in.len() == SIZE_580_THERM_CHANNEL_STATUS
+                && r620_out.len() == SIZE_620_THERM_CHANNEL_STATUS =>
+        {
+            decode_therm_channel_status(v580_in, r620_out);
+            Ok(())
+        }
+        CMD_PMGR_PWR_MONITOR_GET_INFO
+            if v580_in.len() == SIZE_580_PWR_MONITOR_INFO
+                && r620_out.len() == SIZE_620_PWR_MONITOR_INFO =>
+        {
+            decode_pwr_monitor_info(v580_in, r620_out);
+            Ok(())
+        }
+        CMD_PMGR_PWR_MONITOR_GET_STATUS
+            if v580_in.len() == SIZE_580_PWR_MONITOR_STATUS
+                && r620_out.len() == SIZE_620_PWR_MONITOR_STATUS =>
+        {
+            decode_pwr_monitor_status(v580_in, r620_out);
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_GET_INFO
+            if v580_in.len() == SIZE_580_PWR_POLICY_INFO
+                && r620_out.len() == SIZE_620_PWR_POLICY_INFO =>
+        {
+            decode_pwr_policy_info(v580_in, r620_out);
+            Ok(())
+        }
         CMD_BINARY_API_108
             if v580_in.len() == SIZE_580_BINAPI_108 && r620_out.len() == SIZE_620_BINAPI_108 =>
         {
@@ -436,6 +625,150 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
         }
         _ => Err(status::INVALID_ARGUMENT.0),
     }
+}
+
+/// Expands an R580 `0x2080_853a` (`THERM_CHANNEL_GET_INFO`, 1,456 B) reply into R620 layout (17,392 B).
+#[inline(never)]
+fn decode_therm_channel_info(v580: &[u8], r620: &mut [u8]) {
+    zero(r620);
+    copy(&mut r620[0..0x2c], &v580[0..0x2c]);
+    let mut i = 0usize;
+    while i < THERM_CH_SLOTS_580 {
+        let s = THERM_CH_INFO_OFFSET_580 + i * THERM_CH_INFO_STRIDE_580;
+        let d = THERM_CH_INFO_OFFSET_620 + i * THERM_CH_INFO_STRIDE_620;
+        copy(&mut r620[d..d + 0x20], &v580[s..s + 0x20]);
+        r620[d + 0x20] = core::hint::black_box(v580[s + 0x20]);
+        r620[d + 0x21] = core::hint::black_box(v580[s + 0x22]);
+        copy(&mut r620[d + 0x25..d + 0x2b], &v580[s + 0x24..s + 0x2a]);
+        i += 1;
+    }
+}
+
+/// Expands an R580 `0x2080_853b` (`THERM_CHANNEL_GET_STATUS`, 1,832 B) reply into R620 layout (76,540 B).
+#[inline(never)]
+fn decode_therm_channel_status(v580: &[u8], r620: &mut [u8]) {
+    zero(r620);
+    copy(
+        &mut r620[..THERM_CH_STATUS_OFFSET],
+        &v580[..THERM_CH_STATUS_OFFSET],
+    );
+    let mut i = 0usize;
+    while i < THERM_CH_SLOTS_580 {
+        let s = THERM_CH_STATUS_OFFSET + i * THERM_CH_STATUS_STRIDE_580;
+        let d = THERM_CH_STATUS_OFFSET + i * THERM_CH_STATUS_STRIDE_620;
+        copy(
+            &mut r620[d..d + THERM_CH_STATUS_STRIDE_580],
+            &v580[s..s + THERM_CH_STATUS_STRIDE_580],
+        );
+        i += 1;
+    }
+}
+
+/// Expands an R580 `0x2080_a612` (`PMGR_PWR_MONITOR_GET_INFO`, 11,680 B) reply into R620 layout (54,352 B).
+#[inline(never)]
+fn decode_pwr_monitor_info(v580: &[u8], r620: &mut [u8]) {
+    zero(r620);
+    copy(&mut r620[0x00..0x17], &v580[0x00..0x17]);
+    r620[0x17] = core::hint::black_box(0xff);
+    r620[0x18] = core::hint::black_box(0xff);
+    r620[0x19] = core::hint::black_box(v580[0x17]);
+    copy(&mut r620[0x1a..0x1c], &v580[0x18..0x1a]);
+
+    let ch_mask = rd32(v580, 0x08);
+    let total_gpu_mask = rd32(v580, 0x0c);
+    let mut i = 0usize;
+    while i < PWR_MON_SLOTS_580 {
+        let s = PWR_MON_CH_OFFSET + i * PWR_MON_CH_STRIDE_580;
+        let d = PWR_MON_CH_OFFSET + i * PWR_MON_CH_STRIDE_620;
+        copy(&mut r620[d..d + 4], &v580[s..s + 4]);
+        copy(&mut r620[d + 8..d + 0x24], &v580[s + 4..s + 0x20]);
+        if (ch_mask & (1u32 << i)) != 0 {
+            wr32(r620, d + 0x24, PWR_MON_VOLT_CORR_SLOPE_ONE);
+        }
+        copy(
+            &mut r620[d + 0x2c..d + PWR_MON_CH_STRIDE_620],
+            &v580[s + 0x20..s + PWR_MON_CH_STRIDE_580],
+        );
+        i += 1;
+    }
+
+    let ch_rel_mask = rd32(v580, PWR_MON_CH_REL_MASK_580);
+    wr32(r620, PWR_MON_CH_REL_MASK_620, ch_rel_mask);
+    copy(
+        &mut r620[PWR_MON_CH_RELS_OFFSET_620
+            ..PWR_MON_CH_RELS_OFFSET_620 + PWR_MON_SLOTS_580 * PWR_MON_CH_REL_STRIDE],
+        &v580[PWR_MON_CH_RELS_OFFSET_580
+            ..PWR_MON_CH_RELS_OFFSET_580 + PWR_MON_SLOTS_580 * PWR_MON_CH_REL_STRIDE],
+    );
+    wr32(r620, 0xd3f0, total_gpu_mask);
+    wr32(r620, 0xd410, ch_mask);
+    wr32(r620, 0xd430, ch_rel_mask);
+}
+
+/// Expands an R580 `0x2080_a613` (`PMGR_PWR_MONITOR_GET_STATUS`, 16,916 B) reply into R620 layout (79,936 B).
+#[inline(never)]
+fn decode_pwr_monitor_status(v580: &[u8], r620: &mut [u8]) {
+    zero(r620);
+    copy(&mut r620[0..0x08], &v580[0..0x08]);
+    copy(&mut r620[0x24..0x28], &v580[0x08..0x0c]);
+    let mut i = 0usize;
+    while i < PWR_MON_STATUS_SLOTS_580 {
+        let s = PWR_MON_STATUS_CH_OFFSET_580 + i * PWR_MON_STATUS_CH_STRIDE_580;
+        let d = PWR_MON_STATUS_CH_OFFSET_620 + i * PWR_MON_STATUS_CH_STRIDE_620;
+        copy(
+            &mut r620[d..d + PWR_MON_STATUS_CH_STRIDE_580],
+            &v580[s..s + PWR_MON_STATUS_CH_STRIDE_580],
+        );
+        i += 1;
+    }
+}
+
+/// Expands an R580 `0x2080_a618` (`PMGR_PWR_POLICY_GET_INFO`, 8,620 B) reply into R620 layout (20,512 B).
+#[inline(never)]
+fn decode_pwr_policy_info(v580: &[u8], r620: &mut [u8]) {
+    zero(r620);
+    copy(&mut r620[0x00..0x10], &v580[0x00..0x10]);
+    copy(&mut r620[0x2c..0x30], &v580[0x10..0x14]);
+    copy(&mut r620[0x98..0xc4], &v580[0x28..0x54]);
+    copy(&mut r620[0xc4..0xc7], &v580[0x54..0x57]);
+    r620[0xc7] = core::hint::black_box(0xff);
+    r620[0xc8] = core::hint::black_box(0xff);
+    r620[0xc9] = core::hint::black_box(0xff);
+
+    let pol_mask = rd32(v580, 0x04);
+    let dom_mask = rd32(v580, 0x08);
+    let lim_mask = rd32(v580, 0x10);
+    let mut i = 0usize;
+    while i < PWR_POL_SLOTS_580 {
+        let s = PWR_POL_OFFSET_580 + i * PWR_POL_STRIDE_580;
+        let d = PWR_POL_OFFSET_620 + i * PWR_POL_STRIDE_620;
+        copy(&mut r620[d..d + 0x20], &v580[s..s + 0x20]);
+        if !all_zero(&v580[s + 0x20..s + 0x28]) {
+            r620[d + 0x20] = core::hint::black_box(0x02);
+            r620[d + 0x21] = core::hint::black_box(0x00);
+            copy(&mut r620[d + 0x22..d + 0x2a], &v580[s + 0x20..s + 0x28]);
+        }
+        copy(&mut r620[d + 0x34..d + 0xe4], &v580[s + 0x28..s + 0xd8]);
+        copy(&mut r620[d + 0xf8..d + 0x104], &v580[s + 0xd8..s + 0xe4]);
+        i += 1;
+    }
+
+    let rel_mask = rd32(v580, PWR_POL_REL_MASK_580);
+    wr32(r620, PWR_POL_REL_MASK_620, rel_mask);
+    copy(
+        &mut r620[PWR_POL_RELS_OFFSET_620
+            ..PWR_POL_RELS_OFFSET_620 + PWR_POL_SLOTS_580 * PWR_POL_REL_STRIDE],
+        &v580[PWR_POL_RELS_OFFSET_580
+            ..PWR_POL_RELS_OFFSET_580 + PWR_POL_SLOTS_580 * PWR_POL_REL_STRIDE],
+    );
+    copy(
+        &mut r620[PWR_POL_TAIL_OFFSET_620..PWR_POL_TAIL_OFFSET_620 + PWR_POL_TAIL_BYTES],
+        &v580[PWR_POL_TAIL_OFFSET_580..PWR_POL_TAIL_OFFSET_580 + PWR_POL_TAIL_BYTES],
+    );
+    wr32(r620, 0x4fa0, pol_mask);
+    wr32(r620, 0x4fc0, dom_mask);
+    wr32(r620, 0x4fe0, lim_mask);
+    wr32(r620, 0x5000, rel_mask);
 }
 
 /// Execution plan for translating a 588-byte R620 `0x2080_0102` (`GPU_GET_INFO_V2`) request
@@ -782,11 +1115,19 @@ mod tests {
             Some(9_240)
         );
         assert_eq!(target_580_size(CMD_NVLINK_GET_STATUS, 27_704), Some(13_344));
+        assert_eq!(target_580_size(CMD_THERM_COOLER_GET_INFO, 1_432), Some(528));
+        assert_eq!(target_580_size(CMD_THERM_COOLER_GET_INFO, 528), None);
+        assert_eq!(
+            target_580_size(CMD_PMGR_PWR_MONITOR_GET_INFO, 54_352),
+            Some(11_680)
+        );
+        assert_eq!(target_580_size(CMD_PMGR_PWR_MONITOR_GET_INFO, 11_680), None);
+        assert_eq!(
+            target_580_size(CMD_PMGR_PWR_POLICY_GET_INFO, 20_512),
+            Some(8_620)
+        );
+        assert_eq!(target_580_size(CMD_PMGR_PWR_POLICY_GET_INFO, 8_620), None);
         assert_eq!(target_580_size(CMD_BINARY_API_108, 1_376), Some(992));
-        // Closed-header controls are intentionally not guessed here.
-        assert_eq!(target_580_size(0x2080_852e, 1_432), None);
-        assert_eq!(target_580_size(0x2080_a612, 54_352), None);
-        assert_eq!(target_580_size(0x2080_a618, 20_512), None);
     }
 
     #[test]
@@ -1093,5 +1434,213 @@ mod tests {
             gr_info_plan(63, &nested).err(),
             Some(status::INVALID_ARGUMENT.0)
         );
+    }
+
+    #[test]
+    fn therm_cooler_get_info_translates_zeroed_and_rejects_nonzero() {
+        let mut r620 = vec![0u8; SIZE_620_THERM_COOLER_INFO];
+        let mut v580 = vec![0u8; SIZE_580_THERM_COOLER_INFO];
+        encode_single_req(CMD_THERM_COOLER_GET_INFO, &r620, &mut v580).unwrap();
+        r620.fill(0xff);
+        decode_single_reply(CMD_THERM_COOLER_GET_INFO, &v580, &mut r620).unwrap();
+        assert!(all_zero(&r620));
+
+        v580[0] = 1;
+        assert_eq!(
+            decode_single_reply(CMD_THERM_COOLER_GET_INFO, &v580, &mut r620).err(),
+            Some(status::INVALID_ARGUMENT.0)
+        );
+        v580[0] = 0;
+        r620[0] = 1;
+        assert_eq!(
+            encode_single_req(CMD_THERM_COOLER_GET_INFO, &r620, &mut v580).err(),
+            Some(status::INVALID_ARGUMENT.0)
+        );
+    }
+
+    #[test]
+    fn pmgr_pwr_monitor_get_info_expands_channels_rels_and_tail_masks() {
+        let mut r620 = vec![0u8; SIZE_620_PWR_MONITOR_INFO];
+        let mut v580 = vec![0u8; SIZE_580_PWR_MONITOR_INFO];
+        encode_single_req(CMD_PMGR_PWR_MONITOR_GET_INFO, &r620, &mut v580).unwrap();
+
+        wr32(&mut v580, 0x00, 1);
+        wr32(&mut v580, 0x08, 0x000c_1c2b); // ch_mask: bit 0 active, bit 2 inactive
+        wr32(&mut v580, 0x0c, 1);
+        wr32(&mut v580, 0x10, 0xffff_ff00);
+        wr32(&mut v580, 0x14, 0x00ff_ffff);
+        wr32(&mut v580, 0x18, 100);
+
+        // Channel 0 (active)
+        let s0 = PWR_MON_CH_OFFSET;
+        wr32(&mut v580, s0, 0xf501);
+        wr32(&mut v580, s0 + 0x0c, 0x1000);
+        wr32(&mut v580, s0 + 0x20, 0x0002_0100);
+        // Channel 10 (active, with curr/pwr divisor at +0x04 and tail params at +0x24..+0x40)
+        let s10 = PWR_MON_CH_OFFSET + 10 * PWR_MON_CH_STRIDE_580;
+        wr32(&mut v580, s10, 0xfe04);
+        wr32(&mut v580, s10 + 0x04, 0xb7_1b00);
+        wr32(&mut v580, s10 + 0x24, 0x100);
+        // Channel relationship mask + entry 0
+        wr32(&mut v580, PWR_MON_CH_REL_MASK_580, 0x63ce);
+        wr32(&mut v580, PWR_MON_CH_RELS_OFFSET_580, 0x0b05);
+
+        decode_single_reply(CMD_PMGR_PWR_MONITOR_GET_INFO, &v580, &mut r620).unwrap();
+        assert_eq!(r620[0x17], 0xff);
+        assert_eq!(r620[0x18], 0xff);
+        assert_eq!(r620[0x19], 0x00);
+        assert_eq!(rd32(&r620, 0x18), 0x0064_00ff);
+        assert_eq!(rd32(&r620, 0x1c), 0xf501);
+        assert_eq!(rd32(&r620, 0x1c + 0x10), 0x1000);
+        assert_eq!(rd32(&r620, 0x1c + 0x24), PWR_MON_VOLT_CORR_SLOPE_ONE);
+        assert_eq!(rd32(&r620, 0x1c + 0x2c), 0x0002_0100);
+        // Channel 2 is inactive: voltCorrSlope stays 0
+        let d2 = PWR_MON_CH_OFFSET + 2 * PWR_MON_CH_STRIDE_620;
+        assert_eq!(rd32(&r620, d2 + 0x24), 0);
+        // Channel 10 shifted fields
+        let d10 = PWR_MON_CH_OFFSET + 10 * PWR_MON_CH_STRIDE_620;
+        assert_eq!(rd32(&r620, d10 + 0x08), 0xb7_1b00);
+        assert_eq!(rd32(&r620, d10 + 0x30), 0x100);
+        // chRelMask, chRels[0], and tail E255 masks
+        assert_eq!(rd32(&r620, PWR_MON_CH_REL_MASK_620), 0x63ce);
+        assert_eq!(rd32(&r620, PWR_MON_CH_RELS_OFFSET_620), 0x0b05);
+        assert_eq!(rd32(&r620, 0xd3f0), 1);
+        assert_eq!(rd32(&r620, 0xd410), 0x000c_1c2b);
+        assert_eq!(rd32(&r620, 0xd430), 0x63ce);
+    }
+
+    #[test]
+    fn pmgr_pwr_policy_get_info_expands_policies_rels_and_tail_masks() {
+        let mut r620 = vec![0u8; SIZE_620_PWR_POLICY_INFO];
+        let mut v580 = vec![0u8; SIZE_580_PWR_POLICY_INFO];
+        encode_single_req(CMD_PMGR_PWR_POLICY_GET_INFO, &r620, &mut v580).unwrap();
+
+        wr32(&mut v580, 0x00, 0x130);
+        wr32(&mut v580, 0x04, 0x0007_f21f);
+        wr32(&mut v580, 0x08, 0xd001);
+        wr32(&mut v580, 0x10, 0x0003_0206);
+        wr32(&mut v580, 0x28, 0x0002_ffff);
+        v580[0x54..0x58].copy_from_slice(&[0xff, 0xff, 0x00, 0x00]);
+
+        // Policy 2 carries the 8-byte embedded sub-struct at +0x20..+0x28.
+        let s2 = PWR_POL_OFFSET_580 + 2 * PWR_POL_STRIDE_580;
+        wr32(&mut v580, s2, 0x30);
+        wr32(&mut v580, s2 + 0x10, 125_000);
+        wr32(&mut v580, s2 + 0x20, 0x0f85_072b);
+        wr32(&mut v580, s2 + 0x24, 0x1080);
+        wr32(&mut v580, s2 + 0x2c, 25_001);
+        wr32(&mut v580, s2 + 0xd8, 1);
+
+        // Policy 0 has zeroed +0x20..+0x28.
+        let s0 = PWR_POL_OFFSET_580;
+        wr32(&mut v580, s0, 0x30);
+        wr32(&mut v580, s0 + 0xd8, 1);
+
+        wr32(&mut v580, PWR_POL_REL_MASK_580, 0xff);
+        wr32(&mut v580, PWR_POL_RELS_OFFSET_580 + 4, 0x1000_0000);
+        wr32(&mut v580, PWR_POL_TAIL_OFFSET_580, 2);
+        wr32(&mut v580, PWR_POL_TAIL_OFFSET_580 + 0x20, 0x7fff_ffff);
+
+        decode_single_reply(CMD_PMGR_PWR_POLICY_GET_INFO, &v580, &mut r620).unwrap();
+        assert_eq!(rd32(&r620, 0x2c), 0x0003_0206);
+        assert_eq!(rd32(&r620, 0x98), 0x0002_ffff);
+        assert_eq!(&r620[0xc4..0xca], &[0xff, 0xff, 0x00, 0xff, 0xff, 0xff]);
+
+        let d2 = PWR_POL_OFFSET_620 + 2 * PWR_POL_STRIDE_620;
+        assert_eq!(rd32(&r620, d2 + 0x10), 125_000);
+        assert_eq!(r620[d2 + 0x20], 0x02);
+        assert_eq!(r620[d2 + 0x21], 0x00);
+        assert_eq!(rd32(&r620, d2 + 0x38), 25_001);
+        assert_eq!(rd32(&r620, d2 + 0xf8), 1);
+
+        let d0 = PWR_POL_OFFSET_620;
+        assert_eq!(rd32(&r620, d0 + 0x20), 0);
+        assert_eq!(rd32(&r620, d0 + 0xf8), 1);
+
+        assert_eq!(rd32(&r620, PWR_POL_REL_MASK_620), 0xff);
+        assert_eq!(rd32(&r620, PWR_POL_RELS_OFFSET_620 + 4), 0x1000_0000);
+        assert_eq!(rd32(&r620, PWR_POL_TAIL_OFFSET_620), 2);
+        assert_eq!(rd32(&r620, PWR_POL_TAIL_OFFSET_620 + 0x20), 0x7fff_ffff);
+        assert_eq!(rd32(&r620, 0x4fa0), 0x0007_f21f);
+        assert_eq!(rd32(&r620, 0x4fc0), 0xd001);
+        assert_eq!(rd32(&r620, 0x4fe0), 0x0003_0206);
+        assert_eq!(rd32(&r620, 0x5000), 0xff);
+    }
+
+    #[test]
+    fn therm_cooler_and_channel_and_pwr_monitor_status_translate() {
+        // 0x2080_852f: empty table passes through zeroed, non-empty fails closed.
+        let r620_in = vec![0u8; SIZE_620_THERM_COOLER_STATUS];
+        let mut v580_buf = vec![0u8; SIZE_580_THERM_COOLER_STATUS];
+        encode_single_req(CMD_THERM_COOLER_GET_STATUS, &r620_in, &mut v580_buf).unwrap();
+        let mut r620_out = vec![0xffu8; SIZE_620_THERM_COOLER_STATUS];
+        decode_single_reply(CMD_THERM_COOLER_GET_STATUS, &v580_buf, &mut r620_out).unwrap();
+        assert!(all_zero(&r620_out));
+        v580_buf[4] = 1;
+        assert_eq!(
+            decode_single_reply(CMD_THERM_COOLER_GET_STATUS, &v580_buf, &mut r620_out),
+            Err(status::NOT_SUPPORTED.0)
+        );
+
+        // 0x2080_853a: preserves priChIdx (+0x25) and remaps ch[i] flags (+0x22 -> +0x21).
+        let mut info_r620 = vec![0u8; SIZE_620_THERM_CHANNEL_INFO];
+        let mut info_v580 = vec![0u8; SIZE_580_THERM_CHANNEL_INFO];
+        encode_single_req(CMD_THERM_CHANNEL_GET_INFO, &info_r620, &mut info_v580).unwrap();
+        wr32(&mut info_v580, 0x00, 0x1);
+        wr32(&mut info_v580, 0x04, 0x1ff);
+        info_v580[0x25] = 1; // priChIdx = 1
+        let s1 = THERM_CH_INFO_OFFSET_580 + THERM_CH_INFO_STRIDE_580;
+        info_v580[s1] = 1;
+        info_v580[s1 + 0x20] = 0x01;
+        info_v580[s1 + 0x22] = 0xc1; // bit 0x40 checked by libnvidia-ml
+        info_v580[s1 + 0x25] = 0x06;
+        decode_single_reply(CMD_THERM_CHANNEL_GET_INFO, &info_v580, &mut info_r620).unwrap();
+        assert_eq!(rd32(&info_r620, 0x04), 0x1ff);
+        assert_eq!(info_r620[0x25], 1);
+        let d1 = THERM_CH_INFO_OFFSET_620 + THERM_CH_INFO_STRIDE_620;
+        assert_eq!(info_r620[d1 + 0x20], 0x01);
+        assert_eq!(info_r620[d1 + 0x21], 0xc1);
+        assert_eq!(info_r620[d1 + 0x26], 0x06);
+
+        // 0x2080_853b: preserves objMask and expands channel[1].currentTemp to +0x28 + 0x12c + 4.
+        let mut st_r620 = vec![0u8; SIZE_620_THERM_CHANNEL_STATUS];
+        let mut st_v580 = vec![0u8; SIZE_580_THERM_CHANNEL_STATUS];
+        wr32(&mut st_r620, 0x00, 0x1);
+        wr32(&mut st_r620, 0x04, 0x1ff);
+        encode_single_req(CMD_THERM_CHANNEL_GET_STATUS, &st_r620, &mut st_v580).unwrap();
+        assert_eq!(rd32(&st_v580, 0x04), 0x1ff);
+        wr32(
+            &mut st_v580,
+            THERM_CH_STATUS_OFFSET + THERM_CH_STATUS_STRIDE_580 + 4,
+            55u32 << 8,
+        );
+        decode_single_reply(CMD_THERM_CHANNEL_GET_STATUS, &st_v580, &mut st_r620).unwrap();
+        assert_eq!(
+            rd32(
+                &st_r620,
+                THERM_CH_STATUS_OFFSET + THERM_CH_STATUS_STRIDE_620 + 4
+            ),
+            55u32 << 8
+        );
+
+        // 0x2080_a613: forwards channelMask (+0x04) and restores totalGpuPowermW (+0x24) & tupleFull.pwrmW (+0x40 + i*0x258).
+        let mut pwr_r620 = vec![0u8; SIZE_620_PWR_MONITOR_STATUS];
+        let mut pwr_v580 = vec![0u8; SIZE_580_PWR_MONITOR_STATUS];
+        wr32(&mut pwr_r620, 0x00, 0xff);
+        wr32(&mut pwr_r620, 0x04, 0xc1c2b);
+        encode_single_req(CMD_PMGR_PWR_MONITOR_GET_STATUS, &pwr_r620, &mut pwr_v580).unwrap();
+        assert_eq!(rd32(&pwr_v580, 0x04), 0xc1c2b);
+        wr32(&mut pwr_v580, 0x08, 31_260); // totalGpuPowermW
+        wr32(&mut pwr_v580, 0x0c + 0x18, 31_260); // ch[0].tupleFull.pwrmW
+        wr32(
+            &mut pwr_v580,
+            0x0c + PWR_MON_STATUS_CH_STRIDE_580 + 0x18,
+            15_632,
+        );
+        decode_single_reply(CMD_PMGR_PWR_MONITOR_GET_STATUS, &pwr_v580, &mut pwr_r620).unwrap();
+        assert_eq!(rd32(&pwr_r620, 0x04), 0xc1c2b);
+        assert_eq!(rd32(&pwr_r620, 0x24), 31_260);
+        assert_eq!(rd32(&pwr_r620, 0x40), 31_260);
+        assert_eq!(rd32(&pwr_r620, 0x40 + PWR_MON_STATUS_CH_STRIDE_620), 15_632);
     }
 }
