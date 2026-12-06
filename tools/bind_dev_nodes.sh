@@ -53,8 +53,16 @@ unbind_one() {
 
 case "$MODE" in
     --bind)
-        if [ -d /sys/module/nvidia ] || [ -d /sys/module/nvidia_uvm ] || [ -d /sys/module/nvidia_drm ]; then
-            echo "ABORT: stock NVIDIA kernel module (nvidia/nvidia_uvm/nvidia_drm) is loaded; refusing to overwrite /dev/nvidia*." >&2
+        if [ -d /sys/module/nvidia ]; then
+            echo "ABORT: stock NVIDIA kernel module (nvidia) is loaded; refusing to overwrite /dev/nvidia*." >&2
+            exit 1
+        fi
+        if [ -d /sys/module/nvidia_uvm ] && [ ! -d /sys/module/nvidia_rs_uvm_bridge ]; then
+            echo "ABORT: stock nvidia_uvm is loaded without nvidia_rs_uvm_bridge; refusing to overwrite /dev/nvidia*." >&2
+            exit 1
+        fi
+        if [ -d /sys/module/nvidia_drm ] && [ ! -d /sys/module/nvidia_rs_modeset_bridge ]; then
+            echo "ABORT: stock nvidia_drm is loaded without nvidia_rs_modeset_bridge; refusing to overwrite /dev/nvidia*." >&2
             exit 1
         fi
         if [ ! -c /dev/nvidia-rs-rmapi-ctl ]; then
@@ -62,7 +70,9 @@ case "$MODE" in
             exit 1
         fi
         bind_one /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl
-        bind_one /dev/nvidia-rs-uvm /dev/nvidia-uvm
+        if [ -c /dev/nvidia-rs-uvm ] && [ ! -d /sys/module/nvidia_uvm ]; then
+            bind_one /dev/nvidia-rs-uvm /dev/nvidia-uvm
+        fi
         for src in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
             [ -c "$src" ] || continue
             idx="${src#/dev/nvidia-rs-rmapi-gpu}"

@@ -7,6 +7,7 @@
 # untouched; unload only once there is something to install; never report
 # success while the old modules are still loaded.
 set -euo pipefail
+PATH="$PATH:/usr/sbin:/sbin"
 cd "$(dirname "$(readlink -f "$0")")"
 
 RUNNING_KREL=$(uname -r)
@@ -16,12 +17,45 @@ if [[ "$KREL" != "$RUNNING_KREL" ]]; then
   exit 2
 fi
 SIGN_FILE=/lib/modules/$KREL/build/scripts/sign-file
-MOK_PRIV=${MOK_PRIV:-/var/lib/shim-signed/mok/MOK.priv}
-MOK_DER=${MOK_DER:-/var/lib/shim-signed/mok/MOK.der}
+if [ -z "${MOK_PRIV+x}" ] && [ -z "${MOK_DER+x}" ]; then
+  if [ -r /var/lib/shim-signed/mok/MOK.priv ] && [ -r /var/lib/shim-signed/mok/MOK.der ]; then
+    MOK_PRIV=/var/lib/shim-signed/mok/MOK.priv
+    MOK_DER=/var/lib/shim-signed/mok/MOK.der
+  elif [ -r /var/lib/dkms/mok.pub ] && { [ -r /var/lib/dkms/mok.key ] || { command -v mokutil >/dev/null 2>&1 && mokutil --sb-state 2>/dev/null | grep -qi 'enabled' && sudo test -r /var/lib/dkms/mok.key; }; }; then
+    MOK_PRIV=/var/lib/dkms/mok.key
+    MOK_DER=/var/lib/dkms/mok.pub
+  else
+    MOK_PRIV=/var/lib/shim-signed/mok/MOK.priv
+    MOK_DER=/var/lib/shim-signed/mok/MOK.der
+  fi
+else
+  MOK_PRIV=${MOK_PRIV:-/var/lib/shim-signed/mok/MOK.priv}
+  MOK_DER=${MOK_DER:-/var/lib/shim-signed/mok/MOK.der}
+fi
 INSTALL_DIR=/lib/modules/$KREL/updates/nvdriver
-STANDALONE_DESKTOP=${STANDALONE_DESKTOP:-1}
-LOAD_DESKTOP_KMS=${LOAD_DESKTOP_KMS:-$STANDALONE_DESKTOP}
-BUILD_BRIDGES=${BUILD_BRIDGES:-1}
+STOCK_MODESET_BRIDGE=${STOCK_MODESET_BRIDGE:-0}
+MODESET_BRIDGE_ABI=${MODESET_BRIDGE_ABI:-auto}
+SKIP_RELOAD=${SKIP_RELOAD:-0}
+if [ "$STOCK_MODESET_BRIDGE" = "1" ]; then
+  STANDALONE_DESKTOP=0
+  LOAD_DESKTOP_KMS=0
+  BUILD_BRIDGES=1
+else
+  STANDALONE_DESKTOP=${STANDALONE_DESKTOP:-1}
+  LOAD_DESKTOP_KMS=${LOAD_DESKTOP_KMS:-$STANDALONE_DESKTOP}
+  BUILD_BRIDGES=${BUILD_BRIDGES:-1}
+fi
+if [ "$MODESET_BRIDGE_ABI" = "auto" ]; then
+  if [ "$STOCK_MODESET_BRIDGE" = "1" ]; then
+    stock_ms_ver=$(modinfo -F version nvidia_modeset 2>/dev/null || modinfo -F version nvidia-modeset 2>/dev/null || true)
+    case "$stock_ms_ver" in
+      620.*) MODESET_BRIDGE_ABI=620 ;;
+      *) MODESET_BRIDGE_ABI=580 ;;
+    esac
+  else
+    MODESET_BRIDGE_ABI=580
+  fi
+fi
 BIND_DEV_NODES=${BIND_DEV_NODES:-1}
 CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
 CONFIGURE_UDEV=${CONFIGURE_UDEV:-1}
@@ -146,7 +180,7 @@ if [ -f kernel-open/nvidia_rs_modeset.ko ]; then HAS_MODESET_KO=1; fi
 if [ -f kernel-open/nvidia_rs_drm.ko ]; then HAS_DRM_KO=1; fi
 if [ "$BUILD_BRIDGES" = "1" ]; then
   make uvm-bridge
-  make modeset-bridge
+  make modeset-bridge MODESET_BRIDGE_ABI="$MODESET_BRIDGE_ABI"
   KO_FILES+=(
     kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko
     kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko
@@ -172,8 +206,9 @@ if sb_enabled; then
   done
 fi
 
-echo "== unload =="
 PERSISTENCED_WAS_ACTIVE=0
+if [ "$SKIP_RELOAD" != "1" ]; then
+echo "== unload =="
 if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
   PERSISTENCED_WAS_ACTIVE=1
 fi
@@ -203,6 +238,12 @@ if [ "$UNLOAD_STOCK" = "1" ]; then
 else
   echo "Keeping stock NVIDIA modules loaded (UNLOAD_STOCK=0 / side-by-side mode)."
 fi
+if [ "$STOCK_MODESET_BRIDGE" = "1" ] && [ -d /sys/module/nvidia_rs_modeset_bridge ]; then
+  for m in nvidia_drm nvidia_modeset; do
+    module_list=$(lsmod)
+    if grep -q "^$m " <<<"$module_list"; then sudo rmmod "$m" 2>/dev/null || true; fi
+  done
+fi
 for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
   # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
   module_list=$(lsmod)
@@ -213,6 +254,7 @@ if grep -q '^nvidia_rs ' <<<"$module_list"; then
   echo "ABORT: nvidia_rs is still loaded (something holds /dev/nvidia*). Stop GPU users and rerun." >&2
   echo "       sudo fuser -v /dev/nvidia*" >&2
   exit 1
+fi
 fi
 
 echo "== install =="
@@ -275,8 +317,28 @@ sudo depmod -a "$KREL"
 
 if [ "$CONFIGURE_MODPROBE" = "1" ]; then
   echo "== configure modprobe & autoload =="
-  {
-    cat <<'EOF'
+  if [ "$STOCK_MODESET_BRIDGE" = "1" ]; then
+    {
+      cat <<'EOF'
+# Managed by nvdriver ./install.sh (STOCK_MODESET_BRIDGE=1, set CONFIGURE_MODPROBE=0 to opt out)
+blacklist nouveau
+blacklist nvidia_uvm
+install nvidia /sbin/modprobe nvidia_rs && /sbin/modprobe nvidia_rs_modeset_bridge
+install nvidia_uvm /bin/false
+softdep nvidia_modeset pre: nvidia_rs nvidia_rs_modeset_bridge
+EOF
+      printf 'options nvidia_rs %s\n' "$MODPROBE_ARGS"
+      echo "options nvidia_drm modeset=1"
+    } | sudo tee /etc/modprobe.d/nvdriver.conf >/dev/null
+    {
+      echo "nvidia_rs"
+      echo "nvidia_rs_modeset_bridge"
+      echo "nvidia_modeset"
+      echo "nvidia_drm"
+    } | sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null
+  else
+    {
+      cat <<'EOF'
 # Managed by nvdriver ./install.sh (set CONFIGURE_MODPROBE=0 to opt out)
 blacklist nouveau
 blacklist nvidia
@@ -289,26 +351,27 @@ install nvidia_modeset /bin/false
 install nvidia_uvm /bin/false
 alias char-major-195-* nvidia_rs
 EOF
-    printf 'options nvidia_rs %s\n' "$MODPROBE_ARGS"
-    if [ "$LOAD_DESKTOP_KMS" = "1" ] && [ "$HAS_DRM_KO" = "1" ]; then
-      echo "options nvidia_rs_drm modeset=1"
-    fi
-  } | sudo tee /etc/modprobe.d/nvdriver.conf >/dev/null
-  {
-    echo "nvidia_rs"
-    if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
-      if [ "$HAS_MODESET_KO" = "1" ]; then
-        echo "nvidia_rs_modeset"
+      printf 'options nvidia_rs %s\n' "$MODPROBE_ARGS"
+      if [ "$LOAD_DESKTOP_KMS" = "1" ] && [ "$HAS_DRM_KO" = "1" ]; then
+        echo "options nvidia_rs_drm modeset=1"
       fi
-      if [ "$HAS_DRM_KO" = "1" ]; then
-        echo "nvidia_rs_drm"
+    } | sudo tee /etc/modprobe.d/nvdriver.conf >/dev/null
+    {
+      echo "nvidia_rs"
+      if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
+        if [ "$HAS_MODESET_KO" = "1" ]; then
+          echo "nvidia_rs_modeset"
+        fi
+        if [ "$HAS_DRM_KO" = "1" ]; then
+          echo "nvidia_rs_drm"
+        fi
       fi
-    fi
-    if [ "$BUILD_BRIDGES" = "1" ]; then
-      echo "nvidia_rs_uvm_bridge"
-      echo "nvidia_rs_modeset_bridge"
-    fi
-  } | sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null
+      if [ "$BUILD_BRIDGES" = "1" ]; then
+        echo "nvidia_rs_uvm_bridge"
+        echo "nvidia_rs_modeset_bridge"
+      fi
+    } | sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null
+  fi
 fi
 
 if [ "$CONFIGURE_UDEV" = "1" ]; then
@@ -321,6 +384,7 @@ if [ "$CONFIGURE_UDEV" = "1" ]; then
 KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666", SYMLINK+="char/195:255"
 KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="char/504:0"
 KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="char/195:254"
+KERNEL=="nvidia-modeset", MODE="0666"
 KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666", SYMLINK+="char/195:%n"
 # Standalone DRM KMS/render nodes exposed by nvidia_rs_drm
 SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660"
@@ -337,7 +401,7 @@ if [ "$BIND_DEV_NODES" = "1" ] && command -v systemctl >/dev/null 2>&1; then
 [Unit]
 Description=Bind-mount nvidia_rs character devices onto /dev/nvidia*
 After=systemd-modules-load.service systemd-udev-trigger.service
-Before=docker.service containerd.service nvidia-cdi-refresh.service nvidia-persistenced.service
+Before=docker.service containerd.service nvidia-cdi-refresh.service nvidia-persistenced.service nvidia-powerd.service display-manager.service
 
 [Service]
 Type=oneshot
@@ -371,20 +435,29 @@ EOF
   fi
 fi
 
+if [ "$SKIP_RELOAD" = "1" ]; then
+  echo "Skipping live unload/reload (SKIP_RELOAD=1); staged modules and host config will apply on next boot."
+else
 echo "== reload =="
 # shellcheck disable=SC2086
 sudo modprobe nvidia_rs $MODPROBE_ARGS
-if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
-  if [ "$HAS_MODESET_KO" = "1" ]; then
-    sudo modprobe nvidia_rs_modeset
+if [ "$STOCK_MODESET_BRIDGE" = "1" ]; then
+  sudo modprobe nvidia_rs_modeset_bridge
+  sudo modprobe nvidia_modeset
+  sudo modprobe nvidia_drm modeset=1
+else
+  if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
+    if [ "$HAS_MODESET_KO" = "1" ]; then
+      sudo modprobe nvidia_rs_modeset
+    fi
+    if [ "$HAS_DRM_KO" = "1" ]; then
+      sudo modprobe nvidia_rs_drm modeset=1
+    fi
   fi
-  if [ "$HAS_DRM_KO" = "1" ]; then
-    sudo modprobe nvidia_rs_drm modeset=1
+  if [ "$BUILD_BRIDGES" = "1" ]; then
+    sudo modprobe nvidia_rs_uvm_bridge || true
+    sudo modprobe nvidia_rs_modeset_bridge || true
   fi
-fi
-if [ "$BUILD_BRIDGES" = "1" ]; then
-  sudo modprobe nvidia_rs_uvm_bridge || true
-  sudo modprobe nvidia_rs_modeset_bridge || true
 fi
 if [ "$BIND_DEV_NODES" = "1" ]; then
   if [ -d /sys/module/nvidia ]; then
@@ -410,6 +483,7 @@ echo "built srcversion: $built_src, loaded: $loaded_src"
 echo "nvdriver installed and verified."
 if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
   sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
+fi
 fi
 
 install_volta_forever

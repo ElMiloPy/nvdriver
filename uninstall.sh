@@ -7,6 +7,7 @@
 # uninstaller). Set REMOVE_FIRMWARE=1 to also remove the extracted packs under
 # /lib/firmware/nvidia-rs. Set UNLOAD=0 to leave the running modules loaded until the next boot.
 set -euo pipefail
+PATH="$PATH:/usr/sbin:/sbin"
 
 UNLOAD=${UNLOAD:-1}
 REMOVE_FIRMWARE=${REMOVE_FIRMWARE:-0}
@@ -31,6 +32,12 @@ if [ "$UNLOAD" = "1" ]; then
       sudo rm -f -- "$f"
     fi
   done
+  if [ -d /sys/module/nvidia_rs_modeset_bridge ]; then
+    for m in nvidia_drm nvidia_modeset; do
+      module_list=$(lsmod)
+      if grep -q "^$m " <<<"$module_list"; then sudo rmmod "$m" 2>/dev/null || echo "WARN: $m is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2; fi
+    done
+  fi
   for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
     # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
     module_list=$(lsmod)

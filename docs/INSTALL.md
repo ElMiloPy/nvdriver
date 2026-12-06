@@ -135,9 +135,14 @@ What `./install.sh` does automatically:
 | Environment Variable | Example | When to use |
 |---|---|---|
 | `BUILD_BRIDGES=0` | `BUILD_BRIDGES=0 ./install.sh` | Skip building the stock `nvidia-uvm.ko` / `nvidia-modeset.ko` bridge modules (use `nvidia_rs.ko`'s built-in UVM instead — useful if stock kernel modules aren't installed or have a different ABI). |
+| `STOCK_MODESET_BRIDGE=1` | `STOCK_MODESET_BRIDGE=1 ./install.sh` | Route `nvidia_modeset` / `nvidia_drm` through `nvidia_rs_modeset_bridge` instead of `nvidia_rs_drm`, enabling stock Vulkan WSI / PRIME / Wayland display presentation with `nvidia_rs`. |
+| `MODESET_BRIDGE_ABI=620` | `STOCK_MODESET_BRIDGE=1 MODESET_BRIDGE_ABI=620 ./install.sh` | Override the modeset bridge ABI (`580` or `620`). With `STOCK_MODESET_BRIDGE=1`, defaults to `auto` (detects `620.*` vs `580.*` from installed `nvidia_modeset` via `modinfo`); otherwise defaults to `580`. |
+| `SKIP_RELOAD=1` | `SKIP_RELOAD=1 UNLOAD_STOCK=0 ./install.sh` | Build, sign, install modules and host modprobe/udev/systemd configs for next boot without unloading or reloading kernel modules on the running host. |
 | `SKIP_VOLTA_FOREVER=1` | `SKIP_VOLTA_FOREVER=1 ./install.sh` | Skip automatic `volta-forever` installation on Volta (V100) GPUs. |
-| `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Customize the immediate `modprobe nvidia_rs` load only (does **not** persist across reboot). To persist options such as `v100_hbm_ndiv=0`, edit the `options nvidia_rs ...` line in `/etc/modprobe.d/nvdriver.conf` and rebuild your initramfs (Step 5). |
+| `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Customize the `options nvidia_rs ...` modprobe configuration and immediate `modprobe nvidia_rs` load. |
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
+
+On Debian systems using DKMS Secure Boot signing, `./install.sh` automatically falls back to `/var/lib/dkms/mok.key` and `/var/lib/dkms/mok.pub` if `/var/lib/shim-signed/mok/MOK.{priv,der}` is absent (unless `MOK_PRIV` / `MOK_DER` are explicitly set).
 
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 
