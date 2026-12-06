@@ -696,6 +696,7 @@ fn v100() -> Gpu {
         excluded: false,
         attached: None,
         facts: Some(facts),
+        mobile: false,
         opens: 0,
     }
 }

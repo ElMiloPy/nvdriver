@@ -36,6 +36,10 @@ pub const CMD_PMGR_PWR_MONITOR_GET_INFO: u32 = 0x2080_a612;
 pub const CMD_PMGR_PWR_MONITOR_GET_STATUS: u32 = 0x2080_a613;
 pub const CMD_PMGR_PWR_POLICY_GET_INFO: u32 = 0x2080_a618;
 pub const CMD_PMGR_PWR_POLICY_GET_CONTROL: u32 = 0x2080_a61a;
+pub const CMD_PMGR_PWR_POLICY_LIMIT_INFO_A630: u32 = 0x2080_a630;
+pub const CMD_PMGR_PWR_POLICY_LIMIT_GET_A631: u32 = 0x2080_a631;
+pub const CMD_PMGR_PWR_POLICY_LIMIT_SET_E633: u32 = 0x2080_e633;
+pub const CMD_PMGR_PWR_POLICY_LIMIT_SET_E634: u32 = 0x2080_e634;
 pub const CMD_BINARY_API_108: u32 = 0x2081_0108;
 
 pub const SIZE_580_DISP_GET_ACTIVE: usize = 16;
@@ -188,6 +192,21 @@ const PWR_POL_CTL_RELS_BYTES_580: usize = 0x180;
 const PWR_POL_CTL_EXT_MASK_620: usize = 0x35d0;
 const PWR_POL_CTL_EXT_REL_MASK_620: usize = 0x35f0;
 
+// `0x2080_a630` (36 B/slot), `0x2080_a631`, `0x2080_e633`, `0x2080_e634` (12 B/slot):
+// R580 BOARDOBJGRP_E32 starts entries at `+0x08` (32 slots); R620 BOARDOBJGRP_E64 starts at
+// `+0x24` (`a630`/`a631`) or `+0x28` (`e633`/`e634`) for 64 slots.
+pub const SIZE_580_PWR_POLICY_LIMIT_INFO_A630: usize = 1_160;
+pub const SIZE_620_PWR_POLICY_LIMIT_INFO_A630: usize = 2_340;
+pub const SIZE_580_PWR_POLICY_LIMIT_392: usize = 392;
+pub const SIZE_620_PWR_POLICY_LIMIT_GET_A631: usize = 804;
+pub const SIZE_620_PWR_POLICY_LIMIT_SET_E63X: usize = 808;
+const PWR_POL_LIM_SLOTS_580: usize = 32;
+const PWR_POL_LIM_ENTRIES_580: usize = 0x08;
+const PWR_POL_LIM_ENTRIES_620_24: usize = 0x24;
+const PWR_POL_LIM_ENTRIES_620_28: usize = 0x28;
+const PWR_POL_LIM_INFO_BYTES_580: usize = PWR_POL_LIM_SLOTS_580 * 36;
+const PWR_POL_LIM_CTL_BYTES_580: usize = PWR_POL_LIM_SLOTS_580 * 12;
+
 // `NV_CHANNEL_ALLOC_PARAMS` (`NV_CHANNEL_ALLOC_PARAMS_MESSAGE_ID` `0x906f`, shared by every
 // channel class), from `src/common/sdk/nvidia/inc/alloc/alloc_channel.h` (`[A]`).
 pub const SIZE_580_CHANNEL_ALLOC: usize = 368;
@@ -336,6 +355,14 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         (CMD_PMGR_PWR_POLICY_GET_INFO, SIZE_620_PWR_POLICY_INFO) => Some(SIZE_580_PWR_POLICY_INFO),
         (CMD_PMGR_PWR_POLICY_GET_CONTROL, SIZE_620_PWR_POLICY_CONTROL) => {
             Some(SIZE_580_PWR_POLICY_CONTROL)
+        }
+        (CMD_PMGR_PWR_POLICY_LIMIT_INFO_A630, SIZE_620_PWR_POLICY_LIMIT_INFO_A630) => {
+            Some(SIZE_580_PWR_POLICY_LIMIT_INFO_A630)
+        }
+        (CMD_PMGR_PWR_POLICY_LIMIT_GET_A631, SIZE_620_PWR_POLICY_LIMIT_GET_A631)
+        | (CMD_PMGR_PWR_POLICY_LIMIT_SET_E633, SIZE_620_PWR_POLICY_LIMIT_SET_E63X)
+        | (CMD_PMGR_PWR_POLICY_LIMIT_SET_E634, SIZE_620_PWR_POLICY_LIMIT_SET_E63X) => {
+            Some(SIZE_580_PWR_POLICY_LIMIT_392)
         }
         (CMD_BINARY_API_108, SIZE_620_BINAPI_108) => Some(SIZE_580_BINAPI_108),
         _ => None,
@@ -552,6 +579,39 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
                 PWR_POL_CTL_REL_MASK_580,
                 rd32(r620_in, PWR_POL_CTL_REL_MASK_620)
                     | rd32(r620_in, PWR_POL_CTL_EXT_REL_MASK_620),
+            );
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_LIMIT_INFO_A630
+            if r620_in.len() == SIZE_620_PWR_POLICY_LIMIT_INFO_A630
+                && v580_out.len() == SIZE_580_PWR_POLICY_LIMIT_INFO_A630 =>
+        {
+            copy(&mut v580_out[0..0x08], &r620_in[0..0x08]);
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_LIMIT_GET_A631
+            if r620_in.len() == SIZE_620_PWR_POLICY_LIMIT_GET_A631
+                && v580_out.len() == SIZE_580_PWR_POLICY_LIMIT_392 =>
+        {
+            copy(&mut v580_out[0..0x08], &r620_in[0..0x08]);
+            copy(
+                &mut v580_out
+                    [PWR_POL_LIM_ENTRIES_580..PWR_POL_LIM_ENTRIES_580 + PWR_POL_LIM_CTL_BYTES_580],
+                &r620_in[PWR_POL_LIM_ENTRIES_620_24
+                    ..PWR_POL_LIM_ENTRIES_620_24 + PWR_POL_LIM_CTL_BYTES_580],
+            );
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_LIMIT_SET_E633 | CMD_PMGR_PWR_POLICY_LIMIT_SET_E634
+            if r620_in.len() == SIZE_620_PWR_POLICY_LIMIT_SET_E63X
+                && v580_out.len() == SIZE_580_PWR_POLICY_LIMIT_392 =>
+        {
+            copy(&mut v580_out[0..0x08], &r620_in[0..0x08]);
+            copy(
+                &mut v580_out
+                    [PWR_POL_LIM_ENTRIES_580..PWR_POL_LIM_ENTRIES_580 + PWR_POL_LIM_CTL_BYTES_580],
+                &r620_in[PWR_POL_LIM_ENTRIES_620_28
+                    ..PWR_POL_LIM_ENTRIES_620_28 + PWR_POL_LIM_CTL_BYTES_580],
             );
             Ok(())
         }
@@ -790,6 +850,48 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                 && r620_out.len() == SIZE_620_PWR_POLICY_CONTROL =>
         {
             decode_pwr_policy_control(v580_in, r620_out);
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_LIMIT_INFO_A630
+            if v580_in.len() == SIZE_580_PWR_POLICY_LIMIT_INFO_A630
+                && r620_out.len() == SIZE_620_PWR_POLICY_LIMIT_INFO_A630 =>
+        {
+            zero(r620_out);
+            copy(&mut r620_out[0..0x08], &v580_in[0..0x08]);
+            copy(
+                &mut r620_out[PWR_POL_LIM_ENTRIES_620_24
+                    ..PWR_POL_LIM_ENTRIES_620_24 + PWR_POL_LIM_INFO_BYTES_580],
+                &v580_in
+                    [PWR_POL_LIM_ENTRIES_580..PWR_POL_LIM_ENTRIES_580 + PWR_POL_LIM_INFO_BYTES_580],
+            );
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_LIMIT_GET_A631
+            if v580_in.len() == SIZE_580_PWR_POLICY_LIMIT_392
+                && r620_out.len() == SIZE_620_PWR_POLICY_LIMIT_GET_A631 =>
+        {
+            zero(r620_out);
+            copy(&mut r620_out[0..0x08], &v580_in[0..0x08]);
+            copy(
+                &mut r620_out[PWR_POL_LIM_ENTRIES_620_24
+                    ..PWR_POL_LIM_ENTRIES_620_24 + PWR_POL_LIM_CTL_BYTES_580],
+                &v580_in
+                    [PWR_POL_LIM_ENTRIES_580..PWR_POL_LIM_ENTRIES_580 + PWR_POL_LIM_CTL_BYTES_580],
+            );
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_LIMIT_SET_E633 | CMD_PMGR_PWR_POLICY_LIMIT_SET_E634
+            if v580_in.len() == SIZE_580_PWR_POLICY_LIMIT_392
+                && r620_out.len() == SIZE_620_PWR_POLICY_LIMIT_SET_E63X =>
+        {
+            zero(r620_out);
+            copy(&mut r620_out[0..0x08], &v580_in[0..0x08]);
+            copy(
+                &mut r620_out[PWR_POL_LIM_ENTRIES_620_28
+                    ..PWR_POL_LIM_ENTRIES_620_28 + PWR_POL_LIM_CTL_BYTES_580],
+                &v580_in
+                    [PWR_POL_LIM_ENTRIES_580..PWR_POL_LIM_ENTRIES_580 + PWR_POL_LIM_CTL_BYTES_580],
+            );
             Ok(())
         }
         CMD_BINARY_API_108
@@ -1977,5 +2079,73 @@ mod tests {
         assert_eq!(rd32(&imp_r620, 1924), 1_500_000);
         assert_eq!(rd32(&imp_r620, 1972), 675_000);
         assert_eq!(&imp_r620[2036..2044], b"HUBCLK\0\0");
+
+        // 0x2080_a630 (PWR_POLICY_LIMIT_INFO): 1,160 B <-> 2,340 B.
+        let mut a630_r620 = vec![0u8; SIZE_620_PWR_POLICY_LIMIT_INFO_A630];
+        let mut a630_v580 = vec![0u8; SIZE_580_PWR_POLICY_LIMIT_INFO_A630];
+        encode_single_req(
+            CMD_PMGR_PWR_POLICY_LIMIT_INFO_A630,
+            &a630_r620,
+            &mut a630_v580,
+        )
+        .unwrap();
+        wr32(&mut a630_v580, 0, 0xff);
+        wr32(&mut a630_v580, 4, 0x0000_0001);
+        a630_v580[0x08] = 0x60;
+        a630_v580[0x09] = 0x60;
+        a630_v580[0x0a] = 0x03;
+        wr32(&mut a630_v580, 0x08 + 4, 1_000);
+        decode_single_reply(
+            CMD_PMGR_PWR_POLICY_LIMIT_INFO_A630,
+            &a630_v580,
+            &mut a630_r620,
+        )
+        .unwrap();
+        assert_eq!(rd32(&a630_r620, 4), 1);
+        assert_eq!(a630_r620[0x24], 0x60);
+        assert_eq!(a630_r620[0x26], 0x03);
+        assert_eq!(rd32(&a630_r620, 0x28), 1_000);
+
+        // 0x2080_a631 (PWR_POLICY_LIMIT_GET): 392 B <-> 804 B.
+        let mut a631_r620 = vec![0u8; SIZE_620_PWR_POLICY_LIMIT_GET_A631];
+        let mut a631_v580 = vec![0u8; SIZE_580_PWR_POLICY_LIMIT_392];
+        wr32(&mut a631_r620, 4, 0x1);
+        encode_single_req(
+            CMD_PMGR_PWR_POLICY_LIMIT_GET_A631,
+            &a631_r620,
+            &mut a631_v580,
+        )
+        .unwrap();
+        assert_eq!(rd32(&a631_v580, 4), 0x1);
+        wr32(&mut a631_v580, 0x08, 0x6060);
+        wr32(&mut a631_v580, 0x0c, 125_000);
+        decode_single_reply(
+            CMD_PMGR_PWR_POLICY_LIMIT_GET_A631,
+            &a631_v580,
+            &mut a631_r620,
+        )
+        .unwrap();
+        assert_eq!(rd32(&a631_r620, 0x24), 0x6060);
+        assert_eq!(rd32(&a631_r620, 0x28), 125_000);
+
+        // 0x2080_e633 / 0x2080_e634 (PWR_POLICY_LIMIT_SET): 392 B <-> 808 B.
+        for cmd in [
+            CMD_PMGR_PWR_POLICY_LIMIT_SET_E633,
+            CMD_PMGR_PWR_POLICY_LIMIT_SET_E634,
+        ] {
+            let mut set_r620 = vec![0u8; SIZE_620_PWR_POLICY_LIMIT_SET_E63X];
+            let mut set_v580 = vec![0u8; SIZE_580_PWR_POLICY_LIMIT_392];
+            wr32(&mut set_r620, 4, 0x1);
+            wr32(&mut set_r620, 0x28 + 4, 125_000);
+            set_r620[0x28 + 8] = 0xf7;
+            encode_single_req(cmd, &set_r620, &mut set_v580).unwrap();
+            assert_eq!(rd32(&set_v580, 4), 0x1);
+            assert_eq!(rd32(&set_v580, 0x08 + 4), 125_000);
+            assert_eq!(set_v580[0x08 + 8], 0xf7);
+            let mut rt_r620 = vec![0u8; SIZE_620_PWR_POLICY_LIMIT_SET_E63X];
+            decode_single_reply(cmd, &set_v580, &mut rt_r620).unwrap();
+            assert_eq!(rd32(&rt_r620, 0x2c), 125_000);
+            assert_eq!(rt_r620[0x30], 0xf7);
+        }
     }
 }

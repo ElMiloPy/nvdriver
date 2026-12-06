@@ -1829,6 +1829,14 @@ fn forward_r620_resized_gsp(
             Ok(()) => 0,
             Err(st) => st,
         },
+        Ok((0, None))
+            if matches!(
+                cmd,
+                r620::CMD_PMGR_PWR_POLICY_LIMIT_SET_E633 | r620::CMD_PMGR_PWR_POLICY_LIMIT_SET_E634
+            ) =>
+        {
+            0
+        }
         Ok((0, None)) => ST_NOT_SUPPORTED,
         Ok((ST_NOT_SUPPORTED, _)) | Err(_) => {
             // Only fall back to native handlers that explicitly understand R620 buffer layouts.

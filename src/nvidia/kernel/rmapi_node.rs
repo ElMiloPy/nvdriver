@@ -782,6 +782,57 @@ unsafe extern "C" {
     fn nv_rs_current_has_desktop_cap() -> bool;
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_capable_nice() -> bool;
+    fn nv_rs_os_is_chassis_notebook() -> bool;
+    fn nv_rs_acpi_nvpcf_dsm(
+        rev: u32,
+        subfunc: u32,
+        in_data: *const u8,
+        in_len: u16,
+        out_data: *mut u8,
+        out_len: *mut u16,
+    ) -> u32;
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+static mut NVPCF_WORK_IN: [u8; 256] = [0u8; 256];
+#[cfg(not(nv_rs_edu_guest))]
+static mut NVPCF_WORK_OUT: [u8; 256] = [0u8; 256];
+
+#[cfg(not(nv_rs_edu_guest))]
+struct KernelNvpcfAcpi;
+
+#[cfg(not(nv_rs_edu_guest))]
+impl nv_rs_core::rmapi::nvpcf::NvpcfAcpi for KernelNvpcfAcpi {
+    #[inline(never)]
+    fn work_bufs(&mut self) -> (&mut [u8; 256], &mut [u8; 256]) {
+        // SAFETY: serialized by `nv_rs_rmapi_lock` inside `nv_rs_rmapi_execute`.
+        unsafe {
+            (
+                &mut *ptr::addr_of_mut!(NVPCF_WORK_IN),
+                &mut *ptr::addr_of_mut!(NVPCF_WORK_OUT),
+            )
+        }
+    }
+
+    #[inline(never)]
+    fn dsm(&mut self, rev: u32, subfunc: u32, in_len: usize, out_max: usize) -> Result<usize, u32> {
+        let mut out_len = out_max.min(256) as u16;
+        let st = unsafe {
+            nv_rs_acpi_nvpcf_dsm(
+                rev,
+                subfunc,
+                (*ptr::addr_of!(NVPCF_WORK_IN)).as_ptr(),
+                in_len.min(256) as u16,
+                (*ptr::addr_of_mut!(NVPCF_WORK_OUT)).as_mut_ptr(),
+                &mut out_len,
+            )
+        };
+        if st == 0 {
+            Ok(out_len as usize)
+        } else {
+            Err(st)
+        }
+    }
 }
 
 /// Records a newly allocated `0xa06c` TSG in `gpu_nice` using the caller's active `Node` borrow
@@ -2891,6 +2942,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                 });
                 facts
             }),
+            #[cfg(not(nv_rs_edu_guest))]
+            mobile: nv_rs_os_is_chassis_notebook(),
+            #[cfg(nv_rs_edu_guest)]
+            mobile: false,
             opens: 0,
         }) {
             Ok(_) => {
@@ -3871,7 +3926,39 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     &caller,
                 )
             {
+                let h_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                let h_object = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
                 let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+                if cmd == nv_rs_core::rmapi::nvpcf::CMD_NVPCF_GET_POWER_MODE_INFO
+                    && h_client == h_object
+                    && (&*node).server.client_owner(h_client) == Some(owner)
+                    && matches!(
+                        params_slice.len(),
+                        nv_rs_core::rmapi::nvpcf::SIZE_580_NVPCF
+                            | nv_rs_core::rmapi::nvpcf::SIZE_620_NVPCF
+                    )
+                {
+                    let gpu_id = u32::from_le_bytes([
+                        params_slice[4],
+                        params_slice[5],
+                        params_slice[6],
+                        params_slice[7],
+                    ]);
+                    let st = if (&*node).gpus.instance_of(gpu_id).is_some() {
+                        nv_rs_core::rmapi::nvpcf::handle_nvpcf_get_power_mode_info(
+                            &mut KernelNvpcfAcpi,
+                            params_slice,
+                        )
+                    } else {
+                        nv_rs_core::rmapi::status::INVALID_REQUEST
+                    };
+                    let b = st.0.to_le_bytes();
+                    top[28] = b[0];
+                    top[29] = b[1];
+                    top[30] = b[2];
+                    top[31] = b[3];
+                    return 0;
+                }
                 if cmd == 0x2080_1702 {
                     (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).service_all_interrupts();
                 } else if let Some(target_gpu) =

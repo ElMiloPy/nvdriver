@@ -96,6 +96,7 @@ fn v100(minor: u32) -> Gpu {
         excluded: false,
         attached: None,
         facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1)),
+        mobile: false,
         opens: 0,
     }
 }
@@ -1323,6 +1324,7 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
                 excluded: false,
                 attached: None,
                 facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1)),
+                mobile: false,
                 opens: 0,
             })
             .unwrap();
@@ -4520,6 +4522,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
 
     // All 10 R620 resized controls match both 580 and 620 sizes cleanly.
     for &(cmd, r620_sz) in &[
+        (0x0000_013bu32, 896u32),
         (0x0073_010cu32, 20u32),
         (0x0073_0282, 2_608),
         (0x0073_1369, 64),
@@ -4536,6 +4539,10 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         (0x2080_a613, 79_936),
         (0x2080_a618, 20_512),
         (0x2080_a61a, 13_876),
+        (0x2080_a630, 2_340),
+        (0x2080_a631, 804),
+        (0x2080_e633, 808),
+        (0x2080_e634, 808),
         (0x2081_0108, 1_376),
     ] {
         assert_eq!(r620_resized_control(cmd), Some(r620_sz));
@@ -5624,6 +5631,7 @@ fn gsp_gpu(minor: u32, gpu_id: u32, device_id: u16, boot0: u32) -> Gpu {
         excluded: false,
         attached: None,
         facts: Some(GpuFacts::new(boot0, pci_id, pci_id, 0xa1)),
+        mobile: false,
         opens: 0,
     }
 }
@@ -7875,6 +7883,7 @@ fn gv11b_volta_device_and_subdevice_controls_succeed_while_unidentified_is_rejec
                 excluded: false,
                 attached: None,
                 facts: Some(facts),
+                mobile: false,
                 opens: 0,
             })
             .unwrap();

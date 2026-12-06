@@ -31,6 +31,8 @@ unsafe extern "C" {
     fn nv_rs_rm_api_unlock();
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
+    fn nv_rs_os_is_chassis_notebook() -> bool;
+    fn nv_rs_os_is_ac_power() -> bool;
 }
 
 const MAX_GPUS: usize = 8;
@@ -132,6 +134,8 @@ pub(crate) struct Ga10xGpu {
     /// Boot-discovered thermal limits (`0x2080_8546`: slowdown `0x0d`, shutdown `0x16`).
     pub hwmon_temp_max_c: u32,
     pub hwmon_temp_crit_c: u32,
+    /// Last power source synced to GSP-RM (`0` = unset, `1` = battery, `2` = AC).
+    last_ac_power: u8,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1126,6 +1130,7 @@ impl Ga10xGpu {
                 }
             }
         }
+        self.sync_power_source(unsafe { nv_rs_os_is_ac_power() });
         self.init_telemetry();
         if self.mem.ce_class_db {
             self.ce_class_db();
@@ -1154,6 +1159,55 @@ impl Ga10xGpu {
             ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
         }
         Ok(())
+    }
+
+    /// Notifies GSP-RM of AC (`0`) vs battery (`1`) power source on notebook GPUs via
+    /// `NV2080_CTRL_CMD_PERF_SET_POWERSTATE` (`0x2080_205b`). Caller holds `nv_rs_rmapi_node_lock`
+    /// or calls during initial `boot_rm` before the slot is published.
+    #[inline(never)]
+    fn sync_power_source(&mut self, ac_online: bool) {
+        if !unsafe { nv_rs_os_is_chassis_notebook() } {
+            return;
+        }
+        let tag = if ac_online { 2u8 } else { 1u8 };
+        if self.last_ac_power == tag {
+            return;
+        }
+        let mut params = (if ac_online { 0u32 } else { 1u32 }).to_le_bytes();
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        match self.rm_control(c, s, 0x2080_205b, &mut params) {
+            Ok(0) => {
+                self.last_ac_power = tag;
+                ga10x_gsp::note(
+                    self.pci,
+                    b"perf power source set (ac, status)\0",
+                    u64::from(ac_online),
+                    0,
+                    0,
+                    0,
+                );
+            }
+            Ok(st) => {
+                ga10x_gsp::note(
+                    self.pci,
+                    b"perf power source set (ac, status)\0",
+                    u64::from(ac_online),
+                    u64::from(st),
+                    0,
+                    0,
+                );
+            }
+            Err(e) => {
+                ga10x_gsp::note(
+                    self.pci,
+                    b"perf power source rpc err (ac, err)\0",
+                    u64::from(ac_online),
+                    e as u64,
+                    0,
+                    0,
+                );
+            }
+        }
     }
 
     /// Best-effort discovery of PMGR channel mask, TGP policy index, and thermal slowdown/shutdown
@@ -1730,4 +1784,12 @@ pub(crate) fn status_to_errno(st: u32) -> i32 {
     } else {
         EREMOTEIO
     }
+}
+
+/// Syncs AC vs battery power source to all active GA10x GSP-RM GPUs.
+#[inline(never)]
+pub(crate) fn sync_power_source_all(ac_online: bool) {
+    unsafe { nv_rs_rmapi_node_lock() };
+    each_active(|g| g.sync_power_source(ac_online));
+    unsafe { nv_rs_rmapi_node_unlock() };
 }

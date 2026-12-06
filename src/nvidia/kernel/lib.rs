@@ -431,3 +431,16 @@ pub extern "C" fn nv_rs_ga10x_hwmon_poll(
         -19
     }
 }
+
+/// Syncs AC vs battery power source to all active GA10x+ GPUs from `power_supply` workqueue.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sync_power_source(ac_online: bool) {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::sync_power_source_all(ac_online);
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = ac_online;
+    }
+}

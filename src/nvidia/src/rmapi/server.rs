@@ -265,6 +265,7 @@ pub const fn is_null_command(cmd: u32) -> bool {
 /// the 580.178.04 export table (`captures/golden/controls.tsv`).
 pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     match cmd {
+        0x0000_013b => Some(896),
         0x0073_010c => Some(20),
         0x0073_0282 => Some(2_608),
         0x0073_1158 => Some(16),
@@ -283,6 +284,10 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x2080_a613 => Some(79_936),
         0x2080_a618 => Some(20_512),
         0x2080_a61a => Some(13_876),
+        0x2080_a630 => Some(2_340),
+        0x2080_a631 => Some(804),
+        0x2080_e633 => Some(808),
+        0x2080_e634 => Some(808),
         0x2081_0108 => Some(1_376),
         _ => None,
     }

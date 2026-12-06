@@ -616,6 +616,7 @@ fn v100() -> Gpu {
         excluded: false,
         attached: None,
         facts: Some(facts),
+        mobile: false,
         opens: 0,
     }
 }
@@ -4821,6 +4822,7 @@ fn gv11b() -> Gpu {
         excluded: false,
         attached: None,
         facts: Some(facts),
+        mobile: false,
         opens: 0,
     }
 }

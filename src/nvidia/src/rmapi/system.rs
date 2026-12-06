@@ -36,6 +36,8 @@ pub struct Gpu {
     pub attached: Option<AttachedGpu>,
     /// Probe-time identity for the information controls; `None` hides the GPU from them.
     pub facts: Option<GpuFacts>,
+    /// SMBIOS chassis reports a laptop/notebook form factor (`IdFlags::mobile` bit 2).
+    pub mobile: bool,
     /// Open files of the GPU's device node.
     pub opens: u32,
 }
@@ -160,7 +162,10 @@ impl GpuTable {
                 board_id: gpu.card.gpu_id,
                 numa_id: INVALID_ID,
                 sli_status: 0,
-                flags: IdFlags::default(),
+                flags: IdFlags {
+                    mobile: gpu.mobile,
+                    ..IdFlags::default()
+                },
             });
         }
         gpu.opens = next_opens;
@@ -477,6 +482,7 @@ mod tests {
                 excluded: false,
                 attached: None,
                 facts: None,
+                mobile: false,
                 opens: 0,
             };
             assert_eq!(table.add(gpu), Ok(index));
@@ -515,6 +521,7 @@ mod tests {
             excluded: false,
             attached: None,
             facts: None,
+            mobile: false,
             opens: 0,
         };
         assert_eq!(table.add(make(0xb3, 0)), Ok(0));
@@ -523,5 +530,52 @@ mod tests {
         assert_eq!(table.open(0), Ok(()));
         assert_eq!(table.release(0), Some(0xb300));
         assert_eq!(table.release(0), None);
+    }
+
+    #[test]
+    fn mobile_gpu_sets_id_info_mobile_flag() {
+        let mut table = GpuTable::new();
+        table
+            .add(Gpu {
+                card: card(0x01, 0),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: None,
+                mobile: true,
+                opens: 0,
+            })
+            .unwrap();
+        table
+            .add(Gpu {
+                card: card(0xb3, 1),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: None,
+                mobile: false,
+                opens: 0,
+            })
+            .unwrap();
+        table.open(0).unwrap();
+        table.open(1).unwrap();
+
+        let mut mobile_params = [0u8; 32];
+        mobile_params[0..4].copy_from_slice(&0x0100u32.to_le_bytes());
+        assert_eq!(
+            crate::rmapi::client::id_info_v2(&table, &mut mobile_params),
+            crate::rmapi::status::OK
+        );
+        let mobile_flags = u32::from_le_bytes(mobile_params[4..8].try_into().unwrap());
+        assert_eq!(mobile_flags & 0x4, 0x4);
+
+        let mut desktop_params = [0u8; 32];
+        desktop_params[0..4].copy_from_slice(&0xb300u32.to_le_bytes());
+        assert_eq!(
+            crate::rmapi::client::id_info_v2(&table, &mut desktop_params),
+            crate::rmapi::status::OK
+        );
+        let desktop_flags = u32::from_le_bytes(desktop_params[4..8].try_into().unwrap());
+        assert_eq!(desktop_flags & 0x4, 0);
     }
 }

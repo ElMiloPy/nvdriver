@@ -98,6 +98,10 @@ extern u32 nv_rs_rmapi_attach_register_count(void);
 extern u32 nv_rs_rmapi_attach_register(u32 index);
 extern bool nv_rs_rmapi_gpu_needs_registers(void *node, u32 minor);
 extern int nv_rs_rmapi_gpu_attach_registers(void *node, u32 minor, const u32 *values, u32 count);
+#ifndef NV_RS_PCI_TEST_EDU
+extern void nv_rs_power_source_init(void);
+extern void nv_rs_power_source_exit(void);
+#endif
 struct nv_rs_rmapi_cpu_info {
     u32 cpu_type;
     u32 capabilities;
@@ -4647,7 +4651,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             u32 cmd = *(u32 *)(top + 8);
             u32 st = *(u32 *)(top + 28);
             if (st != 0 && cmd != 0x2080182a && cmd != 0x00de0001 &&
-                cmd != 0x2080a637 && cmd != 0x20808165)
+                cmd != 0x2080a637 && cmd != 0x20808165 && cmd != 0x20801037)
                 pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x\n", cmd, st);
         } else if (request.command == 0x4e && request.size >= 0x38) {
             u32 st = *(u32 *)(top + 40);
@@ -5660,6 +5664,9 @@ int nv_rs_rmapi_node_init(void)
         }
         kvfree(state);
     } else {
+#ifndef NV_RS_PCI_TEST_EDU
+        nv_rs_power_source_init();
+#endif
         if (compat_chardev_major) {
             dev_t ctl_dev = MKDEV(NV_RS_COMPAT_MAJOR, NV_RS_COMPAT_CTL_MINOR);
             dev_t gpu_dev = MKDEV(NV_RS_COMPAT_MAJOR, 0);
@@ -5717,6 +5724,7 @@ void nv_rs_rmapi_node_exit(void)
         return;
 #ifndef NV_RS_PCI_TEST_EDU
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
+    nv_rs_power_source_exit();
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
 #endif
     {

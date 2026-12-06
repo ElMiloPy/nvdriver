@@ -137,6 +137,7 @@ fn capture_machine(node: &mut ControlNode<16, 512>) {
                 // PMC_BOOT_0 of a V100 and the PCI identity of the capture machine's
                 // GPUs (sysfs: device 0x1db5, subsystem 10de:1249, revision 0xa1).
                 facts: Some(v100_facts()),
+                mobile: false,
                 opens: 1,
             })
             .unwrap();

@@ -74,6 +74,7 @@ fn v100() -> Gpu {
         excluded: false,
         attached: None,
         facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1)),
+        mobile: false,
         opens: 0,
     }
 }

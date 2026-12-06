@@ -4815,6 +4815,7 @@ mod version_negotiation_tests {
             excluded: false,
             attached: None,
             facts: None,
+            mobile: false,
             opens: 0,
         }
     }

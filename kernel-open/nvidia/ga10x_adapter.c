@@ -5,16 +5,19 @@
 #include <linux/capability.h>
 #include <linux/cred.h>
 #include <linux/delay.h>
+#include <linux/dmi.h>
 #include <linux/io.h>
 #include <linux/ktime.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/power_supply.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
 #include <linux/user_namespace.h>
 #include <linux/vgaarb.h>
+#include <linux/workqueue.h>
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 #include <asm/video.h>
 #endif
@@ -346,6 +349,77 @@ u32 nv_rs_os_tgid(void)
     return task_tgid_nr(current);
 }
 
+bool nv_rs_os_is_chassis_notebook(void);
+bool nv_rs_os_is_chassis_notebook(void)
+{
+#ifdef CONFIG_DMI
+    const char *chassis_type = dmi_get_system_info(DMI_CHASSIS_TYPE);
+
+    return chassis_type && (!strcmp(chassis_type, "9") || !strcmp(chassis_type, "10"));
+#else
+    return false;
+#endif
+}
+
+bool nv_rs_os_is_ac_power(void);
+bool nv_rs_os_is_ac_power(void)
+{
+#if IS_ENABLED(CONFIG_POWER_SUPPLY)
+    return power_supply_is_system_supplied() != 0;
+#else
+    return true;
+#endif
+}
+
+#if !defined(NV_RS_PCI_TEST_EDU) && IS_ENABLED(CONFIG_POWER_SUPPLY)
+extern void nv_rs_ga10x_sync_power_source(bool ac_online);
+static bool nv_rs_psy_registered;
+
+static void nv_rs_psy_work_fn(struct work_struct *w)
+{
+    (void)w;
+    nv_rs_ga10x_sync_power_source(nv_rs_os_is_ac_power());
+}
+
+static DECLARE_WORK(nv_rs_psy_work, nv_rs_psy_work_fn);
+
+static int nv_rs_psy_notify(struct notifier_block *nb, unsigned long event, void *data)
+{
+    (void)nb;
+    (void)data;
+    if (event == PSY_EVENT_PROP_CHANGED)
+        schedule_work(&nv_rs_psy_work);
+    return NOTIFY_OK;
+}
+
+static struct notifier_block nv_rs_psy_nb = {
+    .notifier_call = nv_rs_psy_notify,
+};
+
+void nv_rs_power_source_init(void);
+void nv_rs_power_source_init(void)
+{
+    if (nv_rs_os_is_chassis_notebook() && power_supply_reg_notifier(&nv_rs_psy_nb) == 0)
+        nv_rs_psy_registered = true;
+}
+
+void nv_rs_power_source_exit(void);
+void nv_rs_power_source_exit(void)
+{
+    if (nv_rs_psy_registered) {
+        power_supply_unreg_notifier(&nv_rs_psy_nb);
+        nv_rs_psy_registered = false;
+        cancel_work_sync(&nv_rs_psy_work);
+    }
+}
+#else
+void nv_rs_power_source_init(void);
+void nv_rs_power_source_init(void) {}
+
+void nv_rs_power_source_exit(void);
+void nv_rs_power_source_exit(void) {}
+#endif
+
 u32 nv_rs_os_euid(void);
 u32 nv_rs_os_euid(void)
 {
@@ -368,4 +442,107 @@ u64 nv_rs_os_cpu_clock(u32 which)
     default:
         return 0;
     }
+}
+
+/* Evaluates \_SB.NPCF._DSM with NVPCF GUID {36B49710-2483-11E7-9598-0800200C9A66}.
+ * Returns an NV_STATUS code (0 = NV_OK, 0x1f = INVALID_ARGUMENT, 0x4c = BUFFER_TOO_SMALL,
+ * 0x56 = NOT_SUPPORTED, 0x59 = OPERATING_SYSTEM). */
+u32 nv_rs_acpi_nvpcf_dsm(u32 rev, u32 subfunc, const u8 *in_data, u16 in_len,
+                         u8 *out_data, u16 *out_len);
+u32 nv_rs_acpi_nvpcf_dsm(u32 rev, u32 subfunc, const u8 *in_data, u16 in_len,
+                         u8 *out_data, u16 *out_len)
+{
+#if defined(CONFIG_ACPI) && defined(CONFIG_X86)
+    static u8 nvpcf_guid[16] = {
+        0x10, 0x97, 0xb4, 0x36, 0x83, 0x24, 0xe7, 0x11,
+        0x95, 0x98, 0x08, 0x00, 0x20, 0x0c, 0x9a, 0x66,
+    };
+    union acpi_object dsm_params[4];
+    struct acpi_object_list input;
+    struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
+    union acpi_object *dsm;
+    u8 *arg3_buf;
+    u16 arg3_len;
+    acpi_status ast;
+    u32 rm_status = 0;
+
+    if (!out_len || in_len > 1024u || (in_len && !in_data) || (*out_len && !out_data))
+        return 0x1fu; /* NV_ERR_INVALID_ARGUMENT */
+    if (in_interrupt() || in_atomic() || irqs_disabled())
+        return 0x56u; /* NV_ERR_NOT_SUPPORTED */
+
+    arg3_len = in_len ? in_len : 4u;
+    arg3_buf = kzalloc(arg3_len, GFP_KERNEL);
+    if (!arg3_buf)
+        return 0x59u; /* NV_ERR_OPERATING_SYSTEM */
+    if (in_len)
+        memcpy(arg3_buf, in_data, in_len);
+
+    dsm_params[0].buffer.type = ACPI_TYPE_BUFFER;
+    dsm_params[0].buffer.length = sizeof(nvpcf_guid);
+    dsm_params[0].buffer.pointer = nvpcf_guid;
+
+    dsm_params[1].integer.type = ACPI_TYPE_INTEGER;
+    dsm_params[1].integer.value = rev;
+
+    dsm_params[2].integer.type = ACPI_TYPE_INTEGER;
+    dsm_params[2].integer.value = subfunc;
+
+    dsm_params[3].buffer.type = ACPI_TYPE_BUFFER;
+    dsm_params[3].buffer.length = arg3_len;
+    dsm_params[3].buffer.pointer = arg3_buf;
+
+    input.count = 4;
+    input.pointer = dsm_params;
+
+    ast = acpi_evaluate_object(NULL, "\\_SB.NPCF._DSM", &input, &output);
+    kfree(arg3_buf);
+    if (ACPI_FAILURE(ast))
+        return 0x59u; /* NV_ERR_OPERATING_SYSTEM */
+
+    dsm = output.pointer;
+    if (!dsm) {
+        *out_len = 0;
+        return 0u;
+    }
+
+    if (dsm->type == ACPI_TYPE_INTEGER) {
+        u32 v;
+        if (*out_len < 4u) {
+            *out_len = 4u;
+            rm_status = 0x4cu; /* NV_ERR_BUFFER_TOO_SMALL */
+        } else {
+            v = (u32)dsm->integer.value;
+            out_data[0] = (u8)(v & 0xffu);
+            out_data[1] = (u8)((v >> 8) & 0xffu);
+            out_data[2] = (u8)((v >> 16) & 0xffu);
+            out_data[3] = (u8)((v >> 24) & 0xffu);
+            *out_len = 4u;
+            rm_status = 0u;
+        }
+    } else if (dsm->type == ACPI_TYPE_BUFFER) {
+        if (dsm->buffer.length > *out_len) {
+            *out_len = (u16)min_t(u32, dsm->buffer.length, 0xffffu);
+            rm_status = 0x4cu; /* NV_ERR_BUFFER_TOO_SMALL */
+        } else {
+            if (dsm->buffer.length && dsm->buffer.pointer)
+                memcpy(out_data, dsm->buffer.pointer, dsm->buffer.length);
+            *out_len = (u16)dsm->buffer.length;
+            rm_status = 0u;
+        }
+    } else {
+        rm_status = 0x56u; /* NV_ERR_NOT_SUPPORTED */
+    }
+
+    kfree(output.pointer);
+    return rm_status;
+#else
+    (void)rev;
+    (void)subfunc;
+    (void)in_data;
+    (void)in_len;
+    (void)out_data;
+    (void)out_len;
+    return 0x56u;
+#endif
 }
