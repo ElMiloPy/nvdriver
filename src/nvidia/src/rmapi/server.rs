@@ -253,6 +253,7 @@ pub const fn is_null_command(cmd: u32) -> bool {
 pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     match cmd {
         0x0073_010c => Some(20),
+        0x0073_0282 => Some(2_608),
         0x0073_1369 => Some(64),
         0x2080_0102 => Some(588),
         0x2080_0110 => Some(68),
@@ -267,6 +268,7 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x2080_a612 => Some(54_352),
         0x2080_a613 => Some(79_936),
         0x2080_a618 => Some(20_512),
+        0x2080_a61a => Some(13_876),
         0x2081_0108 => Some(1_376),
         _ => None,
     }

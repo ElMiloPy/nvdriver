@@ -18,6 +18,7 @@ use crate::gpu::ga10x_gsp::{copy, zero};
 use crate::rmapi::status;
 
 pub const CMD_DISP_SYSTEM_GET_ACTIVE: u32 = 0x0073_010c;
+pub const CMD_DISP_SPECIFIC_HDCP_CTRL: u32 = 0x0073_0282;
 pub const CMD_DISP_DP_GET_CAPS: u32 = 0x0073_1369;
 pub const CMD_GPU_GET_INFO_V2: u32 = 0x2080_0102;
 pub const CMD_GPU_GET_NAME_STRING: u32 = 0x2080_0110;
@@ -32,10 +33,15 @@ pub const CMD_THERM_CHANNEL_GET_STATUS: u32 = 0x2080_853b;
 pub const CMD_PMGR_PWR_MONITOR_GET_INFO: u32 = 0x2080_a612;
 pub const CMD_PMGR_PWR_MONITOR_GET_STATUS: u32 = 0x2080_a613;
 pub const CMD_PMGR_PWR_POLICY_GET_INFO: u32 = 0x2080_a618;
+pub const CMD_PMGR_PWR_POLICY_GET_CONTROL: u32 = 0x2080_a61a;
 pub const CMD_BINARY_API_108: u32 = 0x2081_0108;
 
 pub const SIZE_580_DISP_GET_ACTIVE: usize = 16;
 pub const SIZE_620_DISP_GET_ACTIVE: usize = 20;
+
+pub const SIZE_580_HDCP_CTRL: usize = 2_600;
+pub const SIZE_620_HDCP_CTRL: usize = 2_608;
+const HDCP_CTRL_COMMON_BYTES: usize = 2_599;
 
 pub const SIZE_580_DISP_DP_GET_CAPS: usize = 60;
 pub const SIZE_620_DISP_DP_GET_CAPS: usize = 64;
@@ -147,6 +153,20 @@ const PWR_POL_REL_STRIDE: usize = 0x24;
 const PWR_POL_TAIL_OFFSET_580: usize = 0x215c;
 const PWR_POL_TAIL_OFFSET_620: usize = 0x4f50;
 const PWR_POL_TAIL_BYTES: usize = 0x50;
+
+pub const SIZE_580_PWR_POLICY_CONTROL: usize = 4_432;
+pub const SIZE_620_PWR_POLICY_CONTROL: usize = 13_876;
+const PWR_POL_CTL_SLOTS_580: usize = 32;
+const PWR_POL_CTL_OFFSET: usize = 0x14;
+const PWR_POL_CTL_STRIDE_580: usize = 0x7c;
+const PWR_POL_CTL_STRIDE_620: usize = 0xc4;
+const PWR_POL_CTL_REL_MASK_580: usize = 0x0f94;
+const PWR_POL_CTL_RELS_OFFSET_580: usize = 0x0f98;
+const PWR_POL_CTL_REL_MASK_620: usize = 0x3114;
+const PWR_POL_CTL_RELS_OFFSET_620: usize = 0x3118;
+const PWR_POL_CTL_RELS_BYTES_580: usize = 0x180;
+const PWR_POL_CTL_EXT_MASK_620: usize = 0x35d0;
+const PWR_POL_CTL_EXT_REL_MASK_620: usize = 0x35f0;
 
 // `NV_CHANNEL_ALLOC_PARAMS` (`NV_CHANNEL_ALLOC_PARAMS_MESSAGE_ID` `0x906f`, shared by every
 // channel class), from `src/common/sdk/nvidia/inc/alloc/alloc_channel.h` (`[A]`).
@@ -266,6 +286,7 @@ pub const SIZE_580_GR_INFO_V2: usize = 488;
 pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
     match (cmd, params_len) {
         (CMD_DISP_SYSTEM_GET_ACTIVE, SIZE_620_DISP_GET_ACTIVE) => Some(SIZE_580_DISP_GET_ACTIVE),
+        (CMD_DISP_SPECIFIC_HDCP_CTRL, SIZE_620_HDCP_CTRL) => Some(SIZE_580_HDCP_CTRL),
         (CMD_DISP_DP_GET_CAPS, SIZE_620_DISP_DP_GET_CAPS) => Some(SIZE_580_DISP_DP_GET_CAPS),
         (CMD_GPU_GET_INFO_V2, SIZE_620_GPU_GET_INFO_V2) => Some(SIZE_580_GPU_GET_INFO_V2),
         (CMD_GPU_GET_NAME_STRING, SIZE_620_GPU_GET_NAME) => Some(SIZE_580_GPU_GET_NAME),
@@ -290,6 +311,9 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
             Some(SIZE_580_PWR_MONITOR_STATUS)
         }
         (CMD_PMGR_PWR_POLICY_GET_INFO, SIZE_620_PWR_POLICY_INFO) => Some(SIZE_580_PWR_POLICY_INFO),
+        (CMD_PMGR_PWR_POLICY_GET_CONTROL, SIZE_620_PWR_POLICY_CONTROL) => {
+            Some(SIZE_580_PWR_POLICY_CONTROL)
+        }
         (CMD_BINARY_API_108, SIZE_620_BINAPI_108) => Some(SIZE_580_BINAPI_108),
         _ => None,
     }
@@ -442,6 +466,33 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             if !all_zero(r620_in) {
                 return Err(status::INVALID_ARGUMENT.0);
             }
+            Ok(())
+        }
+        CMD_DISP_SPECIFIC_HDCP_CTRL
+            if r620_in.len() == SIZE_620_HDCP_CTRL && v580_out.len() == SIZE_580_HDCP_CTRL =>
+        {
+            copy(
+                &mut v580_out[..HDCP_CTRL_COMMON_BYTES],
+                &r620_in[..HDCP_CTRL_COMMON_BYTES],
+            );
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_GET_CONTROL
+            if r620_in.len() == SIZE_620_PWR_POLICY_CONTROL
+                && v580_out.len() == SIZE_580_PWR_POLICY_CONTROL =>
+        {
+            copy(&mut v580_out[0..0x10], &r620_in[0..0x10]);
+            wr32(
+                v580_out,
+                0x10,
+                rd32(r620_in, 0x10) | rd32(r620_in, PWR_POL_CTL_EXT_MASK_620),
+            );
+            wr32(
+                v580_out,
+                PWR_POL_CTL_REL_MASK_580,
+                rd32(r620_in, PWR_POL_CTL_REL_MASK_620)
+                    | rd32(r620_in, PWR_POL_CTL_EXT_REL_MASK_620),
+            );
             Ok(())
         }
         CMD_BINARY_API_108
@@ -647,6 +698,23 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             decode_pwr_policy_info(v580_in, r620_out);
             Ok(())
         }
+        CMD_DISP_SPECIFIC_HDCP_CTRL
+            if v580_in.len() == SIZE_580_HDCP_CTRL && r620_out.len() == SIZE_620_HDCP_CTRL =>
+        {
+            zero(r620_out);
+            copy(
+                &mut r620_out[..HDCP_CTRL_COMMON_BYTES],
+                &v580_in[..HDCP_CTRL_COMMON_BYTES],
+            );
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_GET_CONTROL
+            if v580_in.len() == SIZE_580_PWR_POLICY_CONTROL
+                && r620_out.len() == SIZE_620_PWR_POLICY_CONTROL =>
+        {
+            decode_pwr_policy_control(v580_in, r620_out);
+            Ok(())
+        }
         CMD_BINARY_API_108
             if v580_in.len() == SIZE_580_BINAPI_108 && r620_out.len() == SIZE_620_BINAPI_108 =>
         {
@@ -804,6 +872,34 @@ fn decode_pwr_policy_info(v580: &[u8], r620: &mut [u8]) {
     wr32(r620, 0x4fc0, dom_mask);
     wr32(r620, 0x4fe0, lim_mask);
     wr32(r620, 0x5000, rel_mask);
+}
+
+/// Expands an R580 `0x2080_a61a` (`PMGR_PWR_POLICY_GET_CONTROL`, 4,432 B) reply into R620 layout (13,876 B).
+#[inline(never)]
+fn decode_pwr_policy_control(v580: &[u8], r620: &mut [u8]) {
+    zero(r620);
+    copy(&mut r620[0..0x14], &v580[0..0x14]);
+    let pol_mask = rd32(v580, 0x10);
+    wr32(r620, PWR_POL_CTL_EXT_MASK_620, pol_mask);
+    let mut i = 0usize;
+    while i < PWR_POL_CTL_SLOTS_580 {
+        let s = PWR_POL_CTL_OFFSET + i * PWR_POL_CTL_STRIDE_580;
+        let d = PWR_POL_CTL_OFFSET + i * PWR_POL_CTL_STRIDE_620;
+        copy(
+            &mut r620[d..d + PWR_POL_CTL_STRIDE_580],
+            &v580[s..s + PWR_POL_CTL_STRIDE_580],
+        );
+        i += 1;
+    }
+    let rel_mask = rd32(v580, PWR_POL_CTL_REL_MASK_580);
+    wr32(r620, PWR_POL_CTL_REL_MASK_620, rel_mask);
+    wr32(r620, PWR_POL_CTL_EXT_REL_MASK_620, rel_mask);
+    copy(
+        &mut r620
+            [PWR_POL_CTL_RELS_OFFSET_620..PWR_POL_CTL_RELS_OFFSET_620 + PWR_POL_CTL_RELS_BYTES_580],
+        &v580
+            [PWR_POL_CTL_RELS_OFFSET_580..PWR_POL_CTL_RELS_OFFSET_580 + PWR_POL_CTL_RELS_BYTES_580],
+    );
 }
 
 /// Execution plan for translating a 588-byte R620 `0x2080_0102` (`GPU_GET_INFO_V2`) request
@@ -1696,5 +1792,39 @@ mod tests {
         assert_eq!(dp_r620[33], 0);
         assert_eq!(dp_r620[36], 1);
         assert_eq!(rd32(&dp_r620, 60), 12);
+
+        // 0x0073_0282 (HDCP_CTRL): 2,600 B <-> 2,608 B with common 2,599-byte prefix.
+        let mut hdcp_r620 = vec![0u8; SIZE_620_HDCP_CTRL];
+        let mut hdcp_v580 = vec![0u8; SIZE_580_HDCP_CTRL];
+        wr32(&mut hdcp_r620, 0x04, 0x0100_0000);
+        wr32(&mut hdcp_r620, 0x0c, 0x0000_000c);
+        encode_single_req(CMD_DISP_SPECIFIC_HDCP_CTRL, &hdcp_r620, &mut hdcp_v580).unwrap();
+        assert_eq!(rd32(&hdcp_v580, 0x04), 0x0100_0000);
+        assert_eq!(rd32(&hdcp_v580, 0x0c), 0x0000_000c);
+        hdcp_v580[0x0a26] = 1; // bPendingKsvListReady
+        decode_single_reply(CMD_DISP_SPECIFIC_HDCP_CTRL, &hdcp_v580, &mut hdcp_r620).unwrap();
+        assert_eq!(hdcp_r620[0x0a26], 1);
+        assert_eq!(hdcp_r620[0x0a2f], 0);
+
+        // 0x2080_a61a (PWR_POLICY_GET_CONTROL): 4,432 B <-> 13,876 B.
+        let mut ctl_r620 = vec![0u8; SIZE_620_PWR_POLICY_CONTROL];
+        let mut ctl_v580 = vec![0u8; SIZE_580_PWR_POLICY_CONTROL];
+        wr32(&mut ctl_r620, 0x10, 0x4);
+        encode_single_req(CMD_PMGR_PWR_POLICY_GET_CONTROL, &ctl_r620, &mut ctl_v580).unwrap();
+        assert_eq!(rd32(&ctl_v580, 0x10), 0x4);
+        wr32(&mut ctl_v580, 0x0c, 0xff);
+        wr32(&mut ctl_v580, 0x14 + 2 * 0x7c, 0x0100_0003); // policies[2] type=3, bEnabled=1
+        wr32(&mut ctl_v580, 0x14 + 2 * 0x7c + 4, 90_000); // limitCurr = 90000 mW
+        wr32(&mut ctl_v580, 0x0f94, 0x1);
+        wr32(&mut ctl_v580, 0x0f98, 0xdead_beef);
+        decode_single_reply(CMD_PMGR_PWR_POLICY_GET_CONTROL, &ctl_v580, &mut ctl_r620).unwrap();
+        assert_eq!(rd32(&ctl_r620, 0x0c), 0xff);
+        assert_eq!(rd32(&ctl_r620, 0x10), 0x4);
+        assert_eq!(rd32(&ctl_r620, 0x35d0), 0x4);
+        assert_eq!(rd32(&ctl_r620, 0x14 + 2 * 0xc4), 0x0100_0003);
+        assert_eq!(rd32(&ctl_r620, 0x14 + 2 * 0xc4 + 4), 90_000);
+        assert_eq!(rd32(&ctl_r620, 0x3114), 0x1);
+        assert_eq!(rd32(&ctl_r620, 0x35f0), 0x1);
+        assert_eq!(rd32(&ctl_r620, 0x3118), 0xdead_beef);
     }
 }
