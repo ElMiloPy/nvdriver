@@ -325,7 +325,8 @@ if [ "$CONFIGURE_MODPROBE" = "1" ]; then
 # Managed by nvdriver ./install.sh (STOCK_MODESET_BRIDGE=1, set CONFIGURE_MODPROBE=0 to opt out)
 blacklist nouveau
 blacklist nvidia_uvm
-install nvidia /sbin/modprobe nvidia_rs && /sbin/modprobe nvidia_rs_modeset_bridge
+softdep nvidia pre:
+install nvidia /sbin/modprobe nvidia_rs && /sbin/modprobe nvidia_rs_modeset_bridge && :
 install nvidia_uvm /bin/false
 softdep nvidia_modeset pre: nvidia_rs nvidia_rs_modeset_bridge
 EOF
@@ -347,6 +348,7 @@ blacklist nvidia
 blacklist nvidia_drm
 blacklist nvidia_modeset
 blacklist nvidia_uvm
+softdep nvidia pre:
 install nvidia /bin/false
 install nvidia_drm /bin/false
 install nvidia_modeset /bin/false
