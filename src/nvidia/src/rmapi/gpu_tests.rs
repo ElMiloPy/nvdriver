@@ -4126,14 +4126,30 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         status::OK.0
     );
 
-    // 6. NV01_MEMORY_LOCAL_PRIVILEGED (0x3f) rejects non-admin callers and succeeds for admin.
+    // 6. NV01_MEMORY_LOCAL_PRIVILEGED (0x3f) allows non-admin allocation (`RS_FLAGS_ALLOC_NON_PRIVILEGED`)
+    //    but enforces admin privilege on CPU mapping (`NV_ERR_PROTECTION_FAULT`), matching stock reg_mem.c / mapping_cpu.c.
     assert_eq!(
         alloc_obj(&mut node, c, cl, dev, 0x5000_003f, 0x3f, &[]),
-        status::INSUFFICIENT_PERMISSIONS.0
+        status::OK.0
+    );
+    let mut map_3f = [0u8; 0x38];
+    map_3f[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    map_3f[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    map_3f[0x08..0x0c].copy_from_slice(&0x5000_003fu32.to_le_bytes());
+    map_3f[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    let map_3f_call = Call {
+        caller: c,
+        escape: escape::RM_MAP_MEMORY,
+        control_node: true,
+    };
+    let (rc, map_3f_reply) = escape_call(&mut node, &map_3f_call, &map_3f, &mut Vec::new());
+    assert_eq!(
+        (rc, word(&map_3f_reply, 40)),
+        (0, status::PROTECTION_FAULT.0)
     );
     let admin = caller(0x9001, true, 1);
     assert_eq!(
-        alloc_obj(&mut node, admin, cl, dev, 0x5000_003f, 0x3f, &[]),
+        alloc_obj(&mut node, admin, cl, dev, 0x5000_0040, 0x3f, &[]),
         status::OK.0
     );
 
@@ -4489,10 +4505,14 @@ fn wave8_wpr_info_three_tier_vram_pascal_uvm_and_ptop_discovery() {
 fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
     use crate::gpu::gsp_boot::GspFirmwareChipFamily;
     use crate::gpu::gsp_ucode::{booter_firmware_names, bootloader_firmware_name};
-    use crate::rmapi::server::{control_info, control_size_matches, r620_resized_control};
+    use crate::rmapi::server::{
+        control_info, control_size_matches, r620_resized_control, r620_unprivileged_control,
+    };
 
     // All 3 previously missing controls are now handled cleanly (0x101 via converter, 0x3d0f & 0x20801802 in control_info).
     assert!(control_size_matches(0x0000_0101, 40));
+    assert!(r620_unprivileged_control(0x2080_2a0c));
+    assert!(!r620_unprivileged_control(0x2080_2a0a));
     assert_eq!(control_info(0x0000_3d0f).unwrap().param_size, 4);
     assert_eq!(control_info(0x2080_1802).unwrap().param_size, 16);
 

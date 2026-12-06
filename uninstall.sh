@@ -38,6 +38,12 @@ if [ "$UNLOAD" = "1" ]; then
       if grep -q "^$m " <<<"$module_list"; then sudo rmmod "$m" 2>/dev/null || echo "WARN: $m is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2; fi
     done
   fi
+  if [ -d /sys/module/nvidia_uvm ] && ! awk '/^Character devices:/{c=1;next} /^Block devices:/{c=0} c && $2 == "nvidia-uvm" { found=1; exit } END { exit !found }' /proc/devices 2>/dev/null; then
+    sudo rmmod nvidia_uvm 2>/dev/null || true
+  fi
+  if [ -d /sys/module/nvidia ] && [ ! -d /sys/bus/pci/drivers/nvidia ]; then
+    sudo rmmod nvidia 2>/dev/null || true
+  fi
   for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
     # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
     module_list=$(lsmod)
@@ -70,12 +76,15 @@ for f in \
   /etc/udev/rules.d/70-nvdriver.rules \
   /usr/local/sbin/nvdriver-bind-dev-nodes \
   /usr/local/sbin/nvdriver-cdi-patch \
+  /usr/local/lib/nvdriver/nvidia.ko \
+  /usr/local/lib/nvdriver/nvidia_uvm.ko \
   /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf; do
   if [ -e "$f" ]; then
     sudo rm -f -- "$f"
     echo "removed $f"
   fi
 done
+sudo rmdir /usr/local/lib/nvdriver 2>/dev/null || true
 sudo rmdir /etc/systemd/system/nvidia-cdi-refresh.service.d 2>/dev/null || true
 if [ -e /etc/systemd/system/nvdriver-devnodes.service ]; then
   if have_systemd; then

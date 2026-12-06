@@ -274,6 +274,13 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     }
 }
 
+/// Controls marked `RMCTRL_PRIVILEGED` (`0x4`) in 580.178.04 that 620.70.10 relaxed to
+/// `RMCTRL_NON_PRIVILEGED` (`0x8`, `g_subdevice_nvoc.c`) and are called by unprivileged
+/// 620.x `libcuda.so.1` during `cuInit()`.
+pub const fn r620_unprivileged_control(cmd: u32) -> bool {
+    matches!(cmd, 0x2080_2a0c)
+}
+
 /// Returns `true` when `size` matches either the 580.178.04 table size, the 620.73.04
 /// resized control size, or the deprecated `0x101` (40-byte) build-version converter.
 pub fn control_size_matches(cmd: u32, size: u32) -> bool {

@@ -41,11 +41,13 @@ if [ "$STOCK_MODESET_BRIDGE" = "1" ]; then
   LOAD_DESKTOP_KMS=0
   BUILD_BRIDGES=1
   BUILD_UVM_BRIDGE=${BUILD_UVM_BRIDGE:-0}
+  INSTALL_COMPAT_MARKERS=${INSTALL_COMPAT_MARKERS:-1}
 else
   STANDALONE_DESKTOP=${STANDALONE_DESKTOP:-1}
   LOAD_DESKTOP_KMS=${LOAD_DESKTOP_KMS:-$STANDALONE_DESKTOP}
   BUILD_BRIDGES=${BUILD_BRIDGES:-1}
   BUILD_UVM_BRIDGE=${BUILD_UVM_BRIDGE:-$BUILD_BRIDGES}
+  INSTALL_COMPAT_MARKERS=${INSTALL_COMPAT_MARKERS:-0}
 fi
 if [ "$MODESET_BRIDGE_ABI" = "auto" ]; then
   if [ "$STOCK_MODESET_BRIDGE" = "1" ]; then
@@ -194,6 +196,14 @@ if [ "$BUILD_BRIDGES" = "1" ]; then
   make modeset-bridge MODESET_BRIDGE_ABI="$MODESET_BRIDGE_ABI"
   KO_FILES+=(kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko)
 fi
+MARKER_KO_FILES=()
+if [ "$INSTALL_COMPAT_MARKERS" = "1" ]; then
+  make compat-markers
+  MARKER_KO_FILES=(
+    kernel-open/compat_markers/nvidia.ko
+    kernel-open/compat_markers/nvidia_uvm.ko
+  )
+fi
 
 if sb_enabled; then
   echo "== Secure Boot is enabled: signing =="
@@ -208,7 +218,7 @@ if sb_enabled; then
     echo "       Run: sudo mokutil --import $MOK_DER ; reboot ; 'Enroll MOK' in MokManager. Then rerun." >&2
     exit 1
   fi
-  for ko in "${KO_FILES[@]}"; do
+  for ko in "${KO_FILES[@]}" ${MARKER_KO_FILES[@]+"${MARKER_KO_FILES[@]}"}; do
     sudo "$SIGN_FILE" sha256 "$MOK_PRIV" "$MOK_DER" "$ko"
     modinfo -F signer "$ko" | grep -q . || { echo "ABORT: signing $ko failed" >&2; exit 1; }
   done
@@ -321,6 +331,12 @@ sudo install -d -m 0755 "$INSTALL_DIR"
 for ko in "${KO_FILES[@]}"; do
   sudo install -m 0644 "$ko" "$INSTALL_DIR/"
 done
+if [ "$INSTALL_COMPAT_MARKERS" = "1" ]; then
+  sudo install -d -m 0755 /usr/local/lib/nvdriver
+  for ko in ${MARKER_KO_FILES[@]+"${MARKER_KO_FILES[@]}"}; do
+    sudo install -m 0644 "$ko" /usr/local/lib/nvdriver/
+  done
+fi
 sudo depmod -a "$KREL"
 
 if [ "$CONFIGURE_MODPROBE" = "1" ]; then
@@ -478,7 +494,7 @@ else
   fi
 fi
 if [ "$BIND_DEV_NODES" = "1" ]; then
-  if [ -d /sys/module/nvidia ]; then
+  if [ -d /sys/bus/pci/drivers/nvidia ]; then
     # bind_dev_nodes.sh refuses to cover the stock driver's nodes; failing here under set -e would skip
     # the verify step after the host configuration above has already been written.
     echo "WARN: stock nvidia is still loaded; /dev/nvidia* not bound now; nvdriver-devnodes.service binds them on the next boot, once the blacklist keeps stock nvidia out." >&2

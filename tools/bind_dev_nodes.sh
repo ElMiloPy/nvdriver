@@ -5,6 +5,7 @@
 #
 # Refuses to run while stock nvidia.ko is loaded (safe for Dual-GPU hosts).
 set -euo pipefail
+PATH="$PATH:/usr/sbin:/sbin"
 
 MODE="${1:---bind}"
 
@@ -57,13 +58,21 @@ is_compat_major195() {
     [ "$(stat -Lc '%t' "$p" 2>/dev/null || true)" = "c3" ]
 }
 
+stock_nvidia_loaded() {
+    [ -d /sys/bus/pci/drivers/nvidia ]
+}
+
+stock_uvm_loaded() {
+    awk '/^Character devices:/{c=1;next} /^Block devices:/{c=0} c && $2 == "nvidia-uvm" { found=1; exit } END { exit !found }' /proc/devices 2>/dev/null
+}
+
 case "$MODE" in
     --bind)
-        if [ -d /sys/module/nvidia ]; then
+        if stock_nvidia_loaded; then
             echo "ABORT: stock NVIDIA kernel module (nvidia) is loaded; refusing to overwrite /dev/nvidia*." >&2
             exit 1
         fi
-        if [ -d /sys/module/nvidia_uvm ] && [ ! -d /sys/module/nvidia_rs_uvm_bridge ]; then
+        if stock_uvm_loaded && [ ! -d /sys/module/nvidia_rs_uvm_bridge ]; then
             echo "ABORT: stock nvidia_uvm is loaded without nvidia_rs_uvm_bridge; refusing to overwrite /dev/nvidia*." >&2
             exit 1
         fi
@@ -75,10 +84,16 @@ case "$MODE" in
             echo "ABORT: /dev/nvidia-rs-rmapi-ctl not found (is nvidia_rs loaded?)." >&2
             exit 1
         fi
+        if [ ! -d /sys/module/nvidia ] && [ -f /usr/local/lib/nvdriver/nvidia.ko ]; then
+            insmod /usr/local/lib/nvdriver/nvidia.ko || true
+        fi
+        if [ ! -d /sys/module/nvidia_uvm ] && [ -f /usr/local/lib/nvdriver/nvidia_uvm.ko ]; then
+            insmod /usr/local/lib/nvdriver/nvidia_uvm.ko || true
+        fi
         if ! is_compat_major195 /dev/nvidiactl; then
             bind_one /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl
         fi
-        if [ -c /dev/nvidia-rs-uvm ] && [ ! -d /sys/module/nvidia_uvm ]; then
+        if [ -c /dev/nvidia-rs-uvm ] && ! stock_uvm_loaded; then
             bind_one /dev/nvidia-rs-uvm /dev/nvidia-uvm
         fi
         for src in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
@@ -135,7 +150,13 @@ case "$MODE" in
             [ -e "$dst" ] || continue
             unbind_one "$dst"
         done
-        if [ ! -d /sys/module/nvidia ] && [ -d /dev/nvidia-caps ]; then
+        if [ -d /sys/module/nvidia_uvm ] && ! stock_uvm_loaded; then
+            rmmod nvidia_uvm 2>/dev/null || true
+        fi
+        if [ -d /sys/module/nvidia ] && ! stock_nvidia_loaded; then
+            rmmod nvidia 2>/dev/null || true
+        fi
+        if ! stock_nvidia_loaded && [ -d /dev/nvidia-caps ]; then
             for cap_node in /dev/nvidia-caps/nvidia-cap1 /dev/nvidia-caps/nvidia-cap2 /dev/nvidia-caps/nvidia-cap4323; do
                 [ -c "$cap_node" ] && rm -f "$cap_node"
             done

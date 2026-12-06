@@ -6789,11 +6789,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_VIDEO => self.video_memory(object, params),
             memory::CLASS_SYSTEM => self.system_memory(object, params),
             // `NV01_MEMORY_LOCAL_PRIVILEGED` (`0x3f`, `regmemConstruct_IMPL`): BAR0 register space.
-            // Matches `regmemConstruct_IMPL` admin check so unprivileged clients cannot map BAR0.
+            // Stock `resource_list.h` marks `0x3f` `RS_FLAGS_ALLOC_NON_PRIVILEGED`; admin privilege
+            // is enforced on CPU mapping (`mapping_cpu.c` -> `NV_ERR_PROTECTION_FAULT`), not alloc.
             0x3f => {
-                if !scope.caller.admin {
-                    return status::INSUFFICIENT_PERMISSIONS;
-                }
                 let bar0_size = self
                     .device_above(object)
                     .and_then(|d| self.gpus.facts_mut(d.gpu_id))

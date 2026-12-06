@@ -684,7 +684,10 @@ fn validate(
         return Err(ST_NOT_SUPPORTED);
     }
     let admin = unsafe { nv_rs_os_capable_admin() };
-    if m.flags & RMCTRL_PRIVILEGED != 0 && !admin {
+    if m.flags & RMCTRL_PRIVILEGED != 0
+        && !admin
+        && !nv_rs_core::rmapi::server::r620_unprivileged_control(cmd)
+    {
         return Err(ST_INSUFFICIENT_PERMISSIONS);
     }
     // Stock RM runs with the resource server's access rights on (`serverConstruct`: bRsAccessEnabled), so the

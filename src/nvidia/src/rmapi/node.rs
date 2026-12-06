@@ -1410,6 +1410,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 bar1,
                 ..
             } => {
+                if !is_kernel
+                    && !caller.admin
+                    && self
+                        .server
+                        .object(client, handle)
+                        .is_some_and(|o| o.class == 0x3f)
+                {
+                    return status::PROTECTION_FAULT;
+                }
                 let address = if is_kernel {
                     match os.kernel_map_register(object.gpu, base + offset, length) {
                         Ok(address) => address,
