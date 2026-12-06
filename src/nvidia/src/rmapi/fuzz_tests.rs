@@ -82,6 +82,7 @@ fn who() -> Caller {
     Caller {
         owner: 0x1000,
         pid: 0,
+        euid: super::client::INVALID_UID,
         admin: true,
         gpu_access: 1,
         pinned: false,

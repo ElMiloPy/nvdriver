@@ -303,6 +303,7 @@ fn original_memory_record() {
                 let kernel = Caller {
                     owner: 0xffff,
                     pid: 0,
+                    euid: 0,
                     admin: true,
                     gpu_access: 0,
                     pinned: false,
@@ -349,6 +350,7 @@ fn original_memory_record() {
                 let caller = Caller {
                     owner: 0x1000 + owner,
                     pid: 0,
+                    euid: super::client::INVALID_UID,
                     admin: false,
                     gpu_access: 1,
                     pinned: false,

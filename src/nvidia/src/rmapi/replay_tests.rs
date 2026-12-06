@@ -348,6 +348,7 @@ fn replay(path: &str, tally: &mut Tally) {
     let caller = Caller {
         owner: 1,
         pid: 0,
+        euid: super::client::INVALID_UID,
         admin: false,
         // libcuda holds the device node of every GPU open (strace of the capture run).
         gpu_access: 0xff,

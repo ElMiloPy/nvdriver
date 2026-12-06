@@ -58,6 +58,7 @@ pub const CMD_GSYNC_ATTACHED_IDS: u32 = 0x301;
 pub const CMD_BOOST_GROUP_INFO: u32 = 0xa04;
 pub const CMD_GET_ACCOUNTING_STATE: u32 = 0xb02;
 pub const CMD_SET_INHERITED_SHARE_POLICY: u32 = 0xd04;
+pub const CMD_SHARE_OBJECT: u32 = 0xd06;
 
 /// Client-object commands with a body in this module.
 pub const IMPLEMENTED: [u32; 20] = [
@@ -1427,11 +1428,20 @@ pub fn build_version_with_version(
     status::OK
 }
 
+pub const SHARE_TYPE_NONE: u16 = 0;
+pub const SHARE_TYPE_ALL: u16 = 1;
+pub const SHARE_TYPE_OS_SECURITY_TOKEN: u16 = 2;
 pub const SHARE_TYPE_CLIENT: u16 = 3;
+pub const SHARE_TYPE_PID: u16 = 4;
+pub const SHARE_TYPE_SMC_PARTITION: u16 = 5;
+pub const SHARE_TYPE_GPU: u16 = 6;
+pub const SHARE_TYPE_FM_CLIENT: u16 = 7;
 pub const SHARE_TYPE_MAX: u16 = 8;
 pub const SHARE_ACTION_REVOKE: u8 = 1;
 pub const SHARE_ACTION_REQUIRE: u8 = 2;
 pub const SHARE_ACTION_COMPOSE: u8 = 4;
+pub const ACCESS_DUP_OBJECT_MASK: u32 = 1;
+pub const INVALID_UID: u32 = u32::MAX;
 pub const SHARE_ENTRIES: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1452,16 +1462,18 @@ impl SharePolicy {
         }
     }
     fn same_key(&self, other: &Self) -> bool {
-        self.kind == other.kind
-            && self.target == other.target
-            && (self.action ^ other.action) & SHARE_ACTION_REQUIRE == 0
+        if self.kind != other.kind || (self.action ^ other.action) & SHARE_ACTION_REQUIRE != 0 {
+            return false;
+        }
+        if matches!(self.kind, SHARE_TYPE_ALL | SHARE_TYPE_OS_SECURITY_TOKEN) {
+            return true;
+        }
+        self.target == other.target
     }
 }
 
-/// The client's inherited share policies, as the public `clientShareResource_IMPL` and
-/// `rsShareListInsert`/`rsShareListRemove` keep them. Nothing in this slice reads the list
-/// (no object can be duplicated or shared yet); only the status of 0xd04 is checked against
-/// the original.
+/// Inherited / per-object share policies matching stock `RsShareList` (`clientShareResource_IMPL`,
+/// `rsShareListInsert`/`rsShareListRemove`, and `_rsAccessGetSharedRights`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShareList {
     entries: [Option<SharePolicy>; SHARE_ENTRIES],
@@ -1473,28 +1485,49 @@ impl ShareList {
             entries: [None; SHARE_ENTRIES],
         }
     }
+    /// Default inherited share list (`serverInitGlobalSharePolicies` in stock `sharing.c`):
+    /// allows `RS_ACCESS_DUP_OBJECT` within `RS_SHARE_TYPE_PID`.
+    pub const fn default_inherited() -> Self {
+        let mut entries = [None; SHARE_ENTRIES];
+        entries[0] = Some(SharePolicy {
+            target: 0,
+            access_mask: ACCESS_DUP_OBJECT_MASK,
+            kind: SHARE_TYPE_PID,
+            action: 0,
+        });
+        Self { entries }
+    }
     pub fn entries(&self) -> impl Iterator<Item = &SharePolicy> {
         self.entries.iter().flatten()
     }
-    fn apply(&mut self, policy: &SharePolicy) -> NvStatus {
+    pub fn apply(&mut self, policy: &SharePolicy) -> NvStatus {
         if policy.action & SHARE_ACTION_COMPOSE == 0 {
             for entry in self.entries.iter_mut() {
                 *entry = core::hint::black_box(None);
             }
         }
-        let found = self
-            .entries
-            .iter_mut()
-            .flatten()
-            .find(|entry| entry.same_key(policy));
+        let mut found_idx = None;
+        for (idx, slot) in self.entries.iter().enumerate() {
+            if slot.is_some_and(|entry| entry.same_key(policy)) {
+                found_idx = Some(idx);
+                break;
+            }
+        }
         if policy.action & SHARE_ACTION_REVOKE != 0 {
-            if let Some(entry) = found {
-                entry.access_mask &= !policy.access_mask;
+            if let Some(idx) = found_idx {
+                if let Some(ref mut entry) = self.entries[idx] {
+                    entry.access_mask &= !policy.access_mask;
+                    if entry.access_mask == 0 {
+                        self.entries[idx] = None;
+                    }
+                }
             }
             return status::OK;
         }
-        if let Some(entry) = found {
-            entry.access_mask |= policy.access_mask;
+        if let Some(idx) = found_idx {
+            if let Some(ref mut entry) = self.entries[idx] {
+                entry.access_mask |= policy.access_mask;
+            }
             return status::OK;
         }
         match self.entries.iter_mut().find(|entry| entry.is_none()) {
@@ -1504,6 +1537,54 @@ impl ShareList {
             }
             None => status::NO_MEMORY,
         }
+    }
+    /// Evaluates whether this share list grants `RS_ACCESS_DUP_OBJECT` (`ACCESS_DUP_OBJECT_MASK`)
+    /// to `(dst_client, caller_pid, caller_euid)` for a source client owned by `(src_pid, src_euid)`.
+    pub fn allows_dup(
+        &self,
+        dst_client: u32,
+        caller_pid: u32,
+        caller_euid: u32,
+        src_pid: u32,
+        src_euid: u32,
+    ) -> bool {
+        let mut granted = false;
+        let mut denied = false;
+        for policy in self.entries() {
+            if policy.access_mask & ACCESS_DUP_OBJECT_MASK == 0 {
+                continue;
+            }
+            let matched = match policy.kind {
+                SHARE_TYPE_ALL => true,
+                SHARE_TYPE_OS_SECURITY_TOKEN => {
+                    (src_euid != INVALID_UID
+                        && caller_euid != INVALID_UID
+                        && src_euid == caller_euid)
+                        || (caller_pid != 0 && src_pid == caller_pid)
+                }
+                SHARE_TYPE_CLIENT => dst_client != 0 && policy.target == dst_client,
+                SHARE_TYPE_PID => {
+                    caller_pid != 0
+                        && if policy.target == 0 {
+                            src_pid == caller_pid
+                        } else {
+                            policy.target == caller_pid
+                        }
+                }
+                SHARE_TYPE_SMC_PARTITION | SHARE_TYPE_GPU => {
+                    (policy.action & SHARE_ACTION_REQUIRE) != 0
+                }
+                _ => false,
+            };
+            if policy.action & SHARE_ACTION_REQUIRE != 0 {
+                if !matched {
+                    denied = true;
+                }
+            } else if matched {
+                granted = true;
+            }
+        }
+        granted && !denied
     }
     /// 0xd04 `NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY` (12 bytes) on the client
     /// `own`. `client_exists` answers whether a handle names a live client: a policy of

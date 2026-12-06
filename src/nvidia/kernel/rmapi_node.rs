@@ -599,6 +599,7 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
     unsafe extern "C" {
         fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
         fn nv_rs_os_tgid() -> u32;
+        fn nv_rs_os_euid() -> u32;
         fn nv_rs_os_capable_admin() -> bool;
     }
     unsafe {
@@ -615,6 +616,7 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
         let caller = Caller {
             owner,
             pid: nv_rs_os_tgid(),
+            euid: nv_rs_os_euid(),
             admin: nv_rs_os_capable_admin(),
             gpu_access: 0,
             pinned: false,
@@ -3063,18 +3065,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
             return EINVAL;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        let caller_pid = {
+        let (caller_pid, caller_euid) = {
             unsafe extern "C" {
                 fn nv_rs_os_tgid() -> u32;
+                fn nv_rs_os_euid() -> u32;
             }
-            nv_rs_os_tgid()
+            (nv_rs_os_tgid(), nv_rs_os_euid())
         };
         #[cfg(nv_rs_edu_guest)]
-        let caller_pid = 0u32;
+        let (caller_pid, caller_euid) = (0u32, nv_rs_core::rmapi::client::INVALID_UID);
         let call = Call {
             caller: Caller {
                 owner,
                 pid: caller_pid,
+                euid: caller_euid,
                 admin,
                 gpu_access,
                 pinned: false,
@@ -3566,6 +3570,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             caller: Caller {
                 owner: MODESET_OWNER,
                 pid: 0,
+                euid: 0,
                 admin: true,
                 gpu_access: u32::MAX,
                 pinned: false,
@@ -3731,17 +3736,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         ptr::write(write_count, 0);
         let top = block(top, top_length);
         #[cfg(not(nv_rs_edu_guest))]
-        let caller_pid = {
+        let (caller_pid, caller_euid) = {
             unsafe extern "C" {
                 fn nv_rs_os_tgid() -> u32;
+                fn nv_rs_os_euid() -> u32;
             }
-            nv_rs_os_tgid()
+            (nv_rs_os_tgid(), nv_rs_os_euid())
         };
         #[cfg(nv_rs_edu_guest)]
-        let caller_pid = 0u32;
+        let (caller_pid, caller_euid) = (0u32, nv_rs_core::rmapi::client::INVALID_UID);
         let caller = Caller {
             owner,
             pid: caller_pid,
+            euid: caller_euid,
             admin,
             gpu_access,
             pinned: false,

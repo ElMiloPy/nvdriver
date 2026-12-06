@@ -35,6 +35,7 @@ impl Objects for AnyClass {
 const CALLER: Caller = Caller {
     owner: 7,
     pid: 0,
+    euid: super::client::INVALID_UID,
     admin: false,
     gpu_access: 0,
     pinned: false,
@@ -63,9 +64,10 @@ fn client<const C: usize, const R: usize>(
     request.new
 }
 
-fn child<const C: usize, const R: usize>(
+fn child_as<const C: usize, const R: usize>(
     server: &mut Server<C, R>,
     objects: &mut AnyClass,
+    who: &Caller,
     root: u32,
     parent: u32,
     handle: u32,
@@ -80,7 +82,18 @@ fn child<const C: usize, const R: usize>(
         class,
         flags: 0,
     };
-    server.alloc(&CALLER, &mut request, true, &mut params, objects)
+    server.alloc(who, &mut request, true, &mut params, objects)
+}
+
+fn child<const C: usize, const R: usize>(
+    server: &mut Server<C, R>,
+    objects: &mut AnyClass,
+    root: u32,
+    parent: u32,
+    handle: u32,
+    class: u32,
+) -> NvStatus {
+    child_as(server, objects, &CALLER, root, parent, handle, class)
 }
 
 /// The tree of the workload's context: device, subdevice, a VA space, a channel group with
@@ -223,6 +236,7 @@ fn closing_a_file_frees_only_its_clients() {
     let other = Caller {
         owner: 8,
         pid: 0,
+        euid: super::client::INVALID_UID,
         admin: false,
         gpu_access: 0,
         pinned: false,
@@ -662,47 +676,542 @@ fn may_share_follows_the_dup_share_policy() {
         server.may_share(&stranger, root, 0x200),
         Err(status::INSUFFICIENT_PERMISSIONS)
     );
-    // Invalid action, zero-PID share, and unsupported share_type must never fall through to shared_all.
+    // Invalid action and invalid share_type return INVALID_ARGUMENT without altering grants.
     assert_eq!(
         server.share_resource(&CALLER, root, 0x200, 0, 1, 8),
         status::INVALID_ARGUMENT
     );
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0, 4, 0),
+        server.share_resource(&CALLER, root, 0x200, 0, 99, 0),
         status::INVALID_ARGUMENT
     );
-    assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0, 99, 0),
-        status::NOT_SUPPORTED
-    );
-    // REQUIRE and COMPOSE are refused and leave the grants alone; an unsupported type is
-    // refused before a revoke clears anything.
     assert_eq!(
         server.share_resource(&CALLER, root, 0x200, 0, 1, 0),
         status::OK
     );
-    for action in [2u16, 4, 5, 6] {
-        assert_eq!(
-            server.share_resource(&CALLER, root, 0x200, 99, 4, action),
-            status::NOT_SUPPORTED
-        );
-    }
+    assert_eq!(server.may_share(&stranger, root, 0x200), Ok(()));
     assert_eq!(
         server.share_resource(&CALLER, root, 0x200, 0, 99, 1),
-        status::NOT_SUPPORTED
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(server.may_share(&stranger, root, 0x200), Ok(()));
+    // COMPOSE extends grants without wiping existing ones; COMPOSE|REVOKE removes only matching entry.
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 99, 4, 4),
+        status::OK
     );
     assert_eq!(server.may_share(&stranger, root, 0x200), Ok(()));
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0, 1, 1),
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 1 | 4),
         status::OK
     );
-    // RS_SHARE_TYPE_SMC_PARTITION (5) is not a PID share.
+    assert_eq!(server.may_share(&stranger, root, 0x200), Ok(()));
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 7, 5, 0),
-        status::NOT_SUPPORTED
+        server.share_resource(&CALLER, root, 0x200, 99, 4, 1),
+        status::OK
     );
     assert_eq!(
         server.may_share(&stranger, root, 0x200),
         Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    // RS_SHARE_TYPE_SMC_PARTITION (5) is accepted cleanly without granting dup.
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 7, 5, 0),
+        status::OK
+    );
+    assert_eq!(
+        server.may_share(&stranger, root, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+}
+
+fn encode_share_policy(policy: super::client::SharePolicy) -> [u8; 12] {
+    let mut b = [0u8; 12];
+    b[0..4].copy_from_slice(&policy.target.to_le_bytes());
+    b[4..8].copy_from_slice(&policy.access_mask.to_le_bytes());
+    b[8..10].copy_from_slice(&policy.kind.to_le_bytes());
+    b[10] = policy.action;
+    b
+}
+
+fn send_0d04<const C: usize, const R: usize>(
+    server: &mut Server<C, R>,
+    who: &Caller,
+    client: u32,
+    policy: super::client::SharePolicy,
+) -> NvStatus {
+    let mut params = encode_share_policy(policy);
+    let ctrl = Control {
+        client,
+        object: client,
+        cmd: super::client::CMD_SET_INHERITED_SHARE_POLICY,
+        flags: 0,
+        params_size: 12,
+        pointer_nonnull: true,
+    };
+    assert_eq!(server.control_plan(who, &ctrl), ControlPlan::Copy(12));
+    server.control(
+        who,
+        &ctrl,
+        &mut params,
+        &EMPTY,
+        &mut NoObjects,
+        &mut UserWrites::default(),
+    )
+}
+
+fn send_0d06<const C: usize, const R: usize>(
+    server: &mut Server<C, R>,
+    who: &Caller,
+    client: u32,
+    object: u32,
+    policy: super::client::SharePolicy,
+) -> NvStatus {
+    let mut params = [0u8; 16];
+    params[0..4].copy_from_slice(&object.to_le_bytes());
+    params[4..16].copy_from_slice(&encode_share_policy(policy));
+    let ctrl = Control {
+        client,
+        object: client,
+        cmd: super::client::CMD_SHARE_OBJECT,
+        flags: 0,
+        params_size: 16,
+        pointer_nonnull: true,
+    };
+    assert_eq!(server.control_plan(who, &ctrl), ControlPlan::Copy(16));
+    server.control(
+        who,
+        &ctrl,
+        &mut params,
+        &EMPTY,
+        &mut NoObjects,
+        &mut UserWrites::default(),
+    )
+}
+
+#[test]
+fn share_0d04_inherited_policy_controls_cross_process_dup() {
+    use super::client::*;
+    let mut server = std::boxed::Box::new(Server::<8, 64>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let xorg = Caller {
+        owner: 1,
+        pid: 1000,
+        euid: 1000,
+        ..CALLER
+    };
+    let same_uid_glx = Caller {
+        owner: 2,
+        pid: 2000,
+        euid: 1000,
+        ..CALLER
+    };
+    let other_uid = Caller {
+        owner: 3,
+        pid: 3000,
+        euid: 1001,
+        ..CALLER
+    };
+    let alloc_client = |srv: &mut Server<8, 64>, objs: &mut AnyClass, who: &Caller| {
+        let mut req = Alloc {
+            root: 0,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        assert_eq!(srv.alloc(who, &mut req, false, &mut [], objs), status::OK);
+        req.new
+    };
+    let src_cli = alloc_client(&mut server, &mut objects, &xorg);
+    let dst_same_uid = alloc_client(&mut server, &mut objects, &same_uid_glx);
+    let dst_other_uid = alloc_client(&mut server, &mut objects, &other_uid);
+    assert_eq!(
+        child_as(
+            &mut server,
+            &mut objects,
+            &xorg,
+            src_cli,
+            src_cli,
+            0x200,
+            0xcb33
+        ),
+        status::OK
+    );
+
+    // Before 0xd04, cross-PID dup is rejected even with matching EUID.
+    let mut dup_h = 0u32;
+    assert_eq!(
+        server.dup_resource(
+            &same_uid_glx,
+            dst_same_uid,
+            dst_same_uid,
+            &mut dup_h,
+            src_cli,
+            0x200
+        ),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+
+    // 0xd04 OS_SECURITY_TOKEN matches same EUID across different PIDs, rejects different EUID.
+    assert_eq!(
+        send_0d04(
+            &mut server,
+            &xorg,
+            src_cli,
+            SharePolicy {
+                target: 0,
+                access_mask: ACCESS_DUP_OBJECT_MASK,
+                kind: SHARE_TYPE_OS_SECURITY_TOKEN,
+                action: 0,
+            }
+        ),
+        status::OK
+    );
+    assert_eq!(server.may_share(&same_uid_glx, src_cli, 0x200), Ok(()));
+    assert_eq!(
+        server.may_share(&other_uid, src_cli, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    let mut dup_h = 0u32;
+    assert!(server
+        .dup_resource(
+            &same_uid_glx,
+            dst_same_uid,
+            dst_same_uid,
+            &mut dup_h,
+            src_cli,
+            0x200
+        )
+        .is_ok());
+
+    // 0xd04 ALL grants everyone; REQUIRE OS_SECURITY_TOKEN denies different EUID.
+    assert_eq!(
+        send_0d04(
+            &mut server,
+            &xorg,
+            src_cli,
+            SharePolicy {
+                target: 0,
+                access_mask: ACCESS_DUP_OBJECT_MASK,
+                kind: SHARE_TYPE_ALL,
+                action: 0,
+            }
+        ),
+        status::OK
+    );
+    assert_eq!(server.may_share(&other_uid, src_cli, 0x200), Ok(()));
+    assert_eq!(
+        send_0d04(
+            &mut server,
+            &xorg,
+            src_cli,
+            SharePolicy {
+                target: 0,
+                access_mask: ACCESS_DUP_OBJECT_MASK,
+                kind: SHARE_TYPE_OS_SECURITY_TOKEN,
+                action: SHARE_ACTION_COMPOSE | SHARE_ACTION_REQUIRE,
+            }
+        ),
+        status::OK
+    );
+    assert_eq!(server.may_share(&same_uid_glx, src_cli, 0x200), Ok(()));
+    assert_eq!(
+        server.may_share(&other_uid, src_cli, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+
+    // 0xd04 CLIENT grants only dst_other_uid (not dst_same_uid).
+    assert_eq!(
+        send_0d04(
+            &mut server,
+            &xorg,
+            src_cli,
+            SharePolicy {
+                target: dst_other_uid,
+                access_mask: ACCESS_DUP_OBJECT_MASK,
+                kind: SHARE_TYPE_CLIENT,
+                action: 0,
+            }
+        ),
+        status::OK
+    );
+    let mut h1 = 0u32;
+    assert!(server
+        .dup_resource(
+            &other_uid,
+            dst_other_uid,
+            dst_other_uid,
+            &mut h1,
+            src_cli,
+            0x200
+        )
+        .is_ok());
+    let mut h2 = 0u32;
+    assert_eq!(
+        server.dup_resource(
+            &same_uid_glx,
+            dst_same_uid,
+            dst_same_uid,
+            &mut h2,
+            src_cli,
+            0x200
+        ),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+
+    // REVOKE removes grant cleanly.
+    assert_eq!(
+        send_0d04(
+            &mut server,
+            &xorg,
+            src_cli,
+            SharePolicy {
+                target: dst_other_uid,
+                access_mask: ACCESS_DUP_OBJECT_MASK,
+                kind: SHARE_TYPE_CLIENT,
+                action: SHARE_ACTION_COMPOSE | SHARE_ACTION_REVOKE,
+            }
+        ),
+        status::OK
+    );
+    let mut h3 = 0u32;
+    assert_eq!(
+        server.dup_resource(
+            &other_uid,
+            dst_other_uid,
+            dst_other_uid,
+            &mut h3,
+            src_cli,
+            0x200
+        ),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+}
+
+#[test]
+fn share_0d06_and_rm_share_access_mask_and_inheritance() {
+    use super::client::*;
+    let mut server = std::boxed::Box::new(Server::<8, 64>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let owner_c = Caller {
+        owner: 10,
+        pid: 500,
+        euid: 500,
+        ..CALLER
+    };
+    let peer_same_uid = Caller {
+        owner: 11,
+        pid: 600,
+        euid: 500,
+        ..CALLER
+    };
+    let outsider = Caller {
+        owner: 12,
+        pid: 700,
+        euid: 700,
+        ..CALLER
+    };
+
+    let mut req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&owner_c, &mut req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let cli = req.new;
+    let mut peer_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&peer_same_uid, &mut peer_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let peer_cli = peer_req.new;
+
+    // Parent resource 0x200 (class 0x80) and child 0x201 (class 0x2080) under 0x200.
+    assert_eq!(
+        child_as(&mut server, &mut objects, &owner_c, cli, cli, 0x200, 0x80),
+        status::OK
+    );
+    assert_eq!(
+        child_as(
+            &mut server,
+            &mut objects,
+            &owner_c,
+            cli,
+            0x200,
+            0x201,
+            0x2080
+        ),
+        status::OK
+    );
+    assert_eq!(
+        child_as(&mut server, &mut objects, &owner_c, cli, cli, 0x202, 0xcb33),
+        status::OK
+    );
+
+    // 1. accessMask == 0 on NV_ESC_RM_SHARE (0x35) does NOT grant RS_ACCESS_DUP_OBJECT (bit 0).
+    assert_eq!(
+        server.apply_share_policy(
+            &owner_c,
+            cli,
+            0x200,
+            SharePolicy {
+                target: 0,
+                access_mask: 0,
+                kind: SHARE_TYPE_ALL,
+                action: 0,
+            }
+        ),
+        status::OK
+    );
+    assert_eq!(
+        server.may_share(&peer_same_uid, cli, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+
+    // 2. 0xd06 on hClient (cli) grants OS_SECURITY_TOKEN to peer_same_uid on cli and inherited child 0x202,
+    // while 0x200/0x201 override via 0x200's edited list!
+    assert_eq!(
+        send_0d06(
+            &mut server,
+            &owner_c,
+            cli,
+            cli,
+            SharePolicy {
+                target: 0,
+                access_mask: ACCESS_DUP_OBJECT_MASK,
+                kind: SHARE_TYPE_OS_SECURITY_TOKEN,
+                action: 0,
+            }
+        ),
+        status::OK
+    );
+    assert_eq!(server.may_share(&peer_same_uid, cli, 0x202), Ok(()));
+    assert_eq!(
+        server.may_share(&peer_same_uid, cli, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    assert_eq!(
+        server.may_share(&peer_same_uid, cli, 0x201),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+
+    // 3. 0xd06 with COMPOSE on 0x201 extends its active ancestor policy (0x200's zero-mask list)
+    // with SHARE_TYPE_CLIENT for peer_cli, leaving 0x200 denied.
+    assert_eq!(
+        send_0d06(
+            &mut server,
+            &owner_c,
+            cli,
+            0x201,
+            SharePolicy {
+                target: peer_cli,
+                access_mask: ACCESS_DUP_OBJECT_MASK,
+                kind: SHARE_TYPE_CLIENT,
+                action: SHARE_ACTION_COMPOSE,
+            }
+        ),
+        status::OK
+    );
+    let mut dup_h = 0u32;
+    assert!(server
+        .dup_resource(&peer_same_uid, peer_cli, peer_cli, &mut dup_h, cli, 0x201)
+        .is_ok());
+    assert_eq!(
+        server.may_share(&peer_same_uid, cli, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+
+    // 4. Child 0x203 without own policy inherits from cli (OS_SECURITY_TOKEN), and extending 0x203
+    // with COMPOSE keeps OS_SECURITY_TOKEN + adds outsider's PID via 0x35!
+    assert_eq!(
+        child_as(&mut server, &mut objects, &owner_c, cli, cli, 0x203, 0xcb33),
+        status::OK
+    );
+    assert_eq!(
+        server.apply_share_policy(
+            &owner_c,
+            cli,
+            0x203,
+            SharePolicy {
+                target: outsider.pid,
+                access_mask: ACCESS_DUP_OBJECT_MASK,
+                kind: SHARE_TYPE_PID,
+                action: SHARE_ACTION_COMPOSE,
+            }
+        ),
+        status::OK
+    );
+    assert_eq!(server.may_share(&peer_same_uid, cli, 0x203), Ok(()));
+    assert_eq!(server.may_share(&outsider, cli, 0x203), Ok(()));
+
+    // 5. Freeing 0x200 removes subtree (0x200 + 0x201) and cleans up resource_shares without affecting 0x203.
+    assert!(server.free_object(cli, 0x200, &mut objects));
+    assert_eq!(
+        server.may_share(&peer_same_uid, cli, 0x201),
+        Err(status::OBJECT_NOT_FOUND)
+    );
+    assert_eq!(server.may_share(&outsider, cli, 0x203), Ok(()));
+
+    // 6. Unknown client handle returns INVALID_CLIENT; unknown object returns OBJECT_NOT_FOUND;
+    // unknown target client for SHARE_TYPE_CLIENT returns INVALID_OBJECT_HANDLE.
+    assert_eq!(
+        server.apply_share_policy(
+            &peer_same_uid,
+            cli,
+            0x203,
+            SharePolicy {
+                target: 0,
+                access_mask: ACCESS_DUP_OBJECT_MASK,
+                kind: SHARE_TYPE_ALL,
+                action: 0,
+            }
+        ),
+        status::INVALID_CLIENT
+    );
+    assert_eq!(
+        send_0d06(
+            &mut server,
+            &owner_c,
+            cli,
+            0x9999,
+            SharePolicy {
+                target: 0,
+                access_mask: ACCESS_DUP_OBJECT_MASK,
+                kind: SHARE_TYPE_ALL,
+                action: 0,
+            }
+        ),
+        status::OBJECT_NOT_FOUND
+    );
+    assert_eq!(
+        send_0d06(
+            &mut server,
+            &owner_c,
+            cli,
+            0x203,
+            SharePolicy {
+                target: 0xc1d0_beef,
+                access_mask: ACCESS_DUP_OBJECT_MASK,
+                kind: SHARE_TYPE_CLIENT,
+                action: 0,
+            }
+        ),
+        status::INVALID_OBJECT_HANDLE
     );
 }

@@ -449,7 +449,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 top.len() >= 20
                     && self
                         .server
-                        .may_dup_from(caller, word(top, 12), word(top, 16))
+                        .may_dup_from(caller, word(top, 0), word(top, 12), word(top, 16))
             }
             _ => true,
         }
@@ -1037,6 +1037,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             admin: true,
             gpu_access: !0u32,
             pid: 0,
+            euid: client::INVALID_UID,
             pinned: false,
         };
         let mut engine = NoEngine;
@@ -1143,16 +1144,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// `NV_ESC_RM_SHARE` (`_nv000663rm`, NVOS57_PARAMETERS): records/validates share policy.
     fn share_object(&mut self, caller: &Caller, top: &[u8]) -> NvStatus {
+        if top.len() < 20 {
+            return status::INVALID_PARAM_STRUCT;
+        }
         let client = word(top, 0);
         let handle = word(top, 4);
         // RS_SHARE_POLICY at offset +8: target (u32 @ +8), accessMask (u32 @ +12),
         // type (u16 @ +16), action (u8 @ +18; +19 is padding).
-        let target = word(top, 8);
-        let type_action = word(top, 16);
-        let share_type = (type_action & 0xffff) as u16;
-        let action = ((type_action >> 16) & 0xff) as u16;
+        let policy = client::SharePolicy::decode(&top[8..20]);
         self.server
-            .share_resource(caller, client, handle, target, share_type, action)
+            .apply_share_policy(caller, client, handle, policy)
     }
 
     /// `NV_ESC_RM_MAP_MEMORY` (NVOS33 and a descriptor): `_nv000661rm`, then
@@ -3590,6 +3591,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let caller = Caller {
                     owner,
                     pid: 0,
+                    euid: client::INVALID_UID,
                     admin: true,
                     gpu_access: u32::MAX,
                     pinned: false,
@@ -3635,6 +3637,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let caller = Caller {
             owner,
             pid: 0,
+            euid: client::INVALID_UID,
             admin: true,
             gpu_access: u32::MAX,
             pinned: false,
@@ -3729,6 +3732,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let caller = Caller {
             owner,
             pid: 0,
+            euid: client::INVALID_UID,
             admin: true,
             gpu_access: u32::MAX,
             pinned: false,
@@ -4407,6 +4411,7 @@ mod version_negotiation_tests {
         Caller {
             owner,
             pid,
+            euid: client::INVALID_UID,
             admin: false,
             gpu_access: 0,
             pinned: false,
@@ -4462,6 +4467,7 @@ mod version_negotiation_tests {
         let caller_for = |owner: u64| Caller {
             owner,
             pid: 0,
+            euid: client::INVALID_UID,
             admin: false,
             gpu_access: 1,
             pinned: false,
@@ -4593,6 +4599,7 @@ mod version_negotiation_tests {
                 caller: Caller {
                     owner: caller_owner,
                     pid: 0,
+                    euid: client::INVALID_UID,
                     admin: false,
                     gpu_access: 1,
                     pinned: false,
@@ -4816,6 +4823,7 @@ mod version_negotiation_tests {
             caller: Caller {
                 owner,
                 pid: 0,
+                euid: client::INVALID_UID,
                 admin: false,
                 gpu_access: 1,
                 pinned: false,
@@ -5409,6 +5417,7 @@ mod version_negotiation_tests {
         let caller = Caller {
             owner: 1,
             pid: 1,
+            euid: client::INVALID_UID,
             admin: false,
             gpu_access: u32::MAX,
             pinned: false,
@@ -5573,6 +5582,7 @@ mod version_negotiation_tests {
         let caller_for = |owner: u64| Caller {
             owner,
             pid: 1,
+            euid: client::INVALID_UID,
             admin: false,
             gpu_access: u32::MAX,
             pinned: false,

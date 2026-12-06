@@ -736,6 +736,7 @@ fn burn_clients(node: &mut Node, fixture: &Rc<RefCell<Fixture>>, next: &mut u32,
         let kernel = Caller {
             owner: 0xffff,
             pid: 0,
+            euid: 0,
             admin: true,
             gpu_access: 0,
             pinned: false,
@@ -866,6 +867,7 @@ fn compare_original_channel() {
                 let caller = Caller {
                     owner: 0x1000 + number(fields[2]),
                     pid: pid as u32,
+                    euid: super::client::INVALID_UID,
                     admin,
                     gpu_access: 1,
                     pinned: false,
