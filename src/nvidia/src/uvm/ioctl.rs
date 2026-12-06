@@ -131,6 +131,13 @@ pub const ATTRIBUTES_SIZE: usize = 0x24;
 pub const INIT_FLAGS_MASK: u64 = 3;
 pub const INIT_FLAGS_MULTI_PROCESS_SHARING_MODE: u64 = 2;
 
+/// R620 removed `length` from `UVM_FREE_PARAMS` (`{ base: u64, rmStatus: u32 }`).
+pub const SIZE_620_UVM_FREE: usize = 0x10;
+pub const STATUS_620_UVM_FREE: usize = 0x8;
+/// R620 removed `gpuUuid` from `UVM_UNREGISTER_CHANNEL_PARAMS` (`{ hClient, hChannel, rmStatus }`).
+pub const SIZE_620_UVM_UNREGISTER_CHANNEL: usize = 0x0c;
+pub const STATUS_620_UVM_UNREGISTER_CHANNEL: usize = 0x8;
+
 /// The routing table of `uvm_ioctl`, in source order.
 pub const ROUTES: [Route; 45] = [
     route(0x30000001, "UVM_INITIALIZE", 0x10, 0x8, false, false),
@@ -344,6 +351,26 @@ pub fn route_of(command: u32) -> Option<&'static Route> {
         .iter()
         .chain(EXT_ROUTES.iter())
         .find(|route| route.command == command)
+}
+
+/// Returns the ioctl route for `command`, applying R620 struct sizes and `rmStatus` offsets
+/// for the two UVM ioctls whose wire layout changed between R580 and R620.
+pub fn route_of_for_abi(command: u32, r620_abi: bool) -> Option<Route> {
+    let mut r = *route_of(command)?;
+    if r620_abi {
+        match command {
+            UVM_FREE => {
+                r.size = SIZE_620_UVM_FREE;
+                r.status = STATUS_620_UVM_FREE;
+            }
+            UVM_UNREGISTER_CHANNEL => {
+                r.size = SIZE_620_UVM_UNREGISTER_CHANNEL;
+                r.status = STATUS_620_UVM_UNREGISTER_CHANNEL;
+            }
+            _ => {}
+        }
+    }
+    Some(r)
 }
 
 /// Linux error numbers the module returns from the system call itself.

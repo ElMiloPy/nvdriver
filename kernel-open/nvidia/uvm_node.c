@@ -22,7 +22,9 @@
 #include "rmapi_node.h"
 #include "uvm_node.h"
 
+#define NV_RS_UVM_UNREGISTER_CHANNEL 0x1c
 #define NV_RS_UVM_MAP_EXTERNAL_ALLOCATION 0x21
+#define NV_RS_UVM_FREE 0x22
 struct nv_rs_external_map_diagnostic {
     const char *stage;
     s32 gpu_minor;
@@ -34,8 +36,9 @@ struct nv_rs_external_map_diagnostic {
 extern size_t nv_rs_uvm_file_size(void);
 extern size_t nv_rs_uvm_file_align(void);
 extern int nv_rs_uvm_file_init(void *file);
-extern int nv_rs_uvm_route_size(u32 command, size_t *size);
-extern int nv_rs_uvm_route_status_offset(u32 command, size_t *offset);
+extern int nv_rs_uvm_route_size_for_abi(u32 command, bool r620_abi, size_t *size);
+extern int nv_rs_uvm_route_status_offset_for_abi(u32 command, bool r620_abi, size_t *offset);
+extern bool nv_rs_rmapi_current_pid_is_r620(void);
 extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length,
                                 bool mm_same, void *mm_other, struct nv_rs_external_map_diagnostic *diagnostic);
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
@@ -552,13 +555,19 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     size_t size = 0;
     u8 *buf = NULL;
     int route, rc;
+    bool r620_abi = false;
     struct nv_rs_external_map_diagnostic diagnostic = { 0 };
 
     if (!handle)
         return -EBADFD;
     if (cmd == NV_RS_UVM_EXPORT_DMABUF)
         return nv_rs_uvm_export_dmabuf(handle, arg);
-    route = nv_rs_uvm_route_size(cmd, &size);
+    if (cmd == NV_RS_UVM_FREE || cmd == NV_RS_UVM_UNREGISTER_CHANNEL) {
+        nv_rs_rmapi_node_lock();
+        r620_abi = nv_rs_rmapi_current_pid_is_r620();
+        nv_rs_rmapi_node_unlock();
+    }
+    route = nv_rs_uvm_route_size_for_abi(cmd, r620_abi, &size);
     if (route < 0)
         return route;
     if (route == 1)
@@ -594,7 +603,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     if (nv_rs_runtime_engines()) {
         size_t status_off = 0;
         u32 rm_st = 0;
-        if (nv_rs_uvm_route_status_offset(cmd, &status_off) == 0 && status_off + 4 <= size)
+        if (nv_rs_uvm_route_status_offset_for_abi(cmd, r620_abi, &status_off) == 0 && status_off + 4 <= size)
             memcpy(&rm_st, buf + status_off, sizeof(rm_st));
         if (rc != 0 || rm_st != 0) {
             u64 a0 = 0, a1 = 0;

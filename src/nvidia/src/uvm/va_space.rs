@@ -1516,19 +1516,34 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
 
     /// `uvm_api_free` -> `uvm_free`.
     fn free(&mut self, backend: &mut impl Backend, block: &[u8]) -> Result<NvStatus, Unavailable> {
-        let (base, length) = (get64(block, 0), get64(block, 8));
-        if range_invalid(base, length, PAGE_SIZE_4K) {
-            return Ok(status::INVALID_ADDRESS);
-        }
+        let r620 = block.len() == ioctl::SIZE_620_UVM_FREE;
+        let (base, length) = if r620 {
+            let base = get64(block, 0);
+            if base & (PAGE_SIZE_4K - 1) != 0 {
+                return Ok(status::INVALID_ADDRESS);
+            }
+            (base, 0)
+        } else {
+            let (base, length) = (get64(block, 0), get64(block, 8));
+            if range_invalid(base, length, PAGE_SIZE_4K) {
+                return Ok(status::INVALID_ADDRESS);
+            }
+            (base, length)
+        };
         let Some(index) = self.find(base) else {
             return Ok(status::INVALID_ADDRESS);
         };
         let Some(range) = self.ranges[index] else {
             return Ok(status::INVALID_ADDRESS);
         };
-        if range.start != base || range.end != base + length - 1 {
+        if range.start != base || (!r620 && range.end != base + length - 1) {
             return Ok(status::INVALID_ADDRESS);
         }
+        let range_len = if r620 {
+            range.end - range.start + 1
+        } else {
+            length
+        };
         match range.kind {
             RangeKind::External => {
                 for gpu in 0..MAX_GPUS as u8 {
@@ -1543,7 +1558,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             RangeKind::SemaphorePool { .. } => backend.semaphore_pool_free(base)?,
             RangeKind::SkedReflected { gpu } => {
                 if let Some(token) = gpu.and_then(|gpu| self.gpu_va_space(gpu)) {
-                    backend.unmap_sked_reflected(token, base, length)?;
+                    backend.unmap_sked_reflected(token, base, range_len)?;
                 }
             }
             RangeKind::Managed { .. } | RangeKind::Channel { .. } => {
@@ -2106,7 +2121,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         backend: &mut impl Backend,
         block: &[u8],
     ) -> Result<NvStatus, Unavailable> {
-        let (client, object) = (get32(block, 0x10), get32(block, 0x14));
+        let (client, object) = if block.len() == ioctl::SIZE_620_UVM_UNREGISTER_CHANNEL {
+            (get32(block, 0), get32(block, 4))
+        } else {
+            (get32(block, 0x10), get32(block, 0x14))
+        };
         let Some(index) = self.channels.iter().position(|channel| {
             channel
                 .as_ref()
@@ -2667,6 +2686,25 @@ pub enum File<const R: usize, const C: usize> {
     Mm,
 }
 
+fn resolve_ioctl_route(
+    command: u32,
+    block_len: usize,
+) -> Result<Option<ioctl::Route>, Unavailable> {
+    let Some(base_route) = ioctl::route_of(command) else {
+        return Ok(None);
+    };
+    if block_len == base_route.size {
+        return Ok(Some(*base_route));
+    }
+    if let Some(r620_route) = ioctl::route_of_for_abi(command, true).filter(|r| r.size == block_len)
+    {
+        return Ok(Some(r620_route));
+    }
+    Err(Unavailable(
+        "the adapter passed a parameter block of the wrong size",
+    ))
+}
+
 impl<const R: usize, const C: usize> File<R, C> {
     /// `uvm_open`.
     pub const fn open() -> Self {
@@ -2751,14 +2789,9 @@ impl<const R: usize, const C: usize> File<R, C> {
             return Ok(0);
         }
         // uvm_test_ioctl without uvm_enable_builtin_tests.
-        let Some(route) = ioctl::route_of(command) else {
+        let Some(route) = resolve_ioctl_route(command, block.len())? else {
             return Ok(-errno::ENOSYS);
         };
-        if block.len() != route.size {
-            return Err(Unavailable(
-                "the adapter passed a parameter block of the wrong size",
-            ));
-        }
         let mut result = environment.global_status;
         if result == status::OK && route.needs_va_space && self.va_space().is_none() {
             result = status::ILLEGAL_ACTION;
@@ -2917,12 +2950,9 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         if command == ioctl::UVM_DEINITIALIZE {
             return Ok(0);
         }
-        let Some(route) = ioctl::route_of(command) else {
+        let Some(route) = resolve_ioctl_route(command, block.len())? else {
             return Ok(-errno::ENOSYS);
         };
-        if block.len() != route.size {
-            return Err(Unavailable("wrong parameter block size"));
-        }
         let mut result = environment.global_status;
         if result == status::OK && route.needs_va_space && self.kind != 1 {
             result = status::ILLEGAL_ACTION;

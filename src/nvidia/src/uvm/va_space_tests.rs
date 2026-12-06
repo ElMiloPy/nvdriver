@@ -4640,3 +4640,118 @@ fn ranges_stay_sorted_through_a_managed_split_and_vma_close() {
         [(0x3000_0000, 0x3000_0fff), (0x4010_0000, 0x4010_0fff)]
     );
 }
+
+#[test]
+fn r620_uvm_free_frees_external_range_by_base_and_allows_va_reuse() {
+    let (mut file, mut mock) = ready();
+    let base = 0x7000_0000u64;
+    let len = 0x20_0000u64;
+
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            len
+        ),
+        0
+    );
+
+    // Unaligned base fails with INVALID_ADDRESS written to rmStatus @ +0x8.
+    let mut bad_unaligned = [0u8; ioctl::SIZE_620_UVM_FREE];
+    put64(&mut bad_unaligned, 0, base + 1);
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_FREE,
+            &mut bad_unaligned,
+            MmTarget::NotUvm
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        ioctl::get32(&bad_unaligned, ioctl::STATUS_620_UVM_FREE),
+        ADDRESS
+    );
+
+    // Non-start interior address fails with INVALID_ADDRESS @ +0x8.
+    let mut bad_interior = [0u8; ioctl::SIZE_620_UVM_FREE];
+    put64(&mut bad_interior, 0, base + PAGE_SIZE);
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_FREE,
+            &mut bad_interior,
+            MmTarget::NotUvm
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        ioctl::get32(&bad_interior, ioctl::STATUS_620_UVM_FREE),
+        ADDRESS
+    );
+
+    // Exact base frees the entire 2 MiB external range cleanly with rmStatus=0 @ +0x8.
+    let mut free_blk = [0u8; ioctl::SIZE_620_UVM_FREE];
+    put64(&mut free_blk, 0, base);
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_FREE,
+            &mut free_blk,
+            MmTarget::NotUvm
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&free_blk, ioctl::STATUS_620_UVM_FREE), 0);
+
+    // Same VA range can be re-reserved immediately (no UVM_ADDRESS_IN_USE 0x68).
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            len
+        ),
+        0
+    );
+}
+
+#[test]
+fn r620_uvm_unregister_channel_matches_12_byte_layout() {
+    let (mut file, mut mock) = ready();
+    let ch_base = 0x5000_0000u64;
+    let ch_len = 0x10_0000u64;
+    let ch_handle = 0x5c00_001au32;
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, ch_handle, ch_base, ch_len),
+        0
+    );
+
+    let mut unreg_blk = [0u8; ioctl::SIZE_620_UVM_UNREGISTER_CHANNEL];
+    ioctl::put32(&mut unreg_blk, 0, 0xc1d0_0001);
+    ioctl::put32(&mut unreg_blk, 4, ch_handle);
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_CHANNEL,
+            &mut unreg_blk,
+            MmTarget::NotUvm,
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        ioctl::get32(&unreg_blk, ioctl::STATUS_620_UVM_UNREGISTER_CHANNEL),
+        0
+    );
+    assert_eq!(
+        unregister_channel(&mut file, &mut mock, ch_handle),
+        status::INVALID_CHANNEL.0
+    );
+}

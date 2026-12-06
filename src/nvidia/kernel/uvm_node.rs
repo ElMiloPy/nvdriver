@@ -1998,7 +1998,11 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
 /// # Safety
 /// `size` is writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) -> i32 {
+pub unsafe extern "C" fn nv_rs_uvm_route_size_for_abi(
+    command: u32,
+    r620_abi: bool,
+    size: *mut usize,
+) -> i32 {
     unsafe {
         if size.is_null() {
             return EINVAL;
@@ -2007,7 +2011,7 @@ pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) ->
             ptr::write(size, 0);
             return 1;
         }
-        match ioctl::route_of(command) {
+        match ioctl::route_of_for_abi(command, r620_abi) {
             Some(route) => {
                 ptr::write(size, route.size);
                 0
@@ -2015,6 +2019,13 @@ pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) ->
             None => ENOSYS,
         }
     }
+}
+
+/// # Safety
+/// `size` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) -> i32 {
+    unsafe { nv_rs_uvm_route_size_for_abi(command, false, size) }
 }
 
 /// # Safety
@@ -2097,12 +2108,16 @@ pub unsafe extern "C" fn nv_rs_uvm_file_external_object(
 /// # Safety
 /// `offset` is writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_route_status_offset(command: u32, offset: *mut usize) -> i32 {
+pub unsafe extern "C" fn nv_rs_uvm_route_status_offset_for_abi(
+    command: u32,
+    r620_abi: bool,
+    offset: *mut usize,
+) -> i32 {
     unsafe {
         if offset.is_null() {
             return EINVAL;
         }
-        match ioctl::route_of(command) {
+        match ioctl::route_of_for_abi(command, r620_abi) {
             Some(route) => {
                 ptr::write(offset, route.status);
                 0
@@ -2110,6 +2125,13 @@ pub unsafe extern "C" fn nv_rs_uvm_route_status_offset(command: u32, offset: *mu
             None => ENOSYS,
         }
     }
+}
+
+/// # Safety
+/// `offset` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_route_status_offset(command: u32, offset: *mut usize) -> i32 {
+    unsafe { nv_rs_uvm_route_status_offset_for_abi(command, false, offset) }
 }
 
 /// # Safety
