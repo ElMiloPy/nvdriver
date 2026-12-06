@@ -6,6 +6,10 @@
 #ifndef _NV_RS_MODESET_ABI_H_
 #define _NV_RS_MODESET_ABI_H_
 
+#ifndef NV_RS_MODESET_BRIDGE_ABI
+#define NV_RS_MODESET_BRIDGE_ABI 580
+#endif
+
 typedef unsigned char NvU8;
 typedef unsigned int  NvU32;
 typedef NvU8          NvBool;
@@ -22,6 +26,9 @@ typedef struct {
     } pci_info;
 
     NvBool needs_numa_setup;
+#if NV_RS_MODESET_BRIDGE_ABI >= 620
+    NvBool is_soc_disp;
+#endif
     void *os_device_ptr;
 } nv_gpu_info_t;
 
@@ -54,8 +61,13 @@ typedef struct {
     int (*alloc_stack)(nvidia_modeset_stack_ptr *sp);
     void (*free_stack)(nvidia_modeset_stack_ptr sp);
     NvU32 (*enumerate_gpus)(nv_gpu_info_t *gpu_info);
+#if NV_RS_MODESET_BRIDGE_ABI >= 620
+    int (*open_gpu)(NvU32 gpu_id, nvidia_modeset_stack_ptr sp, NvBool reset_aware);
+    void (*close_gpu)(NvU32 gpu_id, nvidia_modeset_stack_ptr sp, NvBool reset_aware);
+#else
     int (*open_gpu)(NvU32 gpu_id, nvidia_modeset_stack_ptr sp);
     void (*close_gpu)(NvU32 gpu_id, nvidia_modeset_stack_ptr sp);
+#endif
     void (*op)(nvidia_modeset_stack_ptr sp, void *ops_cmd);
     int (*set_callbacks)(const nvidia_modeset_callbacks_t *cb);
 } nvidia_modeset_rm_ops_t;

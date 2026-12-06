@@ -3467,6 +3467,25 @@ pub(crate) unsafe fn modeset_vram_bar1_info(
     }
 }
 
+/// Records the negotiated version string (e.g. `"620.70.10"`) for the internal
+/// `KERNEL_MODESET_OWNER` client in `ControlNode` under `nv_rs_rmapi_lock`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` (acquired after `nv_rs_rm_api_lock`).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn set_modeset_negotiated_version(version: &[u8]) {
+    unsafe {
+        let node = RMAPI_NODE_PTR;
+        if valid(node) {
+            let _ = (&mut *node).set_negotiated_version(
+                nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER,
+                version,
+            );
+        }
+    }
+}
+
 /// Looks up the `gpu_id` associated with an RM object `(client, handle)` under `nv_rs_rmapi_lock`.
 #[inline(never)]
 pub(crate) unsafe fn query_object_gpu_id(client: u32, handle: u32) -> Option<u32> {

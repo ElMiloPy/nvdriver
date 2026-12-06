@@ -431,12 +431,15 @@ pub struct NvGpuPciInfo {
 }
 
 /// Exact 580.178.04 C-ABI layout of `nv_gpu_info_t` (`common/inc/nv-gpu-info.h`, 24 bytes).
+/// R620 keeps the exact same 24-byte layout and reuses padding byte 13 as `is_soc_disp` (0 on dGPU).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NvGpuInfo {
     pub gpu_id: u32,
     pub pci_info: NvGpuPciInfo,
     pub needs_numa_setup: u8,
+    pub is_soc_disp: u8,
+    pub _pad: [u8; 2],
     pub os_device_ptr: usize,
 }
 
@@ -457,6 +460,8 @@ impl NvGpuInfo {
                 function: 0,
             },
             needs_numa_setup: 0,
+            is_soc_disp: 0,
+            _pad: [0; 2],
             os_device_ptr: 0,
         }
     }
@@ -499,6 +504,7 @@ const _: () = {
     assert!(core::mem::offset_of!(NvGpuInfo, gpu_id) == 0);
     assert!(core::mem::offset_of!(NvGpuInfo, pci_info) == 4);
     assert!(core::mem::offset_of!(NvGpuInfo, needs_numa_setup) == 12);
+    assert!(core::mem::offset_of!(NvGpuInfo, is_soc_disp) == 13);
     assert!(core::mem::offset_of!(NvGpuInfo, os_device_ptr) == 16);
     assert!(core::mem::size_of::<NvModesetCallbacks>() == 32);
     assert!(core::mem::size_of::<NvModesetRmOps>() == 72);
@@ -720,6 +726,8 @@ mod tests {
                 function: 0,
             },
             needs_numa_setup: 0,
+            is_soc_disp: 0,
+            _pad: [0; 2],
             os_device_ptr: 0x1000,
         };
         assert!(reg.register_gpu(gpu));

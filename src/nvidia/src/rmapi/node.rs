@@ -692,6 +692,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         })
     }
 
+    /// Records the negotiated driver version string for `owner` (`0xd2` / kernel bridge).
+    pub fn set_negotiated_version(&mut self, owner: u64, version: &[u8]) -> bool {
+        Self::set_negotiated_version_in(&mut self.negotiated_versions, owner, version)
+    }
+
     /// Executes `NV_ESC_CHECK_VERSION_STR` (`0xd2`) for file `owner`.
     pub fn check_version_str(&mut self, owner: u64, bytes: &mut [u8]) -> i32 {
         self.check_version_str_for_pid(owner, 0, bytes)

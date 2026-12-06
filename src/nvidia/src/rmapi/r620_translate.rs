@@ -18,6 +18,7 @@ use crate::gpu::ga10x_gsp::{copy, zero};
 use crate::rmapi::status;
 
 pub const CMD_DISP_SYSTEM_GET_ACTIVE: u32 = 0x0073_010c;
+pub const CMD_DISP_DP_GET_CAPS: u32 = 0x0073_1369;
 pub const CMD_GPU_GET_INFO_V2: u32 = 0x2080_0102;
 pub const CMD_GPU_GET_NAME_STRING: u32 = 0x2080_0110;
 pub const CMD_GPU_QUERY_ECC_STATUS: u32 = 0x2080_012f;
@@ -35,6 +36,13 @@ pub const CMD_BINARY_API_108: u32 = 0x2081_0108;
 
 pub const SIZE_580_DISP_GET_ACTIVE: usize = 16;
 pub const SIZE_620_DISP_GET_ACTIVE: usize = 20;
+
+pub const SIZE_580_DISP_DP_GET_CAPS: usize = 60;
+pub const SIZE_620_DISP_DP_GET_CAPS: usize = 64;
+const DP_GET_CAPS_HEAD_BYTES: usize = 32;
+const DP_GET_CAPS_DSC_OFFSET_580: usize = 32;
+const DP_GET_CAPS_DSC_OFFSET_620: usize = 36;
+const DP_GET_CAPS_DSC_BYTES: usize = 28;
 
 pub const SIZE_580_GPU_GET_INFO_V2: usize = 564;
 pub const SIZE_620_GPU_GET_INFO_V2: usize = 588;
@@ -258,6 +266,7 @@ pub const SIZE_580_GR_INFO_V2: usize = 488;
 pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
     match (cmd, params_len) {
         (CMD_DISP_SYSTEM_GET_ACTIVE, SIZE_620_DISP_GET_ACTIVE) => Some(SIZE_580_DISP_GET_ACTIVE),
+        (CMD_DISP_DP_GET_CAPS, SIZE_620_DISP_DP_GET_CAPS) => Some(SIZE_580_DISP_DP_GET_CAPS),
         (CMD_GPU_GET_INFO_V2, SIZE_620_GPU_GET_INFO_V2) => Some(SIZE_580_GPU_GET_INFO_V2),
         (CMD_GPU_GET_NAME_STRING, SIZE_620_GPU_GET_NAME) => Some(SIZE_580_GPU_GET_NAME),
         (CMD_GPU_QUERY_ECC_STATUS, SIZE_620_GPU_ECC_STATUS) => Some(SIZE_580_GPU_ECC_STATUS),
@@ -324,6 +333,14 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
                 && v580_out.len() == SIZE_580_DISP_GET_ACTIVE =>
         {
             copy(v580_out, &r620_in[..SIZE_580_DISP_GET_ACTIVE]);
+            Ok(())
+        }
+        CMD_DISP_DP_GET_CAPS
+            if r620_in.len() == SIZE_620_DISP_DP_GET_CAPS
+                && v580_out.len() == SIZE_580_DISP_DP_GET_CAPS =>
+        {
+            // Input fields: subDeviceInstance (+0) and sorIndex (+4).
+            copy(&mut v580_out[..8], &r620_in[..8]);
             Ok(())
         }
         CMD_GPU_GET_NAME_STRING
@@ -450,6 +467,24 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             copy(&mut r620_out[..SIZE_580_DISP_GET_ACTIVE], v580_in);
             // Trailing `staleSorIndex` (+16..+20) does not exist in 580; clear it.
             zero(&mut r620_out[SIZE_580_DISP_GET_ACTIVE..SIZE_620_DISP_GET_ACTIVE]);
+            Ok(())
+        }
+        CMD_DISP_DP_GET_CAPS
+            if v580_in.len() == SIZE_580_DISP_DP_GET_CAPS
+                && r620_out.len() == SIZE_620_DISP_DP_GET_CAPS =>
+        {
+            zero(r620_out);
+            // Copy header + caps + booleans (+0..+32); R620 adds bIsDpTunneling* (+32..+34) + 2B pad before DSC (+36).
+            copy(
+                &mut r620_out[..DP_GET_CAPS_HEAD_BYTES],
+                &v580_in[..DP_GET_CAPS_HEAD_BYTES],
+            );
+            copy(
+                &mut r620_out[DP_GET_CAPS_DSC_OFFSET_620
+                    ..DP_GET_CAPS_DSC_OFFSET_620 + DP_GET_CAPS_DSC_BYTES],
+                &v580_in[DP_GET_CAPS_DSC_OFFSET_580
+                    ..DP_GET_CAPS_DSC_OFFSET_580 + DP_GET_CAPS_DSC_BYTES],
+            );
             Ok(())
         }
         CMD_GPU_GET_NAME_STRING
@@ -1642,5 +1677,24 @@ mod tests {
         assert_eq!(rd32(&pwr_r620, 0x24), 31_260);
         assert_eq!(rd32(&pwr_r620, 0x40), 31_260);
         assert_eq!(rd32(&pwr_r620, 0x40 + PWR_MON_STATUS_CH_STRIDE_620), 15_632);
+
+        // 0x0073_1369 (DP_GET_CAPS): forwards subDeviceInstance/sorIndex and shifts DSC (+32 -> +36).
+        let mut dp_r620 = [0u8; SIZE_620_DISP_DP_GET_CAPS];
+        let mut dp_v580 = [0u8; SIZE_580_DISP_DP_GET_CAPS];
+        wr32(&mut dp_r620, 0x00, 0);
+        wr32(&mut dp_r620, 0x04, 2);
+        encode_single_req(CMD_DISP_DP_GET_CAPS, &dp_r620, &mut dp_v580).unwrap();
+        assert_eq!(rd32(&dp_v580, 0x04), 2);
+        wr32(&mut dp_v580, 0x08, 1); // maxLinkRate
+        dp_v580[31] = 1; // bPollingEnabledForDpMstDetection
+        dp_v580[32] = 1; // DSC.bDscSupported
+        wr32(&mut dp_v580, 56, 12); // DSC.lineBufferBitDepth (last u32)
+        decode_single_reply(CMD_DISP_DP_GET_CAPS, &dp_v580, &mut dp_r620).unwrap();
+        assert_eq!(rd32(&dp_r620, 0x08), 1);
+        assert_eq!(dp_r620[31], 1);
+        assert_eq!(dp_r620[32], 0);
+        assert_eq!(dp_r620[33], 0);
+        assert_eq!(dp_r620[36], 1);
+        assert_eq!(rd32(&dp_r620, 60), 12);
     }
 }

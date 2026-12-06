@@ -318,6 +318,8 @@ pub(crate) unsafe fn register_live_gpu(gpu_id: u32) {
                 function: 0,
             },
             needs_numa_setup: 0,
+            is_soc_disp: 0,
+            _pad: [0; 2],
             os_device_ptr: 0,
         };
         let _ = reg_mut().register_gpu(info);
@@ -343,6 +345,8 @@ pub unsafe extern "C" fn nv_rs_modeset_register_gpu(
                 function,
             },
             needs_numa_setup: 0,
+            is_soc_disp: 0,
+            _pad: [0; 2],
             os_device_ptr: os_device_ptr as usize,
         };
         let (ok, probe_fn) = {
@@ -1137,6 +1141,50 @@ unsafe fn publish_modeset_version_cstr(ver: &[u8]) -> usize {
     }
 }
 
+unsafe fn read_modeset_version_arg(ver_ptr: *const u8, out: &mut [u8; 64]) -> Option<usize> {
+    unsafe {
+        if ver_ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while len < out.len() {
+            let b = *ver_ptr.add(len);
+            out[len] = b;
+            if b == 0 {
+                return Some(len);
+            }
+            len += 1;
+        }
+        None
+    }
+}
+
+unsafe fn populate_modeset_rm_ops(rm_ops: *mut NvModesetRmOps) {
+    unsafe {
+        (*rm_ops).system_info = NvModesetSystemInfo {
+            allow_write_combining: 1,
+        };
+        (*rm_ops).alloc_stack = nv_rs_modeset_alloc_stack as *const () as usize;
+        (*rm_ops).free_stack = nv_rs_modeset_free_stack as *const () as usize;
+        (*rm_ops).enumerate_gpus = nv_rs_modeset_enumerate_gpus as *const () as usize;
+        (*rm_ops).open_gpu = nv_rs_modeset_open_gpu as *const () as usize;
+        (*rm_ops).close_gpu = nv_rs_modeset_close_gpu as *const () as usize;
+        (*rm_ops).op = nv_rs_modeset_op as *const () as usize;
+        (*rm_ops).set_callbacks = nv_rs_modeset_set_callbacks as *const () as usize;
+    }
+}
+
+fn is_valid_r620_version(ver: &[u8]) -> bool {
+    if !ver.starts_with(b"620.") || ver.len() < 5 {
+        return false;
+    }
+    let last = ver[ver.len() - 1];
+    if !last.is_ascii_digit() {
+        return false;
+    }
+    ver.iter().all(|&b| b.is_ascii_digit() || b == b'.')
+}
+
 /// Fills `nvidia_modeset_rm_ops_t` after validating `version_string` against the exact
 /// in-kernel callback ABI implemented by this table (`NV_MODESET_VERSION_STRING`).
 ///
@@ -1150,28 +1198,14 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
         if rm_ops.is_null() {
             return NvStatus(0x1f).0; // NV_ERR_INVALID_ARGUMENT
         }
-        let ver_ptr = (*rm_ops).version_string as *const u8;
-        if ver_ptr.is_null() {
-            return NvStatus(0x1f).0;
-        }
         let mut caller = [0u8; 64];
-        let mut caller_len = 0usize;
-        let mut found_nul = false;
-        while caller_len < caller.len() {
-            let b = *ver_ptr.add(caller_len);
-            caller[caller_len] = b;
-            if b == 0 {
-                found_nul = true;
-                break;
-            }
-            caller_len += 1;
-        }
+        let caller_len = read_modeset_version_arg((*rm_ops).version_string as *const u8, &mut caller);
         let _guard = LockGuard::acquire();
         let expected = NV_MODESET_VERSION_STRING.as_bytes();
-        let mut matched = found_nul && caller_len == expected.len();
+        let mut matched = caller_len == Some(expected.len());
         if matched {
             let mut i = 0usize;
-            while i < caller_len {
+            while i < expected.len() {
                 if core::hint::black_box(caller[i]) != expected[i] {
                     matched = false;
                     break;
@@ -1183,16 +1217,41 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
         if !matched {
             return NvStatus(0xffff).0; // NV_ERR_GENERIC (matches nv-modeset-interface.c)
         }
-        (*rm_ops).system_info = NvModesetSystemInfo {
-            allow_write_combining: 1,
+        populate_modeset_rm_ops(rm_ops);
+        0
+    }
+}
+
+/// R620 (`620.*`) variant of [`nv_rs_modeset_get_rm_ops`] used by `nvidia_rs_modeset_bridge.ko`
+/// when compiled with `MODESET_BRIDGE_ABI=620` (where C wrappers adapt `open_gpu`/`close_gpu`
+/// 3-argument `reset_aware` calls and `nv_gpu_info_t::is_soc_disp`).
+///
+/// Strict lock order: `nv_rs_rm_api_lock` (`LockGuard`) -> `nv_rs_rmapi_lock` (`RmapiNodeLockGuard`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops_r620(rm_ops: *mut NvModesetRmOps) -> u32 {
+    unsafe {
+        if rm_ops.is_null() {
+            return NvStatus(0x1f).0;
+        }
+        let mut caller = [0u8; 64];
+        let Some(caller_len) =
+            read_modeset_version_arg((*rm_ops).version_string as *const u8, &mut caller)
+        else {
+            return NvStatus(0x1f).0;
         };
-        (*rm_ops).alloc_stack = nv_rs_modeset_alloc_stack as *const () as usize;
-        (*rm_ops).free_stack = nv_rs_modeset_free_stack as *const () as usize;
-        (*rm_ops).enumerate_gpus = nv_rs_modeset_enumerate_gpus as *const () as usize;
-        (*rm_ops).open_gpu = nv_rs_modeset_open_gpu as *const () as usize;
-        (*rm_ops).close_gpu = nv_rs_modeset_close_gpu as *const () as usize;
-        (*rm_ops).op = nv_rs_modeset_op as *const () as usize;
-        (*rm_ops).set_callbacks = nv_rs_modeset_set_callbacks as *const () as usize;
+        let ver = &caller[..caller_len];
+        let _guard = LockGuard::acquire();
+        if !is_valid_r620_version(ver) {
+            (*rm_ops).version_string = publish_modeset_version_cstr(NV_MODESET_VERSION_STRING.as_bytes());
+            return NvStatus(0xffff).0;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::set_modeset_negotiated_version(ver);
+        }
+        (*rm_ops).version_string = publish_modeset_version_cstr(ver);
+        populate_modeset_rm_ops(rm_ops);
         0
     }
 }
