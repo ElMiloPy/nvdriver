@@ -40,10 +40,12 @@ if [ "$STOCK_MODESET_BRIDGE" = "1" ]; then
   STANDALONE_DESKTOP=0
   LOAD_DESKTOP_KMS=0
   BUILD_BRIDGES=1
+  BUILD_UVM_BRIDGE=${BUILD_UVM_BRIDGE:-0}
 else
   STANDALONE_DESKTOP=${STANDALONE_DESKTOP:-1}
   LOAD_DESKTOP_KMS=${LOAD_DESKTOP_KMS:-$STANDALONE_DESKTOP}
   BUILD_BRIDGES=${BUILD_BRIDGES:-1}
+  BUILD_UVM_BRIDGE=${BUILD_UVM_BRIDGE:-$BUILD_BRIDGES}
 fi
 if [ "$MODESET_BRIDGE_ABI" = "auto" ]; then
   if [ "$STOCK_MODESET_BRIDGE" = "1" ]; then
@@ -179,12 +181,12 @@ done
 if [ -f kernel-open/nvidia_rs_modeset.ko ]; then HAS_MODESET_KO=1; fi
 if [ -f kernel-open/nvidia_rs_drm.ko ]; then HAS_DRM_KO=1; fi
 if [ "$BUILD_BRIDGES" = "1" ]; then
-  make uvm-bridge
+  if [ "$BUILD_UVM_BRIDGE" = "1" ]; then
+    make uvm-bridge
+    KO_FILES+=(kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko)
+  fi
   make modeset-bridge MODESET_BRIDGE_ABI="$MODESET_BRIDGE_ABI"
-  KO_FILES+=(
-    kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko
-    kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko
-  )
+  KO_FILES+=(kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko)
 fi
 
 if sb_enabled; then
