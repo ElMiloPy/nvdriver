@@ -6,6 +6,15 @@
  * `nvidia_rs.ko`'s Rust `nv_rs_modeset_*` state machine. */
 #include <linux/module.h>
 #include <linux/types.h>
+#if IS_ENABLED(CONFIG_DRM)
+#include <drm/drm_device.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_gem.h>
+#include <linux/fs.h>
+#include <linux/mm.h>
+#include <linux/scatterlist.h>
+#include <linux/slab.h>
+#endif
 
 #include "nv_modeset_abi.h"
 
@@ -20,7 +29,158 @@ extern u32 nv_rs_modeset_enumerate_gpus(void *gpu_info);
 extern int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
+extern int nv_rs_rmapi_device_gpu_id(u32 client, u32 device, u32 *gpu_id_out);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
+#if IS_ENABLED(CONFIG_DRM)
+extern int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
+					     u32 gpu_id,
+					     const struct sg_table *sgt,
+					     u64 size,
+					     void (*release_fn)(void *),
+					     void *release_priv,
+					     struct module *release_owner);
+
+#define NV01_MEMORY_SYSTEM_OS_DESCRIPTOR 0x00000071U
+#define NVOS32_DESCRIPTOR_TYPE_OS_SGT_PTR 6U
+
+struct nv_rs_os_desc_alloc_params {
+	u32 type;
+	u32 flags;
+	u32 attr;
+	u32 attr2;
+	u64 descriptor;
+	u64 limit;
+	u32 descriptor_type;
+	u32 tag;
+};
+
+struct nv_rs_os_sgt_ptr_params {
+	struct sg_table *sgt;
+	struct drm_gem_object *gem;
+};
+
+struct bridge_sgt_rel {
+	struct drm_gem_object *gem;
+	struct module *gem_owner;
+};
+
+static void bridge_sgt_gem_release(void *priv)
+{
+	struct bridge_sgt_rel *rel = priv;
+
+	if (!rel)
+		return;
+	if (rel->gem)
+		drm_gem_object_put(rel->gem);
+	if (rel->gem_owner)
+		module_put(rel->gem_owner);
+	kfree(rel);
+}
+
+static bool try_bridge_alloc_os_sgt(void *ops_cmd)
+{
+	const u8 *nvos64;
+	u32 op, h_root, h_parent, h_new, h_class, gpu_id = 0;
+	u64 parms_ptr, size;
+	u32 *status_ptr;
+	const struct nv_rs_os_desc_alloc_params *desc;
+	const struct nv_rs_os_sgt_ptr_params *sgt_p;
+	struct bridge_sgt_rel *rel;
+	struct module *gem_owner;
+	int ret;
+
+	op = *(const u32 *)ops_cmd;
+	if (op != NV_RM_KERNEL_OP_ALLOC)
+		return false;
+
+	nvos64 = (const u8 *)ops_cmd + 8;
+	h_root = *(const u32 *)(nvos64 + 0x00);
+	h_parent = *(const u32 *)(nvos64 + 0x04);
+	h_new = *(const u32 *)(nvos64 + 0x08);
+	h_class = *(const u32 *)(nvos64 + 0x0c);
+	parms_ptr = *(const u64 *)(nvos64 + 0x10);
+	status_ptr = (u32 *)((u8 *)ops_cmd + 8 + 0x28);
+
+	if (h_class != NV01_MEMORY_SYSTEM_OS_DESCRIPTOR || !parms_ptr)
+		return false;
+
+	desc = (const struct nv_rs_os_desc_alloc_params *)(uintptr_t)parms_ptr;
+	if (desc->descriptor_type != NVOS32_DESCRIPTOR_TYPE_OS_SGT_PTR)
+		return false;
+
+	if (h_new == 0) {
+		*status_ptr = 0x33U;
+		return true;
+	}
+	if (!desc->descriptor || desc->limit == 0 || desc->limit == U64_MAX) {
+		*status_ptr = 0x1fU;
+		return true;
+	}
+	size = desc->limit + 1;
+	if ((size & (PAGE_SIZE - 1)) != 0) {
+		*status_ptr = 0x1fU;
+		return true;
+	}
+
+	sgt_p = (const struct nv_rs_os_sgt_ptr_params *)(uintptr_t)desc->descriptor;
+	if (!sgt_p->sgt || !sgt_p->gem || !sgt_p->gem->dev ||
+	    !sgt_p->gem->dev->driver || !sgt_p->gem->dev->driver->fops ||
+	    !sgt_p->gem->dev->driver->fops->owner) {
+		*status_ptr = 0x1fU;
+		return true;
+	}
+
+	if (nv_rs_rmapi_device_gpu_id(h_root, h_parent, &gpu_id) != 0) {
+		*status_ptr = 0x36U;
+		return true;
+	}
+
+	rel = kzalloc(sizeof(*rel), GFP_KERNEL);
+	if (!rel) {
+		*status_ptr = 0x51U;
+		return true;
+	}
+
+	gem_owner = sgt_p->gem->dev->driver->fops->owner;
+	if (!try_module_get(gem_owner)) {
+		kfree(rel);
+		*status_ptr = 0x26U;
+		return true;
+	}
+	if (!try_module_get(THIS_MODULE)) {
+		module_put(gem_owner);
+		kfree(rel);
+		*status_ptr = 0x26U;
+		return true;
+	}
+
+	drm_gem_object_get(sgt_p->gem);
+	rel->gem = sgt_p->gem;
+	rel->gem_owner = gem_owner;
+
+	ret = nv_rs_rmapi_register_external_sgt(h_root, h_parent, h_new,
+						gpu_id, sgt_p->sgt, size,
+						bridge_sgt_gem_release, rel,
+						THIS_MODULE);
+	if (ret != 0) {
+		drm_gem_object_put(sgt_p->gem);
+		module_put(gem_owner);
+		module_put(THIS_MODULE);
+		kfree(rel);
+		*status_ptr = (ret == -ENOMEM) ? 0x51U : 0x1fU;
+		return true;
+	}
+
+	*status_ptr = 0U;
+	return true;
+}
+#else
+static inline bool try_bridge_alloc_os_sgt(void *ops_cmd)
+{
+	(void)ops_cmd;
+	return false;
+}
+#endif
 
 static bool debug_trace;
 module_param(debug_trace, bool, 0644);
@@ -95,7 +255,8 @@ static void bridge_op(nvidia_modeset_stack_ptr sp, void *ops_cmd)
 {
 	u32 op = ops_cmd ? *(u32 *)ops_cmd : 0xffffffffU;
 
-	nv_rs_modeset_op((void *)sp, ops_cmd);
+	if (!ops_cmd || !try_bridge_alloc_os_sgt(ops_cmd))
+		nv_rs_modeset_op((void *)sp, ops_cmd);
 	if (debug_trace && ops_cmd) {
 		const u32 *p = (const u32 *)((const u8 *)ops_cmd + 8);
 		switch (op) {

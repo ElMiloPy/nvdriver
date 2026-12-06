@@ -5323,6 +5323,26 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
     }
 }
 
+/// Resolves `(client, device)` to its `gpu_id` for `nvidia_rs_modeset_bridge.ko`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock()`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn modeset_device_gpu_id(client: u32, device: u32) -> Option<u32> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let entry = (&*ptr).classes.find(client, device)?;
+        if entry.kind == nv_rs_core::rmapi::gpu::Kind::Device {
+            Some(entry.gpu_id)
+        } else {
+            None
+        }
+    }
+}
+
 /// Returns `true` if the current TGID has a recorded negotiated or `CMD_BUILD_VERSION*`
 /// version >= 620 in `RMAPI_NODE_PTR`.
 ///

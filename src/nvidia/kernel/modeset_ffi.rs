@@ -957,6 +957,39 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_free(gpu_id: u32, token: u64) {
     let _ = (gpu_id, token);
 }
 
+/// Resolves `(client, device)` to its `gpu_id` for `nvidia_rs_modeset_bridge.ko`.
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_device_gpu_id(
+    client: u32,
+    device: u32,
+    gpu_id_out: *mut u32,
+) -> i32 {
+    unsafe {
+        if gpu_id_out.is_null() {
+            return -22;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _guard = LockGuard::acquire();
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            match crate::rmapi_node::modeset_device_gpu_id(client, device) {
+                Some(gpu_id) => {
+                    *gpu_id_out = gpu_id;
+                    0
+                }
+                None => -2,
+            }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (client, device);
+            -19
+        }
+    }
+}
+
 /// Resolves the BAR1 physical address for `[vram_offset, vram_offset + size)` on `gpu_id`.
 ///
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
