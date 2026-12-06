@@ -1066,6 +1066,7 @@ int main(int argc, char **argv) {
     int cublas_ok = 0;
     void *cublas = dlopen("libcublas.so.11", RTLD_NOW);
     if (!cublas) cublas = dlopen("libcublas.so.12", RTLD_NOW);
+    if (!cublas) cublas = dlopen("libcublas.so.13", RTLD_NOW);
     if (cublas) {
         typedef void *cublasHandle_t;
         int (*cublasCreate)(cublasHandle_t *) = must_sym(cublas, "cublasCreate_v2");
@@ -1205,6 +1206,7 @@ int main(int argc, char **argv) {
     int cufft2d_ok = 0;
     void *cufft = dlopen("libcufft.so.10", RTLD_NOW);
     if (!cufft) cufft = dlopen("libcufft.so.11", RTLD_NOW);
+    if (!cufft) cufft = dlopen("libcufft.so.12", RTLD_NOW);
     if (cufft) {
         typedef int cufftHandle;
         int (*cufftPlan1d)(cufftHandle *, int, int, int) = must_sym(cufft, "cufftPlan1d");
@@ -1328,6 +1330,7 @@ int main(int argc, char **argv) {
     int cublaslt_ok = 0;
     void *cublaslt = dlopen("libcublasLt.so.11", RTLD_NOW);
     if (!cublaslt) cublaslt = dlopen("libcublasLt.so.12", RTLD_NOW);
+    if (!cublaslt) cublaslt = dlopen("libcublasLt.so.13", RTLD_NOW);
     if (cublaslt) {
         typedef void *cublasLtHandle_t;
         typedef void *cublasLtMatmulDesc_t;
@@ -1795,6 +1798,7 @@ int main(int argc, char **argv) {
     uint32_t nvrtc_digest = 0;
     void *nvrtc = dlopen("libnvrtc.so.11.2", RTLD_NOW);
     if (!nvrtc) nvrtc = dlopen("libnvrtc.so.12", RTLD_NOW);
+    if (!nvrtc) nvrtc = dlopen("libnvrtc.so.13", RTLD_NOW);
     if (nvrtc) {
         typedef void *nvrtcProgram;
         int (*nvrtcCreateProgram)(nvrtcProgram *, const char *, const char *, int, const char *const *, const char *const *) =
@@ -1934,6 +1938,7 @@ int main(int argc, char **argv) {
     int cusolver_ok = 0;
     uint32_t cusolver_digest = 0;
     void *cusolver = dlopen("libcusolver.so.11", RTLD_NOW);
+    if (!cusolver) cusolver = dlopen("libcusolver.so.12", RTLD_NOW);
     if (cusolver) {
         typedef void *cusolverDnHandle_t;
         int (*cusolverDnCreate)(cusolverDnHandle_t *) = must_sym(cusolver, "cusolverDnCreate");
