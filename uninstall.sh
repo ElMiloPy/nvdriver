@@ -41,7 +41,8 @@ if [ "$UNLOAD" = "1" ]; then
   if [ -d /sys/module/nvidia_uvm ] && ! awk '/^Character devices:/{c=1;next} /^Block devices:/{c=0} c && $2 == "nvidia-uvm" { found=1; exit } END { exit !found }' /proc/devices 2>/dev/null; then
     sudo rmmod nvidia_uvm 2>/dev/null || true
   fi
-  if [ -d /sys/module/nvidia ] && [ ! -d /sys/bus/pci/drivers/nvidia ]; then
+  nvidia_drv_mod=$(readlink -f /sys/bus/pci/drivers/nvidia/module 2>/dev/null || true)
+  if [ -d /sys/module/nvidia ] && { [ ! -d /sys/bus/pci/drivers/nvidia ] || [ "${nvidia_drv_mod##*/}" = "nvidia_rs" ]; }; then
     sudo rmmod nvidia 2>/dev/null || true
   fi
   for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do

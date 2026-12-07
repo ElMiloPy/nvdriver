@@ -59,7 +59,10 @@ is_compat_major195() {
 }
 
 stock_nvidia_loaded() {
-    [ -d /sys/bus/pci/drivers/nvidia ]
+    [ -d /sys/bus/pci/drivers/nvidia ] || return 1
+    local drv_mod
+    drv_mod=$(readlink -f /sys/bus/pci/drivers/nvidia/module 2>/dev/null || true)
+    [ "${drv_mod##*/}" != "nvidia_rs" ]
 }
 
 stock_uvm_loaded() {

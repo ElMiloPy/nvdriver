@@ -24,6 +24,12 @@
 #endif
 #endif
 #include "pci_adapter.h"
+#if defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_EDU)
+#define nv_rs_expected_pci_driver_name() "nvidia_rs"
+#else
+#include "pci_driver.h"
+#define nv_rs_expected_pci_driver_name() nv_rs_pci_driver_name()
+#endif
 #if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR)) && !defined(NV_RS_PCI_TEST_EDU)
 static bool enable_resizable_bar = true;
 #ifndef NV_RS_PCI_HOST_FIXTURE
@@ -245,7 +251,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     if (!out) return -EINVAL;
     *out = NULL;
     /* Refuse to steal hardware from another driver or open unclaimed BARs. */
-    if (!pdev || !pdev->driver || strcmp(pdev->driver->name, "nvidia_rs"))
+    if (!pdev || !pdev->driver ||
+        strcmp(pdev->driver->name, nv_rs_expected_pci_driver_name()))
         return -EPERM;
 #ifdef NV_RS_PCI_TEST_EDU
     /* Guest-test build only. Production never admits this emulated device. */
