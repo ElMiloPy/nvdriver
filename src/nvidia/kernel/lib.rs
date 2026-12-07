@@ -445,6 +445,34 @@ pub extern "C" fn nv_rs_ga10x_sync_power_source(ac_online: bool) {
     }
 }
 
+/// Dispatches an OS-originated subdevice event under `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_post_subdevice_event(
+    node: *mut core::ffi::c_void,
+    gpu_id: u32,
+    notify_index: u32,
+    info32: u32,
+    info16: u16,
+) {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        if node.is_null() {
+            return;
+        }
+        gsp_route::post_subdevice_event(
+            &mut *(node as *mut rmapi_node::Node),
+            gpu_id,
+            notify_index,
+            info32,
+            info16,
+        );
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (node, gpu_id, notify_index, info32, info16);
+    }
+}
+
 /// True when `gpu_id` is an active GA10x+ GSP-RM GPU managed by `ga10x.rs`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_is_active(gpu_id: u32) -> bool {

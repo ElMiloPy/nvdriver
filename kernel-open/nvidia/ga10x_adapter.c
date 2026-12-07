@@ -25,6 +25,11 @@
 #include <asm/tsc.h>
 #endif
 #include "pci_adapter.h"
+#include "rmapi_node.h"
+
+#define NV_RS_NOTIFIER_POWER_EVENT 118u
+#define NV_RS_NOTIFIER_NVPCF_EVENTS 177u
+#define NV_RS_ACPI_NVPCF_EVENT_CHANGE 0xC0u
 
 static int gsp_passthru = -1;
 module_param(gsp_passthru, int, 0444);
@@ -389,6 +394,7 @@ static void nv_rs_psy_work_fn(struct work_struct *w)
 {
     (void)w;
     nv_rs_ga10x_sync_power_source(nv_rs_os_is_ac_power());
+    nv_rs_rmapi_post_subdevice_event(0xffffffffu, NV_RS_NOTIFIER_POWER_EVENT, 0u, 0u);
 }
 
 static DECLARE_WORK(nv_rs_psy_work, nv_rs_psy_work_fn);
@@ -428,6 +434,61 @@ void nv_rs_power_source_init(void) {}
 
 void nv_rs_power_source_exit(void);
 void nv_rs_power_source_exit(void) {}
+#endif
+
+#if !defined(NV_RS_PCI_TEST_EDU) && defined(CONFIG_ACPI) && defined(CONFIG_X86)
+static acpi_handle nv_rs_nvpcf_handle;
+static bool nv_rs_nvpcf_registered;
+
+static void nv_rs_nvpcf_work_fn(struct work_struct *w)
+{
+    (void)w;
+    nv_rs_rmapi_post_subdevice_event(0xffffffffu, NV_RS_NOTIFIER_NVPCF_EVENTS, 0u, 0u);
+}
+
+static DECLARE_WORK(nv_rs_nvpcf_work, nv_rs_nvpcf_work_fn);
+
+static void nv_rs_nvpcf_acpi_notify(acpi_handle handle, u32 event_type, void *data)
+{
+    (void)handle;
+    (void)data;
+    if (event_type == NV_RS_ACPI_NVPCF_EVENT_CHANGE)
+        schedule_work(&nv_rs_nvpcf_work);
+}
+
+void nv_rs_nvpcf_acpi_init(void);
+void nv_rs_nvpcf_acpi_init(void)
+{
+    acpi_status ast;
+
+    if (nv_rs_nvpcf_registered)
+        return;
+    ast = acpi_get_handle(NULL, "\\_SB.NPCF", &nv_rs_nvpcf_handle);
+    if (ACPI_FAILURE(ast) || !nv_rs_nvpcf_handle)
+        return;
+    ast = acpi_install_notify_handler(nv_rs_nvpcf_handle, ACPI_DEVICE_NOTIFY,
+                                      nv_rs_nvpcf_acpi_notify, NULL);
+    if (ACPI_SUCCESS(ast))
+        nv_rs_nvpcf_registered = true;
+}
+
+void nv_rs_nvpcf_acpi_exit(void);
+void nv_rs_nvpcf_acpi_exit(void)
+{
+    if (nv_rs_nvpcf_registered) {
+        acpi_remove_notify_handler(nv_rs_nvpcf_handle, ACPI_DEVICE_NOTIFY,
+                                   nv_rs_nvpcf_acpi_notify);
+        nv_rs_nvpcf_handle = NULL;
+        nv_rs_nvpcf_registered = false;
+        cancel_work_sync(&nv_rs_nvpcf_work);
+    }
+}
+#else
+void nv_rs_nvpcf_acpi_init(void);
+void nv_rs_nvpcf_acpi_init(void) {}
+
+void nv_rs_nvpcf_acpi_exit(void);
+void nv_rs_nvpcf_acpi_exit(void) {}
 #endif
 
 u32 nv_rs_os_euid(void);

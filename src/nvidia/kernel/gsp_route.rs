@@ -37,6 +37,13 @@ unsafe extern "C" {
         dmas_out: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_file_post(owner: u64);
+    fn nv_rs_rmapi_file_post_event(
+        owner: u64,
+        h_object: u32,
+        notify_index: u32,
+        info32: u32,
+        info16: u16,
+    );
     #[cfg(not(test))]
     fn nv_rs_hwmon_update_sample(
         gpu_id: u32,
@@ -54,6 +61,7 @@ const ST_NO_MEMORY: u32 = 0x51;
 const RMCTRL_PRIVILEGED: u32 = 0x4;
 const RMCTRL_NON_PRIVILEGED: u32 = 0x8;
 const RMCTRL_INTERNAL: u32 = 0x80;
+const NV01_EVENT_WITHOUT_EVENT_DATA: u32 = 0x1000_0000;
 
 /// Synthetic owner token used by kernel-mode RMAPI callers (`nvidia_rs_modeset.ko`).
 pub(crate) use nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER;
@@ -5524,12 +5532,41 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                 if idx == 0x70 || pe.plug_mask != 0 || pe.unplug_mask != 0 {
                     g.ev.queue_hotplug(pe.plug_mask, pe.unplug_mask);
                 }
-                let _ = (pe.data, pe.info16, pe.notify_list);
+                let _ = (pe.data, pe.info16);
+                let rep = if pe.event != 0 {
+                    events
+                        .events
+                        .iter()
+                        .flatten()
+                        .find(|e| e.client == pe.client && e.handle == pe.event)
+                        .copied()
+                } else {
+                    None
+                };
+                let is_subdev_list = pe.notify_list
+                    && rep.map_or(pe.event == 0, |r| {
+                        node.classes
+                            .find(r.client, r.source)
+                            .is_some_and(|m| m.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice)
+                    });
                 for e in events.events.iter().flatten() {
-                    let exact = pe.event != 0 && e.client == pe.client && e.handle == pe.event;
-                    let by_idx =
-                        pe.event == 0 && e.client == pe.client && (e.notify_index & 0xffff) == idx;
-                    if exact || by_idx {
+                    let matches = if pe.notify_list {
+                        (e.notify_index & 0xffff) == idx
+                            && if is_subdev_list {
+                                e.gpu_id == gpu
+                                    && node.classes.find(e.client, e.source).is_some_and(|m| {
+                                        m.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice
+                                    })
+                            } else {
+                                rep.is_some_and(|r| e.client == r.client && e.source == r.source)
+                            }
+                    } else {
+                        (pe.event != 0 && e.client == pe.client && e.handle == pe.event)
+                            || (pe.event == 0
+                                && e.client == pe.client
+                                && (e.notify_index & 0xffff) == idx)
+                    };
+                    if matches {
                         if e.callback_fn != 0 {
                             let ev_words = if pe.plug_mask != 0 || pe.unplug_mask != 0 {
                                 2
@@ -5560,7 +5597,17 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                         } else if let Some(os) =
                             events.os.iter().flatten().find(|o| o.serial == e.record)
                         {
-                            nv_rs_rmapi_file_post(os.file);
+                            if (e.notify_index & NV01_EVENT_WITHOUT_EVENT_DATA) != 0 {
+                                nv_rs_rmapi_file_post(os.file);
+                            } else {
+                                nv_rs_rmapi_file_post_event(
+                                    os.file,
+                                    e.handle,
+                                    idx,
+                                    pe.data,
+                                    pe.info16,
+                                );
+                            }
                         }
                     }
                 }
@@ -6358,6 +6405,40 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
         err(r),
     );
     status(r)
+}
+
+/// Dispatches an OS-originated subdevice event (e.g. `\_SB.NPCF` ACPI notify 0xC0 ->
+/// `NV2080_NOTIFIERS_NVPCF_EVENTS` = 177 or `power_supply` AC/DC -> `NV2080_NOTIFIERS_POWER_EVENT` = 118)
+/// to every matching registered OS event handle with full `NvUnixEvent` payload.
+#[inline(never)]
+pub(crate) fn post_subdevice_event(
+    node: &mut Node,
+    gpu_id: u32,
+    notify_index: u32,
+    info32: u32,
+    info16: u16,
+) {
+    let events = &node.classes.events;
+    let target = notify_index & 0xffff;
+    for e in events.events.iter().flatten() {
+        if gpu_id != u32::MAX && e.gpu_id != gpu_id {
+            continue;
+        }
+        if (e.notify_index & 0xffff) != target {
+            continue;
+        }
+        if e.callback_fn == 0 {
+            if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
+                unsafe {
+                    if (e.notify_index & NV01_EVENT_WITHOUT_EVENT_DATA) != 0 {
+                        nv_rs_rmapi_file_post(os.file);
+                    } else {
+                        nv_rs_rmapi_file_post_event(os.file, e.handle, target, info32, info16);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Turns a `rm_control_with_copyback` result into an RM status only when a `status == 0`
