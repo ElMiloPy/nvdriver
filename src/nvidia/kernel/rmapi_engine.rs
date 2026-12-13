@@ -20077,7 +20077,7 @@ mod tests {
                 classes: &mut node.classes, gpus: &mut node.gpus,
                 os: &mut NoOs, engine: &mut NoEngine, nested: &mut [],
             };
-            let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
+            let caller = Caller { owner: 1, pid: 0, euid: 0, admin: true, gpu_access: 1, pinned: false };
             let scope = Scope { caller: &caller, owner_of: &|_| Some(1), isolation_of: &|_| Some(1), internal: &|_, _| None };
             let mut construct = |parent, handle, class, params: &mut [u8]| {
                 let object = ObjectRef { client, handle, parent, class, internal_class: class };
@@ -20154,7 +20154,7 @@ mod tests {
                 classes: &mut node.classes, gpus: &mut node.gpus,
                 os: &mut NoOs, engine: eng, nested: &mut [],
             };
-            let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
+            let caller = Caller { owner: 1, pid: 0, euid: 0, admin: true, gpu_access: 1, pinned: false };
             let scope = Scope {
                 caller: &caller, owner_of: &|_| Some(1), isolation_of: &|_| Some(1),
                 internal: &|_, class| Some(0x100 + class),
@@ -21490,6 +21490,7 @@ mod tests {
             let caller = Caller {
                 owner: 1,
                 pid: 0,
+                euid: 0,
                 admin: true,
                 gpu_access: 1,
                 pinned: false,

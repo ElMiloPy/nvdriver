@@ -3,6 +3,7 @@
  * and config space, a BAR0 fill, the CPU clocks, the caller's credentials, module parameters. No GPU logic lives here. */
 #include <linux/acpi.h>
 #include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/io.h>
@@ -14,6 +15,7 @@
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
+#include <linux/user_namespace.h>
 #include <linux/utsname.h>
 #include <linux/version.h>
 #include <linux/vgaarb.h>
@@ -606,6 +608,12 @@ u32 nv_rs_os_tgid(void);
 u32 nv_rs_os_tgid(void)
 {
     return task_tgid_nr(current);
+}
+
+u32 nv_rs_os_euid(void);
+u32 nv_rs_os_euid(void)
+{
+    return from_kuid_munged(&init_user_ns, current_euid());
 }
 
 /* CPU clocks for GPU / CPU time correlation: 1 = wall clock (us since the epoch), 2 = TSC, 3 = monotonic raw (ns) */

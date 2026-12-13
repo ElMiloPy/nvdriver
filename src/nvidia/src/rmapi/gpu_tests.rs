@@ -44,6 +44,7 @@ fn caller(file: u64, admin: bool, gpu_access: u32) -> Caller {
     Caller {
         owner: 0x1000 + file,
         pid: 0,
+        euid: super::client::INVALID_UID,
         admin,
         gpu_access,
         pinned: false,
@@ -2520,6 +2521,7 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
         caller: Caller {
             owner: 1,
             pid: 1,
+            euid: super::client::INVALID_UID,
             admin: false,
             gpu_access: 0b11,
             pinned: false,
@@ -8404,6 +8406,7 @@ fn kernel_event_callbacks_0x78_and_0x7e_require_kernel_caller_and_allow_disp_com
     let kcaller = Caller {
         owner: super::server::KERNEL_MODESET_OWNER,
         pid: 0,
+        euid: 0,
         admin: true,
         gpu_access: u32::MAX,
         pinned: false,
@@ -8411,6 +8414,7 @@ fn kernel_event_callbacks_0x78_and_0x7e_require_kernel_caller_and_allow_disp_com
     let ucaller = Caller {
         owner: 0x1111,
         pid: 100,
+        euid: super::client::INVALID_UID,
         admin: true,
         gpu_access: u32::MAX,
         pinned: false,
@@ -8899,6 +8903,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         owner: super::server::KERNEL_MODESET_OWNER,
         admin: true,
         pid: 0,
+        euid: 0,
         gpu_access: u32::MAX,
         pinned: false,
     };
@@ -10840,6 +10845,7 @@ fn gv11b_volta_device_and_subdevice_controls_succeed_while_unidentified_is_rejec
         let who = Caller {
             owner: 1,
             pid: 1,
+            euid: super::client::INVALID_UID,
             admin: false,
             gpu_access: 1,
             pinned: false,
@@ -20938,6 +20944,7 @@ mod pr10_tests {
         let kernel = Caller {
             owner: KERNEL_MODESET_OWNER,
             pid: 0,
+            euid: 0,
             admin: true,
             gpu_access: 1,
             pinned: false,
@@ -21949,6 +21956,7 @@ mod pr10_tests {
         let kernel = Caller {
             owner: crate::rmapi::server::KERNEL_MODESET_OWNER,
             pid: 0,
+            euid: 0,
             admin: false,
             gpu_access: 0,
             pinned: false,

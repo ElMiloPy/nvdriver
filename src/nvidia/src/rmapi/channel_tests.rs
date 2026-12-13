@@ -654,6 +654,7 @@ impl World {
             who: Caller {
                 owner: 0x1000,
                 pid: 0,
+                euid: super::client::INVALID_UID,
                 admin: false,
                 gpu_access: 1,
                 pinned: false,
@@ -5161,6 +5162,7 @@ fn gv11b_channel_and_engine_lifecycle_succeeds() {
         who: Caller {
             owner: 0x1000,
             pid: 0,
+            euid: super::client::INVALID_UID,
             admin: false,
             gpu_access: 1,
             pinned: false,
@@ -5249,6 +5251,7 @@ fn gv11b_3d_and_twod_gr_classes_share_group_lifecycle() {
         who: Caller {
             owner: 0x1000,
             pid: 0,
+            euid: super::client::INVALID_UID,
             admin: false,
             gpu_access: 1,
             pinned: false,
@@ -5333,6 +5336,7 @@ fn gv11b_sysmem_userd_channel_lifecycle_succeeds() {
         who: Caller {
             owner: 0x1000,
             pid: 0,
+            euid: super::client::INVALID_UID,
             admin: false,
             gpu_access: 1,
             pinned: false,
@@ -5477,6 +5481,7 @@ fn gv11b_sysmem_userd_resolves_distinct_dma_and_retains_pages_until_channel_free
         who: Caller {
             owner: 0x1000,
             pid: 0,
+            euid: super::client::INVALID_UID,
             admin: false,
             gpu_access: 1,
             pinned: false,
@@ -5683,6 +5688,7 @@ fn gv11b_sysmem_userd_context_dma_alias_retains_pages_until_channel_free() {
         who: Caller {
             owner: 0x1000,
             pid: 0,
+            euid: super::client::INVALID_UID,
             admin: false,
             gpu_access: 1,
             pinned: false,
@@ -5782,6 +5788,7 @@ fn gv11b_sysmem_userd_cross_gpu_orphan_releases_on_channel_free() {
         who: Caller {
             owner: 0x1000,
             pid: 0,
+            euid: super::client::INVALID_UID,
             admin: false,
             gpu_access: 0b11,
             pinned: false,
@@ -5924,6 +5931,7 @@ fn gv11b_sysmem_userd_orphan_retained_while_retire_pending_and_released_on_recov
         who: Caller {
             owner: 0x1000,
             pid: 0,
+            euid: super::client::INVALID_UID,
             admin: false,
             gpu_access: 1,
             pinned: false,

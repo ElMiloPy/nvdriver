@@ -348,6 +348,7 @@ fn replay(path: &str, tally: &mut Tally) {
     let caller = Caller {
         owner: 1,
         pid: 0,
+        euid: super::client::INVALID_UID,
         admin: false,
         // libcuda holds the device node of every GPU open (strace of the capture run).
         gpu_access: 0xff,
@@ -833,6 +834,7 @@ fn id_info_in_use_follows_attached_files() {
     let caller = |owner| Caller {
         owner,
         pid: 0,
+        euid: super::client::INVALID_UID,
         admin: false,
         gpu_access: 0xff,
         pinned: false,

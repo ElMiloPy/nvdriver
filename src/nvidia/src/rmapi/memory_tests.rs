@@ -326,6 +326,7 @@ fn original_memory_record() {
                 let kernel = Caller {
                     owner: 0xffff,
                     pid: 0,
+                    euid: 0,
                     admin: true,
                     gpu_access: 0,
                     pinned: false,
@@ -372,6 +373,7 @@ fn original_memory_record() {
                 let caller = Caller {
                     owner: 0x1000 + owner,
                     pid: 0,
+                    euid: super::client::INVALID_UID,
                     admin: false,
                     gpu_access: 1,
                     pinned: false,
@@ -554,6 +556,7 @@ fn kernel_client_allocates_and_kernel_maps_system_memory() {
     let who = Caller {
         owner: 0x4d4f_4445_5345_5400,
         pid: 0,
+        euid: 0,
         admin: true,
         gpu_access: u32::MAX,
         pinned: false,
@@ -736,6 +739,7 @@ fn rusd_objects_share_the_gpus_read_only_buffer() {
     let who = Caller {
         owner: 0x1000,
         pid: 0,
+        euid: super::client::INVALID_UID,
         admin: false,
         gpu_access: 1,
         pinned: false,
@@ -962,6 +966,7 @@ fn rusd_shadow_buffer_is_mapped_by_r620_userspace_only() {
         caller: Caller {
             owner,
             pid: 0,
+            euid: super::client::INVALID_UID,
             admin: false,
             gpu_access: 1,
             pinned: false,

@@ -855,6 +855,22 @@ pub(crate) unsafe fn lookup_video_page_size(client: u32, handle: u32) -> Option<
 /// client was created by the calling process, the caller is admin, or the object was shared
 /// with it. The caller holds the RM API node's lock (the UVM ioctl path takes it).
 #[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn caller_pid_euid() -> (u32, u32) {
+    unsafe extern "C" {
+        fn nv_rs_os_tgid() -> u32;
+        fn nv_rs_os_euid() -> u32;
+    }
+    unsafe { (nv_rs_os_tgid(), nv_rs_os_euid()) }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[inline]
+fn caller_pid_euid() -> (u32, u32) {
+    (0, nv_rs_core::rmapi::client::INVALID_UID)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_may_use_rm_object(
     control_fd: i32,
     client: u32,
@@ -862,7 +878,6 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
 ) -> nv_rs_abi::NvStatus {
     unsafe extern "C" {
         fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
-        fn nv_rs_os_tgid() -> u32;
         fn nv_rs_os_capable_admin() -> bool;
     }
     unsafe {
@@ -876,9 +891,11 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
             0 => u64::MAX,
             owner => owner,
         };
+        let (pid, euid) = caller_pid_euid();
         let caller = Caller {
             owner,
-            pid: nv_rs_os_tgid(),
+            pid,
+            euid,
             admin: nv_rs_os_capable_admin(),
             gpu_access: 0,
             pinned: false,
@@ -4886,6 +4903,7 @@ fn rmapi_close_invalidates_fast_nonstall_snapshot_before_gsp_route_teardown() {
             caller: Caller {
                 owner,
                 pid: 4242,
+                euid: nv_rs_core::rmapi::client::INVALID_UID,
                 admin: false,
                 gpu_access: u32::MAX,
                 pinned: false,
@@ -5390,19 +5408,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
         {
             return EINVAL;
         }
-        #[cfg(not(nv_rs_edu_guest))]
-        let caller_pid = {
-            unsafe extern "C" {
-                fn nv_rs_os_tgid() -> u32;
-            }
-            nv_rs_os_tgid()
-        };
-        #[cfg(nv_rs_edu_guest)]
-        let caller_pid = 0u32;
+        let (caller_pid, caller_euid) = caller_pid_euid();
         let call = Call {
             caller: Caller {
                 owner,
                 pid: caller_pid,
+                euid: caller_euid,
                 admin,
                 gpu_access,
                 pinned: false,
@@ -6180,6 +6191,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             caller: Caller {
                 owner: MODESET_OWNER,
                 pid: 0,
+                euid: 0,
                 admin: true,
                 gpu_access: u32::MAX,
                 pinned: false,
@@ -6386,18 +6398,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         sync_live_pstate_low_power(&mut *node);
         ptr::write(build_major, 0);
         let top = block(top, top_length);
-        #[cfg(not(nv_rs_edu_guest))]
-        let caller_pid = {
-            unsafe extern "C" {
-                fn nv_rs_os_tgid() -> u32;
-            }
-            nv_rs_os_tgid()
-        };
-        #[cfg(nv_rs_edu_guest)]
-        let caller_pid = 0u32;
+        let (caller_pid, caller_euid) = caller_pid_euid();
         let caller = Caller {
             owner,
             pid: caller_pid,
+            euid: caller_euid,
             admin,
             gpu_access,
             pinned: false,

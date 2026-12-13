@@ -9268,6 +9268,7 @@ mod tests {
         let caller = Caller {
             owner: 1,
             pid: 0,
+            euid: nv_rs_core::rmapi::client::INVALID_UID,
             admin: false,
             gpu_access: 0,
             pinned: false,
@@ -9736,6 +9737,7 @@ mod tests {
         let caller = Caller {
             owner,
             pid: 100,
+            euid: nv_rs_core::rmapi::client::INVALID_UID,
             admin: true,
             gpu_access: u32::MAX,
             pinned: false,
