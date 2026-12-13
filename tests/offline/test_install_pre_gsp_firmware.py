@@ -158,6 +158,27 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     saved = [words[2:] for words in directives if words[:2] == ["options", "nvidia_rs"]]
                     self.assertEqual(saved, [loaded])
 
+    def test_compat_pci_driver_name_install_options(self):
+        cases = (
+            ("desktop standalone defaults", "1", "1", "1", {}, ["compat_pci_driver_name=1"]),
+            ("headless compute opts out", "0", "1", "1", {}, []),
+            ("side by side", "1", "0", "0", {}, []),
+            ("keep stock loaded", "1", "1", "1", {"UNLOAD_STOCK": "0"}, []),
+            ("explicit override", "1", "1", "1",
+             {"MODPROBE_ARGS": "runtime_engines=1 compat_pci_driver_name=0"},
+             ["compat_pci_driver_name=1", "compat_pci_driver_name=0"]),
+        )
+        for name, kms, bind_nodes, configure_modprobe, settings, expected in cases:
+            with self.subTest(name=name):
+                _, _, loaded, _ = self.exercise(
+                    PACKS, LOAD_DESKTOP_KMS=kms, BIND_DEV_NODES=bind_nodes,
+                    CONFIGURE_MODPROBE=configure_modprobe, **settings,
+                )
+                self.assertEqual(
+                    [arg for arg in loaded if arg.startswith("compat_pci_driver_name=")],
+                    expected,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

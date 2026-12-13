@@ -80,10 +80,10 @@ sudo() {
         tee)
             local bdf; read -r bdf
             case "$2" in
-                /sys/bus/pci/drivers/nvidia_rs/unbind)
+                /sys/bus/pci/drivers/nvidia_rs/unbind|/sys/bus/pci/drivers/nvidia/unbind)
                     printf 'unbind:%s\n' "$bdf" >> /work/events
                     [ "$FAIL_UNBIND" != 1 ] && [ "$FAIL_UNBIND" != "$bdf" ] ;;
-                /sys/bus/pci/drivers/nvidia_rs/bind)
+                /sys/bus/pci/drivers/nvidia_rs/bind|/sys/bus/pci/drivers/nvidia/bind)
                     printf 'bind:%s\n' "$bdf" >> /work/events
                     [ "$FAIL_BIND" != 1 ] ;;
                 *) printf 'unexpected:%s\n' "$*" >> /work/events; return 98 ;;
@@ -130,10 +130,11 @@ class UninstallUnbindOrder(unittest.TestCase):
                  fuser_stock_rm='0', stock_state='Live', stock_bound=True,
                  alias_case='none', check_placeholders=False, expected_rc=0,
                  fuser_match_node='', fuser_same_rdev=False,
-                 missing_private_source=False, custom_registry_name='zero'):
+                 missing_private_source=False, custom_registry_name='zero',
+                 pci_driver_name='nvidia_rs', pci_module_target=None):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
-            driver = work / 'sys/bus/pci/drivers/nvidia_rs'
+            driver = work / f'sys/bus/pci/drivers/{pci_driver_name}'
             driver.mkdir(parents=True)
             (work / 'etc').mkdir()
             if custom_registry_name is not None:
@@ -152,7 +153,11 @@ class UninstallUnbindOrder(unittest.TestCase):
             for bdf in devices:
                 (driver / bdf).mkdir()
             # Similar-looking names and a stale symlink must not be unbound.
-            (driver / 'module').mkdir()
+            if pci_module_target is not None:
+                (work / f'sys/module/{pci_module_target}').mkdir(parents=True, exist_ok=True)
+                (driver / 'module').symlink_to(f'/sys/module/{pci_module_target}')
+            else:
+                (driver / 'module').mkdir()
             (driver / 'unbind').touch()
             if dangling:
                 (driver / '0000:03:00.0').symlink_to('/missing-device')
@@ -421,6 +426,13 @@ class UninstallUnbindOrder(unittest.TestCase):
                                             fuser_same_rdev=True)
                 self.assertEqual(ops, [])
                 self.assertIn('has open clients', stderr)
+
+    def test_compat_pci_driver_name_unbinds_and_rebinds_under_nvidia_dir(self):
+        ops, stderr = self.exercise(modules=[CORE], devices=('0000:01:00.0',),
+                                    fail_rmmod=CORE, pci_driver_name='nvidia',
+                                    pci_module_target='nvidia_rs')
+        self.assertEqual(ops, ['unbind:0000:01:00.0', 'rmmod:nvidia_rs', 'bind:0000:01:00.0'])
+        self.assertIn('cat /sys/module/nvidia_rs/refcnt', stderr)
 
     def test_custom_holder_without_private_path_blocks_unbind(self):
         for modules, compat in (([CORE], None), ([CORE, 'nvidia'], 'N')):
