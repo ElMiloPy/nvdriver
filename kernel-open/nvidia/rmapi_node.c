@@ -625,6 +625,16 @@ extern bool nv_rs_gpu_slot_validate_bar1(u32 minor, u32 generation, u64 aligned_
  * in Rust's `FileMappingLedger` (`src/nvidia/src/rmapi/alloc_registry.rs`). */
 struct nv_rs_dyn_bar1_map;
 
+#define NV_RS_EVENT_RING_CAP 16
+struct nv_rs_unix_event {
+    u32 h_object;
+    u32 notify_index;
+    u32 info32;
+    u16 info16;
+    u16 pad;
+};
+_Static_assert(sizeof(struct nv_rs_unix_event) == 16, "NvUnixEvent ABI size");
+
 struct nv_rs_rmapi_file {
     u64 owner;
     int gpu;
@@ -644,6 +654,10 @@ struct nv_rs_rmapi_file {
     /* Active dynamic BAR1 mapping attached to this GPU file (protected by nv_rs_dyn_bar1_lock). */
     struct nv_rs_dyn_bar1_map *dyn_bar1_map;
     wait_queue_head_t wait;
+    spinlock_t event_lock;
+    struct nv_rs_unix_event event_ring[NV_RS_EVENT_RING_CAP];
+    u8 event_head;
+    u8 event_count;
     /* bit 0 = a dataless OS event was posted to this file (nv_rs_rmapi_file_post) */
     unsigned long events;
     /* Deferred free so hardirq fast-post can drop `nv_rs_fast_nonstall_lock` before waking. */
@@ -726,6 +740,7 @@ static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *file, int gpu)
     context->file = file;
     INIT_LIST_HEAD(&context->userd_link);
     init_waitqueue_head(&context->wait);
+    spin_lock_init(&context->event_lock);
     return context;
 }
 
@@ -9098,13 +9113,44 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         goto copy_top;
     }
     if (request.command == NV_RS_ESC_RM_GET_EVENT_DATA) {
+        struct nv_rs_unix_event ev;
+        unsigned long flags;
+        bool have_ev = false;
+        bool missing_ptr = false;
+        u64 user_event_ptr = 0;
         u32 more = 0;
         u32 st;
         if (request.size != 16) {
             result = -EINVAL;
             goto out;
         }
-        st = test_and_clear_bit(0, &context->events) ? 0u : 0x57u;
+        memcpy(&user_event_ptr, top, sizeof(user_event_ptr));
+        spin_lock_irqsave(&context->event_lock, flags);
+        if (context->event_count > 0) {
+            if (!user_event_ptr) {
+                missing_ptr = true;
+            } else {
+                ev = context->event_ring[context->event_head];
+                context->event_head = (context->event_head + 1) % NV_RS_EVENT_RING_CAP;
+                context->event_count--;
+                more = context->event_count > 0 ? 1u : 0u;
+                have_ev = true;
+            }
+        }
+        spin_unlock_irqrestore(&context->event_lock, flags);
+        if (missing_ptr) {
+            result = -EFAULT;
+            goto out;
+        }
+        if (have_ev) {
+            if (copy_to_user((void __user *)(unsigned long)user_event_ptr, &ev, sizeof(ev))) {
+                result = -EFAULT;
+                goto out;
+            }
+            st = 0u;
+        } else {
+            st = test_and_clear_bit(0, &context->events) ? 0u : 0x57u;
+        }
         memcpy(top + 8, &more, sizeof(more));
         memcpy(top + 12, &st, sizeof(st));
         result = 0;
@@ -10119,6 +10165,34 @@ void nv_rs_rmapi_file_post(u64 owner)
     }
 }
 
+/* Post a payload-bearing OS event (`NvUnixEvent`) to `owner`'s per-fd ring buffer.
+ * Caller must hold `nv_rs_rmapi_lock` so `owner` stays alive across delivery. */
+void nv_rs_rmapi_file_post_event(u64 owner, u32 h_object, u32 notify_index,
+                                 u32 info32, u16 info16)
+{
+    struct nv_rs_rmapi_file *context = (struct nv_rs_rmapi_file *)(unsigned long)owner;
+    unsigned long flags;
+    u8 tail;
+
+    if (!context)
+        return;
+    spin_lock_irqsave(&context->event_lock, flags);
+    if (context->event_count == NV_RS_EVENT_RING_CAP)
+        context->event_head = (context->event_head + 1) % NV_RS_EVENT_RING_CAP;
+    else
+        context->event_count++;
+    tail = (context->event_head + context->event_count - 1) % NV_RS_EVENT_RING_CAP;
+    context->event_ring[tail].h_object = h_object;
+    context->event_ring[tail].notify_index = notify_index;
+    context->event_ring[tail].info32 = info32;
+    context->event_ring[tail].info16 = info16;
+    context->event_ring[tail].pad = 0;
+    spin_unlock_irqrestore(&context->event_lock, flags);
+    smp_mb();
+    if (waitqueue_active(&context->wait))
+        wake_up_interruptible(&context->wait);
+}
+
 /* The engines' non-stall interrupts of `gpu` whose event slots are in `mask` happened (ga10x_events.rs, from an IRQ
  * thread): the OS-event files registered for them are posted (nv_rs_gpu_events). The lock is only tried: -EBUSY while
  * the node is busy (the caller tries again; it never waits, so stopping it under the lock cannot deadlock); otherwise
@@ -10328,12 +10402,20 @@ u32 nv_rs_rmapi_fast_post_nonstall(u32 gpu_id, u32 mask)
 static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
+    unsigned long flags;
+    bool have_ring_event;
+
     if (!(file->f_flags & O_NONBLOCK) && wait) {
         poll_wait(file, &context->wait, wait);
-        /* Order waitqueue insertion before the lock-free pending check below on all kernels
+        /* Order waitqueue insertion before the pending check below on all kernels
          * (Linux v6.0..v6.12 poll_wait lacks a full barrier before upstream cacd9ae4bf80). */
         smp_mb();
     }
+    spin_lock_irqsave(&context->event_lock, flags);
+    have_ring_event = context->event_count > 0;
+    spin_unlock_irqrestore(&context->event_lock, flags);
+    if (have_ring_event)
+        return EPOLLPRI | EPOLLIN;
     /* Fast-skip atomic LOCK BTR when no dataless event is pending (memory-ordered after poll_wait). */
     if (!test_bit(0, &context->events))
         return 0;

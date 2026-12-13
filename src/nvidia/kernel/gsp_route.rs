@@ -46,6 +46,13 @@ unsafe extern "C" {
         dmas_out: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_file_post(owner: u64);
+    fn nv_rs_rmapi_file_post_event(
+        owner: u64,
+        h_object: u32,
+        notify_index: u32,
+        info32: u32,
+        info16: u16,
+    );
     #[cfg(not(test))]
     fn nv_rs_hwmon_update_sample(
         gpu_id: u32,
@@ -7684,6 +7691,54 @@ pub unsafe extern "C" fn nv_rs_gpu_events_dispatch_modeset(
     }
 }
 
+#[inline]
+const fn should_deliver_dataless(notify_index: u32) -> bool {
+    (notify_index & nv_rs_core::rmapi::event::FLAG_WITHOUT_EVENT_DATA) != 0
+}
+
+#[derive(Clone, Copy)]
+struct GspPostedEventMatchKey {
+    gpu_id: u32,
+    notify_list: bool,
+    is_subdev_list: bool,
+    pe_client: u32,
+    pe_event: u32,
+    idx: u32,
+    rep_client_source: Option<(u32, u32)>,
+}
+
+fn is_subdevice_bnotify_list(
+    notify_list: bool,
+    pe_event: u32,
+    rep_source_kind: Option<nv_rs_core::rmapi::gpu::Kind>,
+) -> bool {
+    notify_list
+        && match rep_source_kind {
+            Some(kind) => kind == nv_rs_core::rmapi::gpu::Kind::Subdevice,
+            None => pe_event == 0,
+        }
+}
+
+fn gsp_posted_event_matches(
+    key: &GspPostedEventMatchKey,
+    e: &nv_rs_core::rmapi::event::Event,
+    e_source_kind: Option<nv_rs_core::rmapi::gpu::Kind>,
+) -> bool {
+    let e_idx = e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK;
+    if key.notify_list {
+        e_idx == key.idx
+            && if key.is_subdev_list {
+                e.gpu_id == key.gpu_id
+                    && e_source_kind == Some(nv_rs_core::rmapi::gpu::Kind::Subdevice)
+            } else {
+                key.rep_client_source == Some((e.client, e.source))
+            }
+    } else {
+        (key.pe_event != 0 && e.client == key.pe_client && e.handle == key.pe_event)
+            || (key.pe_event == 0 && e.client == key.pe_client && e_idx == key.idx)
+    }
+}
+
 /// The interrupts of nvdriver's GPU `gpu` whose slots are in `mask` happened:
 /// - Non-stall engine slots (GR0, CE0..9): every OS-event file registered for one of them on a subdevice of `gpu` is
 ///   posted (`engineNonStallIntrNotify` -> `nv_post_event`: dataless, the file's poll reports it).
@@ -7732,17 +7787,39 @@ unsafe fn gpu_events(
                 let Some(pe) = g.take_gsp_posted_event() else {
                     break;
                 };
-                let idx = pe.notify_index & 0xffff;
+                let idx = pe.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK;
                 // NV2080_NOTIFIERS_HOTPLUG (0x70) or explicit plug/unplug display masks.
                 if idx == 0x70 || pe.plug_mask != 0 || pe.unplug_mask != 0 {
                     g.ev.queue_hotplug(pe.plug_mask, pe.unplug_mask);
                 }
-                let _ = (pe.data, pe.info16, pe.notify_list);
+                let rep = if pe.event != 0 {
+                    events
+                        .events
+                        .iter()
+                        .flatten()
+                        .find(|e| e.client == pe.client && e.handle == pe.event)
+                        .copied()
+                } else {
+                    None
+                };
+                let rep_source_kind =
+                    rep.and_then(|r| node.classes.find(r.client, r.source).map(|m| m.kind));
+                let match_key = GspPostedEventMatchKey {
+                    gpu_id: gpu,
+                    notify_list: pe.notify_list,
+                    is_subdev_list: is_subdevice_bnotify_list(
+                        pe.notify_list,
+                        pe.event,
+                        rep_source_kind,
+                    ),
+                    pe_client: pe.client,
+                    pe_event: pe.event,
+                    idx,
+                    rep_client_source: rep.map(|r| (r.client, r.source)),
+                };
                 for e in events.events.iter().flatten() {
-                    let exact = pe.event != 0 && e.client == pe.client && e.handle == pe.event;
-                    let by_idx =
-                        pe.event == 0 && e.client == pe.client && (e.notify_index & 0xffff) == idx;
-                    if exact || by_idx {
+                    let e_source_kind = node.classes.find(e.client, e.source).map(|m| m.kind);
+                    if gsp_posted_event_matches(&match_key, e, e_source_kind) {
                         if e.callback_fn != 0 {
                             let ev_words = if pe.plug_mask != 0 || pe.unplug_mask != 0 {
                                 2
@@ -7773,7 +7850,17 @@ unsafe fn gpu_events(
                         } else if let Some(os) =
                             events.os.iter().flatten().find(|o| o.serial == e.record)
                         {
-                            nv_rs_rmapi_file_post(os.file);
+                            if should_deliver_dataless(e.notify_index) {
+                                nv_rs_rmapi_file_post(os.file);
+                            } else {
+                                nv_rs_rmapi_file_post_event(
+                                    os.file,
+                                    e.handle,
+                                    idx,
+                                    pe.data,
+                                    pe.info16,
+                                );
+                            }
                         }
                     }
                 }
@@ -10295,5 +10382,118 @@ mod tests {
                 drop_client(gpu, client);
             })
         });
+    }
+
+    fn make_test_event(
+        client: u32,
+        source: u32,
+        handle: u32,
+        gpu_id: u32,
+        notify_index: u32,
+    ) -> nv_rs_core::rmapi::event::Event {
+        nv_rs_core::rmapi::event::Event {
+            client,
+            handle,
+            class: nv_rs_core::rmapi::event::CLASS_OS_EVENT,
+            source,
+            notify_index,
+            record: 1,
+            callback_fn: 0,
+            callback_arg: 0,
+            nonstall: false,
+            gpu_id,
+        }
+    }
+
+    #[test]
+    fn bnotify_list_subdevice_broadcasts_across_clients_on_matching_gpu_only() {
+        use nv_rs_core::rmapi::gpu::Kind;
+
+        let idx = 33u32; // NV2080_NOTIFIERS_PSTATE_CHANGE
+        let rep = make_test_event(0xc1, 0x2080_0001, 0x79_0001, 0xb300, idx);
+        let key = GspPostedEventMatchKey {
+            gpu_id: 0xb300,
+            notify_list: true,
+            is_subdev_list: is_subdevice_bnotify_list(true, rep.handle, Some(Kind::Subdevice)),
+            pe_client: rep.client,
+            pe_event: rep.handle,
+            idx,
+            rep_client_source: Some((rep.client, rep.source)),
+        };
+
+        let same_client_sub = rep;
+        let other_client_sub = make_test_event(0xc2, 0x2080_0002, 0x79_0002, 0xb300, idx);
+        let other_gpu_sub = make_test_event(0xc2, 0x2080_0003, 0x79_0003, 0xb400, idx);
+        let same_gpu_channel = make_test_event(0xc2, 0xc56f_0001, 0x79_0004, 0xb300, idx);
+        let wrong_notifier = make_test_event(0xc2, 0x2080_0002, 0x79_0005, 0xb300, 0x70);
+
+        assert!(gsp_posted_event_matches(&key, &same_client_sub, Some(Kind::Subdevice)));
+        assert!(gsp_posted_event_matches(&key, &other_client_sub, Some(Kind::Subdevice)));
+        assert!(!gsp_posted_event_matches(&key, &other_gpu_sub, Some(Kind::Subdevice)));
+        assert!(!gsp_posted_event_matches(&key, &same_gpu_channel, Some(Kind::Channel)));
+        assert!(!gsp_posted_event_matches(&key, &wrong_notifier, Some(Kind::Subdevice)));
+    }
+
+    #[test]
+    fn bnotify_list_non_subdevice_scopes_to_representative_client_and_source() {
+        use nv_rs_core::rmapi::gpu::Kind;
+
+        let idx = 0x10u32;
+        let rep = make_test_event(0xc1, 0xc56f_0001, 0x79_0001, 0xb300, idx);
+        let key = GspPostedEventMatchKey {
+            gpu_id: 0xb300,
+            notify_list: true,
+            is_subdev_list: is_subdevice_bnotify_list(true, rep.handle, Some(Kind::Channel)),
+            pe_client: rep.client,
+            pe_event: rep.handle,
+            idx,
+            rep_client_source: Some((rep.client, rep.source)),
+        };
+
+        let sibling_on_same_source = make_test_event(0xc1, 0xc56f_0001, 0x79_0002, 0xb300, idx);
+        let same_client_other_source = make_test_event(0xc1, 0xc56f_0002, 0x79_0003, 0xb300, idx);
+        let other_client_same_source = make_test_event(0xc2, 0xc56f_0001, 0x79_0004, 0xb300, idx);
+
+        assert!(gsp_posted_event_matches(&key, &sibling_on_same_source, Some(Kind::Channel)));
+        assert!(!gsp_posted_event_matches(&key, &same_client_other_source, Some(Kind::Channel)));
+        assert!(!gsp_posted_event_matches(&key, &other_client_same_source, Some(Kind::Channel)));
+    }
+
+    #[test]
+    fn non_list_matches_exact_handle_or_idx_when_event_zero() {
+        use nv_rs_core::rmapi::gpu::Kind;
+
+        let target = make_test_event(0xc1, 0x2080_0001, 0x79_0001, 0xb300, 0x70);
+        let other_handle = make_test_event(0xc1, 0x2080_0001, 0x79_0002, 0xb300, 0x70);
+        let other_client = make_test_event(0xc2, 0x2080_0001, 0x79_0001, 0xb300, 0x70);
+
+        let exact_key = GspPostedEventMatchKey {
+            gpu_id: 0xb300,
+            notify_list: false,
+            is_subdev_list: false,
+            pe_client: 0xc1,
+            pe_event: 0x79_0001,
+            idx: 0x70,
+            rep_client_source: None,
+        };
+        assert!(gsp_posted_event_matches(&exact_key, &target, Some(Kind::Subdevice)));
+        assert!(!gsp_posted_event_matches(&exact_key, &other_handle, Some(Kind::Subdevice)));
+        assert!(!gsp_posted_event_matches(&exact_key, &other_client, Some(Kind::Subdevice)));
+
+        let idx_key = GspPostedEventMatchKey {
+            pe_event: 0,
+            ..exact_key
+        };
+        assert!(gsp_posted_event_matches(&idx_key, &target, Some(Kind::Subdevice)));
+        assert!(gsp_posted_event_matches(&idx_key, &other_handle, Some(Kind::Subdevice)));
+        assert!(!gsp_posted_event_matches(&idx_key, &other_client, Some(Kind::Subdevice)));
+    }
+
+    #[test]
+    fn without_event_data_flag_selects_dataless_vs_payload_delivery() {
+        assert!(!should_deliver_dataless(33));
+        assert!(should_deliver_dataless(
+            33 | nv_rs_core::rmapi::event::FLAG_WITHOUT_EVENT_DATA
+        ));
     }
 }
