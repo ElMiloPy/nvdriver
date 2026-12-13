@@ -157,6 +157,11 @@ const RADIX3_L2_PAGES: u64 = 512;
 const VBIOS_BYTES: usize = 0x10_0000;
 const RPC_TIMEOUT_MS: u64 = 10_000;
 const INIT_DONE_TIMEOUT_MS: u64 = 15_000;
+/// Heavy-secure falcon halt timeout (`kflcnWaitForHalt_HAL(..., GPU_TIMEOUT_DEFAULT, 0)`):
+/// stock Linux RM uses 4 s in graphics mode / 30 s in compute mode (`NV_GPU_DEFAULT_TIMEOUT_US_*`).
+/// Booter-load copies and hashes ~75 MiB of `gsp_*.bin` through SEC2; under translated VT-d
+/// (`iommu.passthrough=0`) on a cold PCIe Gen1 x8 link this exceeds 2 s (~2.4 s observed on GA104GLM).
+const HS_HALT_TIMEOUT_US: u64 = 10_000_000;
 
 // ---- GSP-RM 615.71.09 (module parameter `ga10x_gsp_rm=615`, AD10x, boot and unload only) ----
 /// A firmware name of the active driver profile (`nvidia/<release>/...`, stored NUL-terminated) as `request_fw_path`
@@ -940,7 +945,7 @@ impl Ga10xGsp {
         } else {
             self.fwr(b, 0x100, 2);
         }
-        let halted = poll_sleep(2_000_000, || self.frd(b, 0x100) & 0x10 != 0);
+        let halted = poll_sleep(HS_HALT_TIMEOUT_US, || self.frd(b, 0x100) & 0x10 != 0);
         let (m0, m1) = (self.frd(b, 0x040), self.frd(b, 0x044));
         self.note(
             HS_NAMES[usize::from(which.min(3))],
@@ -1139,7 +1144,7 @@ impl Ga10xGsp {
         }
         self.fwr(b, 0x104, u.boot_addr);
         self.fwr(b, 0x100, 2);
-        let halted = poll_sleep(2_000_000, || self.frd(b, 0x100) & 0x10 != 0);
+        let halted = poll_sleep(HS_HALT_TIMEOUT_US, || self.frd(b, 0x100) & 0x10 != 0);
         let (m0, m1) = (self.frd(b, 0x040), self.frd(b, 0x044));
         self.note(
             HS_NAMES[name],
