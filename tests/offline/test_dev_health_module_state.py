@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class HealthModuleState(unittest.TestCase):
-    def exercise(self, mode, state, smi_rc=0, nodes=("nvidiactl", "nvidia0"), dev_mode=None):
+    def exercise(self, mode, state, smi_rc=0, nodes=("nvidiactl", "nvidia0"), dev_mode=None, pci_nvidia_module=None):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             for directory in ("tools", "bin", "proc/sys/kernel", "sys/module", "dev"):
@@ -26,6 +26,11 @@ class HealthModuleState(unittest.TestCase):
                     (module / "initstate").mkdir()
                 else:
                     (module / "initstate").write_text(state + "\n")
+            if pci_nvidia_module is not None:
+                pci_drv = root / "sys/bus/pci/drivers/nvidia"
+                pci_drv.mkdir(parents=True)
+                if pci_nvidia_module:
+                    (pci_drv / "module").symlink_to(f"{root}/sys/module/{pci_nvidia_module}")
             source = (ROOT / "tools/dev_health.sh").read_text()
             source = re.sub(r"/(sys|proc)/", lambda m: f"{root}/{m[1]}/", source)
             source = source.replace("/dev/nvidia", f"{root}/dev/nvidia")
@@ -107,6 +112,15 @@ class HealthModuleState(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 self.assertIn("GSP-RM may be wedged", proc.stdout)
                 self.assertNotIn("device nodes are missing", proc.stdout)
+
+    def test_compat_pci_driver_name_is_not_mistaken_for_stock_nvidia(self):
+        for target, expected_rc, expected_probed in (("nvidia_rs", 0, True), ("nvidia", 1, False), ("", 1, False)):
+            with self.subTest(target=target):
+                proc, probed = self.exercise("post", "live", pci_nvidia_module=target)
+                self.assertEqual(proc.returncode, expected_rc, proc.stdout + proc.stderr)
+                self.assertEqual(probed, expected_probed)
+                if expected_rc != 0:
+                    self.assertIn("stock nvidia driver is registered", proc.stdout)
 
 
 if __name__ == "__main__":

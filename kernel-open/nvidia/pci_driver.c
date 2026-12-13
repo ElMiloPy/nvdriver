@@ -2139,6 +2139,11 @@ static const struct pci_device_id nv_rs_ids[] = {
       .class_mask = 0xff0000 },
     {0}
 };
+static bool compat_pci_driver_name;
+module_param(compat_pci_driver_name, bool, 0444);
+MODULE_PARM_DESC(compat_pci_driver_name,
+                 "Register PCI driver under \"nvidia\" for desktop tools (switcheroo-control), falling back to \"nvidia_rs\" on -EEXIST (default: 0)");
+
 /* No MODULE_DEVICE_TABLE: do not autoload/compete for devices by product list. */
 
 /* RM node init finishes before PCI registration. Unregistering the PCI driver
@@ -2371,6 +2376,10 @@ static struct pci_driver nv_rs_driver = {
     .driver.pm = &nv_rs_pm_ops,
 #endif
 };
+const char *nv_rs_pci_driver_name(void)
+{
+    return nv_rs_driver.name;
+}
 int nv_rs_pci_driver_register(void)
 {
     int error;
@@ -2390,7 +2399,18 @@ int nv_rs_pci_driver_register(void)
 #ifdef CONFIG_PM
     nv_rs_pm_allow_work();
 #endif
-    error = pci_register_driver(&nv_rs_driver);
+    if (compat_pci_driver_name) {
+        nv_rs_driver.name = "nvidia";
+        error = pci_register_driver(&nv_rs_driver);
+        if (error == -EEXIST) {
+            pr_warn("nvidia_rs: PCI driver \"nvidia\" already registered, falling back to \"nvidia_rs\"\n");
+            nv_rs_driver.name = "nvidia_rs";
+            error = pci_register_driver(&nv_rs_driver);
+        }
+    } else {
+        nv_rs_driver.name = "nvidia_rs";
+        error = pci_register_driver(&nv_rs_driver);
+    }
     if (error) {
         nv_rs_gsp_clk_override_exit();
         nv_rs_laptop_tgp_exit();

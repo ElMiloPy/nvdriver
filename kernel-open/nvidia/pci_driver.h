@@ -4,4 +4,5 @@
 int nv_rs_pci_driver_register(void);
 void nv_rs_pci_driver_unregister(void);
 void nv_rs_pci_notify_boot_ended(void);
+const char *nv_rs_pci_driver_name(void);
 #endif

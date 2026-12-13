@@ -146,6 +146,9 @@ MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
 # uvm_sysfs_compat option in MODPROBE_ARGS can override the default.
 if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$BIND_DEV_NODES" = "1" ] && [ "$UNLOAD_STOCK" = "1" ]; then
   MODPROBE_ARGS="uvm_sysfs_compat=1 $MODPROBE_ARGS"
+  if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
+    MODPROBE_ARGS="compat_pci_driver_name=1 $MODPROBE_ARGS"
+  fi
 fi
 nvdriver_parse_modprobe_args "$MODPROBE_ARGS"
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
@@ -361,12 +364,17 @@ echo "== unload =="
 sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
 nvdriver_stop_persistenced "$UNLOAD_STOCK"
 nvdriver_detach_install_nodes /dev "$BIND_DEV_NODES" "$UNLOAD_STOCK"
-if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
-  for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
+for drv in nvidia_rs nvidia; do
+  [ -d "/sys/bus/pci/drivers/$drv" ] || continue
+  if [ "$drv" = nvidia ]; then
+    drv_mod=$(readlink -f "/sys/bus/pci/drivers/$drv/module" 2>/dev/null || true)
+    [ "${drv_mod##*/}" = nvidia_rs ] || continue
+  fi
+  for dev in "/sys/bus/pci/drivers/$drv"/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
     [ -e "$dev" ] || continue
-    echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
+    echo "$(basename "$dev")" | sudo tee "/sys/bus/pci/drivers/$drv/unbind" >/dev/null 2>&1 || true
   done
-fi
+done
 if [ "$UNLOAD_STOCK" = "1" ]; then
   for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
     # Stock DRM/modeset modules can remain pinned by fbdev/DRM registration with no /dev/nvidia* holders (#178);
