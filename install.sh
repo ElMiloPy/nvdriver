@@ -142,6 +142,9 @@ MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
 # uvm_sysfs_compat option in MODPROBE_ARGS can override the default.
 if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$BIND_DEV_NODES" = "1" ] && [ "$UNLOAD_STOCK" = "1" ]; then
   MODPROBE_ARGS="uvm_sysfs_compat=1 $MODPROBE_ARGS"
+  if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
+    MODPROBE_ARGS="compat_pci_driver_name=1 $MODPROBE_ARGS"
+  fi
 fi
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}
@@ -345,12 +348,17 @@ sudo systemctl stop nvidia-persistenced 2>/dev/null || true
 for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
   if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
 done
-if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
-  for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
+for drv in nvidia_rs nvidia; do
+  [ -d "/sys/bus/pci/drivers/$drv" ] || continue
+  if [ "$drv" = nvidia ]; then
+    drv_mod=$(readlink -f "/sys/bus/pci/drivers/$drv/module" 2>/dev/null || true)
+    [ "${drv_mod##*/}" = nvidia_rs ] || continue
+  fi
+  for dev in "/sys/bus/pci/drivers/$drv"/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
     [ -e "$dev" ] || continue
-    echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
+    echo "$(basename "$dev")" | sudo tee "/sys/bus/pci/drivers/$drv/unbind" >/dev/null 2>&1 || true
   done
-fi
+done
 if [ "$UNLOAD_STOCK" = "1" ]; then
   for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
     # Stock DRM/modeset modules can remain pinned by fbdev/DRM registration with no /dev/nvidia* holders (#178);
@@ -628,9 +636,9 @@ KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="char/504:0"
 KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="char/195:254"
 KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666", SYMLINK+="char/195:%n"
 # Standalone DRM KMS/render nodes exposed by nvidia_rs_drm
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660"
-SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs|nvidia", MODE="0660"
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs|nvidia", MODE="0666"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs|nvidia", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
 EOF
   sudo udevadm control --reload-rules 2>/dev/null || true
 fi

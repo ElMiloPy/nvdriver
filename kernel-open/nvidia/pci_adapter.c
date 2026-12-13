@@ -30,6 +30,12 @@
 #endif
 #include "pci_adapter.h"
 #include "nv_rs_trace_emit.h"
+#if defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_EDU)
+#define nv_rs_expected_pci_driver_name() "nvidia_rs"
+#else
+#include "pci_driver.h"
+#define nv_rs_expected_pci_driver_name() nv_rs_pci_driver_name()
+#endif
 
 /* Linux resource index of GPU BAR `bar`: 0 is BAR0 (registers), 1 is BAR1 (the video memory
  * aperture), 2 is BAR3 (the instance memory window). A 64-bit BAR takes two resource slots, so the
@@ -1159,7 +1165,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     if (!out) return -EINVAL;
     *out = NULL;
     /* Refuse to steal hardware from another driver or open unclaimed BARs. */
-    if (!pdev || !pdev->driver || strcmp(pdev->driver->name, "nvidia_rs"))
+    if (!pdev || !pdev->driver ||
+        strcmp(pdev->driver->name, nv_rs_expected_pci_driver_name()))
         return -EPERM;
 #ifdef NV_RS_PCI_TEST_EDU
     /* Guest-test build only. Production never admits this emulated device. */

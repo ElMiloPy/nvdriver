@@ -1723,6 +1723,11 @@ static const struct pci_device_id nv_rs_ids[] = {
       .class_mask = 0xff0000 },
     {0}
 };
+static bool compat_pci_driver_name;
+module_param(compat_pci_driver_name, bool, 0444);
+MODULE_PARM_DESC(compat_pci_driver_name,
+                 "Register PCI driver under \"nvidia\" for desktop tools (switcheroo-control), falling back to \"nvidia_rs\" on -EEXIST (default: 0)");
+
 /* No MODULE_DEVICE_TABLE: do not autoload/compete for devices by product list. */
 /* `echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/release_retained`: resets an unbound GPU by FLR and then frees
  * the memory that failed teardowns kept from it, whose module pins make rmmod fail (stock divergence SD-49). Root
@@ -1795,6 +1800,10 @@ static struct pci_driver nv_rs_driver = {
     .driver.pm = &nv_rs_pm_ops,
 #endif
 };
+const char *nv_rs_pci_driver_name(void)
+{
+    return nv_rs_driver.name;
+}
 int nv_rs_pci_driver_register(void)
 {
     int error;
@@ -1811,7 +1820,18 @@ int nv_rs_pci_driver_register(void)
         return error;
     }
     nv_rs_acpi_power_init();
-    error = pci_register_driver(&nv_rs_driver);
+    if (compat_pci_driver_name) {
+        nv_rs_driver.name = "nvidia";
+        error = pci_register_driver(&nv_rs_driver);
+        if (error == -EEXIST) {
+            pr_warn("nvidia_rs: PCI driver \"nvidia\" already registered, falling back to \"nvidia_rs\"\n");
+            nv_rs_driver.name = "nvidia_rs";
+            error = pci_register_driver(&nv_rs_driver);
+        }
+    } else {
+        nv_rs_driver.name = "nvidia_rs";
+        error = pci_register_driver(&nv_rs_driver);
+    }
     if (error) {
         nv_rs_gsp_clk_override_exit();
         nv_rs_laptop_tgp_exit();

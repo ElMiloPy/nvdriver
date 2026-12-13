@@ -41,8 +41,10 @@ if [ -e /sys/module/nvidia_rs/initstate ]; then
     fi
 fi
 
-# /sys/module/nvidia is nvidia_rs's own marker module; stock shows up as a PCI driver.
-if [ -d /sys/bus/pci/drivers/nvidia ]; then
+# /sys/module/nvidia can be nvidia_rs's compat symlink; when compat_pci_driver_name=1 registers
+# PCI driver "nvidia", /sys/bus/pci/drivers/nvidia/module resolves to nvidia_rs.
+nvidia_drv_mod=$(readlink -f /sys/bus/pci/drivers/nvidia/module 2>/dev/null || true)
+if [ -d /sys/bus/pci/drivers/nvidia ] && [ "${nvidia_drv_mod##*/}" != nvidia_rs ]; then
     fail "stock nvidia driver is registered; do not mix it with nvidia_rs"
 fi
 
