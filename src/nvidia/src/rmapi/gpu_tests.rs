@@ -6539,6 +6539,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
 
     // All R620 resized controls match both 580 and 620 sizes cleanly.
     for &(cmd, r620_sz) in &[
+        (0x0000_013bu32, 896u32),
         (0x0073_010cu32, 20u32),
         (0x0073_0282, 2_608),
         (0x0073_1158, 16),

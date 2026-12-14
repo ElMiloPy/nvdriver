@@ -15,5 +15,7 @@ void nv_rs_acpi_power_unregister(struct pci_dev *pdev);
 void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci);
 void nv_rs_acpi_invalidate_gpu(u32 gpu_id);
 void nv_rs_acpi_request_dnotifier(struct nv_rs_pci *pci);
+u32 nv_rs_acpi_nvpcf_dsm(u32 rev, u32 subfunc, const u8 *in_data, u16 in_len,
+                         u8 *out_data, u16 *out_len);
 
 #endif

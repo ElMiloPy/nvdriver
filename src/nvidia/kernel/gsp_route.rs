@@ -9038,6 +9038,46 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
     status(r)
 }
 
+#[inline]
+const fn subdevice_event_matches(
+    e: &nv_rs_core::rmapi::event::Event,
+    gpu_id: u32,
+    target: u32,
+) -> bool {
+    e.callback_fn == 0
+        && (gpu_id == u32::MAX || e.gpu_id == gpu_id)
+        && (e.notify_index & 0xffff) == target
+}
+
+/// Dispatches an OS-originated subdevice event (e.g. `\_SB.NPCF` ACPI notify `0xC0` ->
+/// `NV2080_NOTIFIERS_NVPCF_EVENTS` = `177`, or ACPI `_PSR` AC/DC -> `NV2080_NOTIFIERS_POWER_EVENT` = `118`)
+/// to every matching registered OS event handle with full `NvUnixEvent` payload.
+#[inline(never)]
+pub(crate) fn post_subdevice_event(
+    node: &mut Node,
+    gpu_id: u32,
+    notify_index: u32,
+    info32: u32,
+    info16: u16,
+) {
+    let events = &node.classes.events;
+    let target = notify_index & 0xffff;
+    for e in events.events.iter().flatten() {
+        if !subdevice_event_matches(e, gpu_id, target) {
+            continue;
+        }
+        if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
+            unsafe {
+                if should_deliver_dataless(e.notify_index) {
+                    nv_rs_rmapi_file_post(os.file);
+                } else {
+                    nv_rs_rmapi_file_post_event(os.file, e.handle, target, info32, info16);
+                }
+            }
+        }
+    }
+}
+
 /// `gpuCreateRusdMemory_IMPL` for a GA10x GPU just booted: the RM API node's buffer for the GPU (made at the first
 /// boot, kept across GSP-RM restarts), handed to GSP-RM (`gpuRusdInitPhysical_KERNEL`, 0x2080_0afe with the page's
 /// DMA address, `memdescGetPhysAddr(AT_GPU)`), then the initial poll request. Failures are logged and leave the GPU
@@ -10522,5 +10562,29 @@ mod tests {
         assert!(should_deliver_dataless(
             33 | nv_rs_core::rmapi::event::FLAG_WITHOUT_EVENT_DATA
         ));
+    }
+
+    #[test]
+    fn subdevice_event_matches_filters_gpu_id_notifier_and_callback() {
+        const NVPCF_NOTIFY: u32 = 177;
+        let os_ev = make_test_event(0xc1, 0x2080_0001, 0x79_0001, 0xb300, NVPCF_NOTIFY);
+        let other_gpu = make_test_event(0xc2, 0x2080_0002, 0x79_0002, 0xb400, NVPCF_NOTIFY);
+        let flagged = make_test_event(
+            0xc3,
+            0x2080_0003,
+            0x79_0003,
+            0xb300,
+            NVPCF_NOTIFY | nv_rs_core::rmapi::event::FLAG_WITHOUT_EVENT_DATA,
+        );
+        let mut kernel_cb = os_ev;
+        kernel_cb.callback_fn = 0x1000;
+
+        assert!(subdevice_event_matches(&os_ev, 0xb300, NVPCF_NOTIFY));
+        assert!(subdevice_event_matches(&os_ev, u32::MAX, NVPCF_NOTIFY));
+        assert!(!subdevice_event_matches(&other_gpu, 0xb300, NVPCF_NOTIFY));
+        assert!(subdevice_event_matches(&other_gpu, u32::MAX, NVPCF_NOTIFY));
+        assert!(subdevice_event_matches(&flagged, 0xb300, NVPCF_NOTIFY));
+        assert!(!subdevice_event_matches(&os_ev, 0xb300, 118));
+        assert!(!subdevice_event_matches(&kernel_cb, 0xb300, NVPCF_NOTIFY));
     }
 }

@@ -10248,6 +10248,29 @@ void nv_rs_rmapi_file_post_event(u64 owner, u32 h_object, u32 notify_index,
         wake_up_interruptible(&context->wait);
 }
 
+#ifndef NV_RS_PCI_TEST_EDU
+void nv_rs_rmapi_post_subdevice_event(u32 gpu_id, u32 notify_index,
+                                      u32 info32, u16 info16)
+{
+    extern void nv_rs_post_subdevice_event(void *node, u32 gpu_id, u32 notify_index,
+                                           u32 info32, u16 info16);
+
+    mutex_lock(&nv_rs_rmapi_lock);
+    if (nv_rs_rmapi_state)
+        nv_rs_post_subdevice_event(nv_rs_rmapi_state, gpu_id, notify_index, info32, info16);
+    mutex_unlock(&nv_rs_rmapi_lock);
+}
+#else
+void nv_rs_rmapi_post_subdevice_event(u32 gpu_id, u32 notify_index,
+                                      u32 info32, u16 info16)
+{
+    (void)gpu_id;
+    (void)notify_index;
+    (void)info32;
+    (void)info16;
+}
+#endif
+
 /* The engines' non-stall interrupts of `gpu` whose event slots are in `mask` happened (ga10x_events.rs, from an IRQ
  * thread): the OS-event files registered for them are posted (nv_rs_gpu_events). The lock is only tried: -EBUSY while
  * the node is busy (the caller tries again; it never waits, so stopping it under the lock cannot deadlock); otherwise

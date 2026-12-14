@@ -1059,6 +1059,56 @@ unsafe extern "C" {
     fn nv_rs_current_has_desktop_cap() -> bool;
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_capable_nice() -> bool;
+    fn nv_rs_acpi_nvpcf_dsm(
+        rev: u32,
+        subfunc: u32,
+        in_data: *const u8,
+        in_len: u16,
+        out_data: *mut u8,
+        out_len: *mut u16,
+    ) -> u32;
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+static mut NVPCF_WORK_IN: [u8; 256] = [0u8; 256];
+#[cfg(not(nv_rs_edu_guest))]
+static mut NVPCF_WORK_OUT: [u8; 256] = [0u8; 256];
+
+#[cfg(not(nv_rs_edu_guest))]
+struct KernelNvpcfAcpi;
+
+#[cfg(not(nv_rs_edu_guest))]
+impl nv_rs_core::rmapi::nvpcf::NvpcfAcpi for KernelNvpcfAcpi {
+    #[inline(never)]
+    fn work_bufs(&mut self) -> (&mut [u8; 256], &mut [u8; 256]) {
+        // SAFETY: serialized by `nv_rs_rmapi_lock` inside `nv_rs_rmapi_execute`.
+        unsafe {
+            (
+                &mut *ptr::addr_of_mut!(NVPCF_WORK_IN),
+                &mut *ptr::addr_of_mut!(NVPCF_WORK_OUT),
+            )
+        }
+    }
+
+    #[inline(never)]
+    fn dsm(&mut self, rev: u32, subfunc: u32, in_len: usize, out_max: usize) -> Result<usize, u32> {
+        let mut out_len = out_max.min(256) as u16;
+        let st = unsafe {
+            nv_rs_acpi_nvpcf_dsm(
+                rev,
+                subfunc,
+                (*ptr::addr_of!(NVPCF_WORK_IN)).as_ptr(),
+                in_len.min(256) as u16,
+                (*ptr::addr_of_mut!(NVPCF_WORK_OUT)).as_mut_ptr(),
+                &mut out_len,
+            )
+        };
+        if st == 0 {
+            Ok(out_len as usize)
+        } else {
+            Err(st)
+        }
+    }
 }
 
 /// Records a newly allocated `0xa06c` TSG in `gpu_nice` using the caller's active `Node` borrow
@@ -6536,11 +6586,34 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             if escape == 0x2a
                 && top.len() >= 32
                 && (&*node).server.client_owned_by(
-                    u32::from_le_bytes([top[0], top[1], top[2], top[3]]),
+                    nv_rs_core::le::idx::u32(top, 0),
                     &caller,
                 )
             {
-                let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+                let h_client = nv_rs_core::le::idx::u32(top, 0);
+                let h_object = nv_rs_core::le::idx::u32(top, 4);
+                let cmd = nv_rs_core::le::idx::u32(top, 8);
+                if cmd == nv_rs_core::rmapi::nvpcf::CMD_NVPCF_GET_POWER_MODE_INFO
+                    && h_client == h_object
+                    && (&*node).server.client_owned_by(h_client, &caller)
+                    && matches!(
+                        params_slice.len(),
+                        nv_rs_core::rmapi::nvpcf::SIZE_580_NVPCF
+                            | nv_rs_core::rmapi::nvpcf::SIZE_620_NVPCF
+                    )
+                {
+                    let gpu_id = nv_rs_core::le::idx::u32(params_slice, 4);
+                    let st = if (&*node).gpus.instance_of(gpu_id).is_some() {
+                        nv_rs_core::rmapi::nvpcf::handle_nvpcf_get_power_mode_info(
+                            &mut KernelNvpcfAcpi,
+                            params_slice,
+                        )
+                    } else {
+                        nv_rs_core::rmapi::status::INVALID_REQUEST
+                    };
+                    nv_rs_core::le::idx::put_u32_opaque(top, 28, st.0);
+                    return 0;
+                }
                 if cmd != 0x2080_1702 {
                     if let Some(target_gpu) =
                         (&*node).escape_target_gpu_id(escape, top, params_slice)

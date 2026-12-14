@@ -311,6 +311,7 @@ pub const fn is_null_command(cmd: u32) -> bool {
 /// the 580.178.04 export table (`captures/golden/controls.tsv`, `ctrl2080{gpu,fb,nvlink}.h`).
 pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     match cmd {
+        0x0000_013b => Some(896),
         0x0073_010c => Some(20),
         0x0073_0282 => Some(2_608),
         0x0073_1158 => Some(16),
