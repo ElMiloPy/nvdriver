@@ -18,7 +18,11 @@
 
 #include "nv_modeset_abi.h"
 
+#if NV_RS_MODESET_BRIDGE_ABI >= 620
+extern u32 nv_rs_modeset_get_rm_ops_r620(void *rm_ops);
+#else
 extern u32 nv_rs_modeset_get_rm_ops(void *rm_ops);
+#endif
 extern int nv_rs_modeset_alloc_stack(void **sp);
 extern void nv_rs_modeset_free_stack(void *sp);
 extern u32 nv_rs_modeset_enumerate_gpus(void *gpu_info);
@@ -195,12 +199,41 @@ static void bridge_free_stack(nvidia_modeset_stack_ptr sp)
 static NvU32 bridge_enumerate_gpus(nv_gpu_info_t *gpu_info)
 {
 	NvU32 count = nv_rs_modeset_enumerate_gpus((void *)gpu_info);
+#if NV_RS_MODESET_BRIDGE_ABI >= 620
+	NvU32 i;
+
+	if (gpu_info) {
+		for (i = 0; i < count && i < NV_MAX_GPUS; i++)
+			gpu_info[i].is_soc_disp = 0;
+	}
+#endif
 
 	if (debug_trace)
 		pr_info("nvidia_rs_modeset_bridge: enumerate_gpus -> %u\n", count);
 	return count;
 }
 
+#if NV_RS_MODESET_BRIDGE_ABI >= 620
+static int bridge_open_gpu(NvU32 gpu_id, nvidia_modeset_stack_ptr sp,
+			   NvBool reset_aware)
+{
+	int rc = nv_rs_modeset_open_gpu(gpu_id, (void *)sp);
+
+	if (debug_trace)
+		pr_info("nvidia_rs_modeset_bridge: open_gpu(0x%x, reset_aware=%u) -> %d\n",
+			gpu_id, reset_aware, rc);
+	return rc;
+}
+
+static void bridge_close_gpu(NvU32 gpu_id, nvidia_modeset_stack_ptr sp,
+			     NvBool reset_aware)
+{
+	if (debug_trace)
+		pr_info("nvidia_rs_modeset_bridge: close_gpu(0x%x, reset_aware=%u)\n",
+			gpu_id, reset_aware);
+	nv_rs_modeset_close_gpu(gpu_id, (void *)sp);
+}
+#else
 static int bridge_open_gpu(NvU32 gpu_id, nvidia_modeset_stack_ptr sp)
 {
 	int rc = nv_rs_modeset_open_gpu(gpu_id, (void *)sp);
@@ -216,6 +249,7 @@ static void bridge_close_gpu(NvU32 gpu_id, nvidia_modeset_stack_ptr sp)
 		pr_info("nvidia_rs_modeset_bridge: close_gpu(0x%x)\n", gpu_id);
 	nv_rs_modeset_close_gpu(gpu_id, (void *)sp);
 }
+#endif
 
 static void bridge_op(nvidia_modeset_stack_ptr sp, void *ops_cmd)
 {
@@ -288,7 +322,11 @@ static int bridge_set_callbacks(const nvidia_modeset_callbacks_t *cb)
 
 NV_STATUS nvidia_get_rm_ops(nvidia_modeset_rm_ops_t *rm_ops)
 {
+#if NV_RS_MODESET_BRIDGE_ABI >= 620
+	NV_STATUS status = nv_rs_modeset_get_rm_ops_r620((void *)rm_ops);
+#else
 	NV_STATUS status = nv_rs_modeset_get_rm_ops((void *)rm_ops);
+#endif
 
 	if (status == 0 && rm_ops) {
 		rm_ops->alloc_stack = bridge_alloc_stack;
@@ -307,7 +345,11 @@ EXPORT_SYMBOL(nvidia_get_rm_ops);
 
 static int __init nv_rs_modeset_bridge_init(void)
 {
+#if NV_RS_MODESET_BRIDGE_ABI >= 620
+	pr_info("nvidia_rs_modeset_bridge: loaded (620.x RM<->Modeset bridge)\n");
+#else
 	pr_info("nvidia_rs_modeset_bridge: loaded (580.178.04 RM<->Modeset bridge)\n");
+#endif
 	return 0;
 }
 
@@ -320,5 +362,9 @@ module_init(nv_rs_modeset_bridge_init);
 module_exit(nv_rs_modeset_bridge_exit);
 
 MODULE_LICENSE("Dual MIT/GPL");
+#if NV_RS_MODESET_BRIDGE_ABI >= 620
+MODULE_VERSION("620.70.10");
+#else
 MODULE_VERSION("580.178.04");
+#endif
 MODULE_DESCRIPTION("Clean-room Rust nvidia_rs RM<->Modeset symbol bridge for stock nvidia-modeset.ko");

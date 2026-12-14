@@ -2,5 +2,8 @@
 # Kept separate from nvidia_rs.ko so nvidia_rs.ko can load side-by-side with
 # stock nvidia.ko during Dual-GPU Parity runs without colliding on the global
 # EXPORT_SYMBOL(nvidia_get_rm_ops) namespace.
+MODESET_BRIDGE_ABI ?= 580
+ccflags-y += -DNV_RS_MODESET_BRIDGE_ABI=$(MODESET_BRIDGE_ABI)
+
 obj-m += nvidia_rs_modeset_bridge.o
 nvidia_rs_modeset_bridge-y := modeset_bridge.o

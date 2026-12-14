@@ -6101,6 +6101,28 @@ pub(crate) unsafe fn modeset_vram_bar1_info(
     }
 }
 
+/// Records the negotiated version string (e.g. `"620.70.10"`) for the internal
+/// `KERNEL_MODESET_OWNER` client in `ControlNode` under `nv_rs_rmapi_lock`, and updates
+/// `auto` driver version tracking (`driver_version=auto`, `strict_version_check=0`).
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` (acquired after `nv_rs_rmapi_lock`).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn set_modeset_negotiated_version(version: &[u8]) {
+    unsafe {
+        let node = RMAPI_NODE_PTR;
+        if valid(node) {
+            let _ = (&mut *node).set_negotiated_version(
+                nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER,
+                version,
+            );
+        }
+        let _ver_guard = VersionLockGuard::acquire();
+        nv_rs_core::rmapi::client::adopt_auto_driver_version(version);
+    }
+}
+
 /// Reserves a revocable contiguous dynamic BAR1 aperture window for `[vram_offset, vram_offset + size)`
 /// on a dynamic-BAR1 GPU (e.g. 256 MiB BAR1 Quadro GV100) for `nvidia_rs_modeset.ko` / `nvidia_rs_drm.ko`.
 /// Returns `0` with `(*out_bar1_phys, *out_cookie)` on success, `-95` (`-EOPNOTSUPP`) when dynamic

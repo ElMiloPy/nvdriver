@@ -719,6 +719,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .is_some_and(|facts| facts.uses_gsp_rm())
     }
 
+    /// Records `version` for `owner` (used by in-kernel modeset handshakes where no userspace
+    /// `NV_ESC_CHECK_VERSION_STR` ioctl occurs for `KERNEL_MODESET_OWNER`).
+    pub fn set_negotiated_version(&mut self, owner: u64, version: &[u8]) -> bool {
+        Self::set_negotiated_version_in(&mut self.negotiated_versions, owner, 0, version)
+    }
+
     /// Returns `true` when `owner` negotiated an R620 (`620.*`) client or modeset version.
     pub fn is_r620_owner(&self, owner: u64) -> bool {
         self.negotiated_versions
@@ -9184,6 +9190,7 @@ mod version_negotiation_tests {
         let kernel_caller = Caller {
             owner: kernel_owner,
             pid: 0,
+            euid: 0,
             admin: true,
             gpu_access: u32::MAX,
             pinned: false,
@@ -9191,6 +9198,7 @@ mod version_negotiation_tests {
         let user_caller = Caller {
             owner: user_owner,
             pid: 123,
+            euid: 1000,
             admin: false,
             gpu_access: u32::MAX,
             pinned: false,
