@@ -312,6 +312,8 @@ pub const fn is_null_command(cmd: u32) -> bool {
 pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     match cmd {
         0x0073_010c => Some(20),
+        0x0073_0282 => Some(2_608),
+        0x0073_1158 => Some(16),
         0x0073_1369 => Some(64),
         0x2080_0102 => Some(588),
         0x2080_0110 => Some(68),
@@ -324,11 +326,26 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x2080_3083 => Some(40),
         0x2080_852e => Some(1_432),
         0x2080_852f => Some(844),
+        0x2080_853a => Some(17_392),
+        0x2080_853b => Some(76_540),
         0x2080_a612 => Some(54_352),
+        0x2080_a613 => Some(79_936),
         0x2080_a618 => Some(20_512),
+        0x2080_a61a => Some(13_876),
+        0x2080_a630 => Some(2_340),
+        0x2080_a631 => Some(804),
+        0x2080_e633 => Some(808),
+        0x2080_e634 => Some(808),
         0x2081_0108 => Some(1_376),
         _ => None,
     }
+}
+
+/// Controls marked `RMCTRL_PRIVILEGED` (`0x4`) in 580.178.04 that 620.70.10 relaxed to
+/// `RMCTRL_NON_PRIVILEGED` (`0x8`, `g_subdevice_nvoc.c`) and are called by unprivileged
+/// 620.x `libcuda.so.1` during `cuInit()`.
+pub const fn r620_unprivileged_control(cmd: u32) -> bool {
+    matches!(cmd, 0x2080_2a0c)
 }
 
 /// R595 (595.112.07) resized RM controls that `r620_translate` maps onto the 580.178.04 layout:

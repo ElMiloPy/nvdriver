@@ -1351,7 +1351,10 @@ fn validate(
         return Err(ST_NOT_SUPPORTED);
     }
     let admin = unsafe { nv_rs_os_capable_admin() };
-    if m.flags & RMCTRL_PRIVILEGED != 0 && !admin {
+    if m.flags & RMCTRL_PRIVILEGED != 0
+        && !admin
+        && !nv_rs_core::rmapi::server::r620_unprivileged_control(cmd)
+    {
         return Err(ST_INSUFFICIENT_PERMISSIONS);
     }
     // Stock RM runs with the resource server's access rights on (`serverConstruct`: bRsAccessEnabled), so the
@@ -2414,9 +2417,14 @@ pub(crate) fn pre(
             wr(top, 28, ST_NOT_SUPPORTED);
             return Some(0);
         }
-        if let Some(target_len) =
-            nv_rs_core::rmapi::r620_translate::target_580_size(cmd, params.len())
-        {
+        let r620_target =
+            nv_rs_core::rmapi::r620_translate::target_580_size(cmd, params.len()).or_else(|| {
+                (cmd == nv_rs_core::rmapi::r620_translate::CMD_DISP_IS_MODE_POSSIBLE
+                    && params.len() == nv_rs_core::rmapi::r620_translate::SIZE_IMP
+                    && node.is_r620_owner(owner))
+                .then_some(nv_rs_core::rmapi::r620_translate::SIZE_IMP)
+            });
+        if let Some(target_len) = r620_target {
             return forward_r620_resized_gsp(g, client, object, cmd, target_len, top, params);
         }
     }
@@ -2678,21 +2686,29 @@ fn forward_r620_resized_gsp(
         target_len as u32,
         err(r.map(|(st, _)| st).map_err(|(e, _)| e)),
     );
-    let st = match fw::route_control_reply(r) {
-        Some(Ok(v580)) => match r620::decode_single_reply(cmd, v580, params) {
-            Ok(()) => 0,
-            Err(st) => st,
-        },
-        Some(Err(st)) => st,
-        None => {
-            // Only fall back to native handlers that explicitly understand R620 buffer layouts.
-            if matches!(
-                cmd,
-                r620::CMD_GPU_GET_NAME_STRING | r620::CMD_GR_GET_GLOBAL_SM_ORDER
-            ) {
-                return None;
+    let st = if matches!(r, Ok((0, None)))
+        && matches!(
+            cmd,
+            r620::CMD_PMGR_PWR_POLICY_LIMIT_SET_E633 | r620::CMD_PMGR_PWR_POLICY_LIMIT_SET_E634
+        ) {
+        0
+    } else {
+        match fw::route_control_reply(r) {
+            Some(Ok(v580)) => match r620::decode_single_reply(cmd, v580, params) {
+                Ok(()) => 0,
+                Err(st) => st,
+            },
+            Some(Err(st)) => st,
+            None => {
+                // Only fall back to native handlers that explicitly understand R620 buffer layouts.
+                if matches!(
+                    cmd,
+                    r620::CMD_GPU_GET_NAME_STRING | r620::CMD_GR_GET_GLOBAL_SM_ORDER
+                ) {
+                    return None;
+                }
+                ST_NOT_SUPPORTED
             }
-            ST_NOT_SUPPORTED
         }
     };
     wr(top, 28, st);
