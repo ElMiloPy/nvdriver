@@ -9697,16 +9697,22 @@ fn wave8_wpr_info_three_tier_vram_pascal_uvm_and_ptop_discovery() {
 fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
     use crate::gpu::gsp_boot::GspFirmwareChipFamily;
     use crate::gpu::gsp_ucode::{booter_firmware_names, bootloader_firmware_name};
-    use crate::rmapi::server::{control_info, control_size_matches, r620_resized_control};
+    use crate::rmapi::server::{
+        control_info, control_size_matches, r615_unprivileged_control, r620_resized_control,
+    };
 
     // All 3 previously missing controls are now handled cleanly (0x101 via converter, 0x3d0f & 0x20801802 in control_info).
     assert!(control_size_matches(0x0000_0101, 40));
+    assert!(r615_unprivileged_control(0x2080_2a0c));
+    assert!(!r615_unprivileged_control(0x2080_2a0a));
     assert_eq!(control_info(0x0000_3d0f).unwrap().param_size, 4);
     assert_eq!(control_info(0x2080_1802).unwrap().param_size, 16);
 
     // All R620 resized controls match both 580 and 620 sizes cleanly.
     for &(cmd, r620_sz) in &[
         (0x0073_010cu32, 20u32),
+        (0x0073_0282, 2_608),
+        (0x0073_1158, 16),
         (0x0073_1369, 64),
         (0x2080_0102, 588),
         (0x2080_0110, 68),
@@ -9717,8 +9723,17 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         (0x2080_3002, 27_704),
         (0x2080_3083, 40),
         (0x2080_852e, 1_432),
+        (0x2080_852f, 844),
+        (0x2080_853a, 17_392),
+        (0x2080_853b, 76_540),
         (0x2080_a612, 54_352),
+        (0x2080_a613, 79_936),
         (0x2080_a618, 20_512),
+        (0x2080_a61a, 13_876),
+        (0x2080_a630, 2_340),
+        (0x2080_a631, 804),
+        (0x2080_e633, 808),
+        (0x2080_e634, 808),
         (0x2081_0108, 1_376),
     ] {
         assert_eq!(r620_resized_control(cmd), Some(r620_sz));

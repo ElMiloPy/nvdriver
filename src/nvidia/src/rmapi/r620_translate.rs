@@ -32,7 +32,10 @@ use crate::le::idx::{self, u32 as rd32};
 use crate::rmapi::status;
 
 pub const CMD_DISP_SYSTEM_GET_ACTIVE: u32 = 0x0073_010c;
+pub const CMD_DISP_SPECIFIC_HDCP_CTRL: u32 = 0x0073_0282;
+pub const CMD_DISP_DFP_INIT_MUX_DATA: u32 = 0x0073_1158;
 pub const CMD_DISP_DP_GET_CAPS: u32 = 0x0073_1369;
+pub const CMD_DISP_IS_MODE_POSSIBLE: u32 = 0xc372_0101;
 pub const CMD_GPU_GET_INFO_V2: u32 = 0x2080_0102;
 pub const CMD_GPU_GET_NAME_STRING: u32 = 0x2080_0110;
 pub const CMD_GPU_QUERY_ECC_STATUS: u32 = 0x2080_012f;
@@ -45,11 +48,40 @@ pub const CMD_NVLINK_GET_PLATFORM_INFO: u32 = 0x2080_3083;
 pub const CMD_FAN_COOLER_GET_INFO: u32 = 0x2080_852e;
 pub const CMD_FAN_COOLER_GET_STATUS: u32 = 0x2080_852f;
 pub const CMD_FAN_COOLER_GET_CONTROL: u32 = 0x2080_8530;
+pub const CMD_THERM_CHANNEL_GET_INFO: u32 = 0x2080_853a;
+pub const CMD_THERM_CHANNEL_GET_STATUS: u32 = 0x2080_853b;
 pub const CMD_PMGR_PWR_POLICY_GET_INFO: u32 = 0x2080_a618;
+pub const CMD_PMGR_PWR_POLICY_GET_CONTROL: u32 = 0x2080_a61a;
+pub const CMD_PMGR_PWR_POLICY_LIMIT_INFO_A630: u32 = 0x2080_a630;
+pub const CMD_PMGR_PWR_POLICY_LIMIT_GET_A631: u32 = 0x2080_a631;
+pub const CMD_PMGR_PWR_POLICY_LIMIT_SET_E633: u32 = 0x2080_e633;
+pub const CMD_PMGR_PWR_POLICY_LIMIT_SET_E634: u32 = 0x2080_e634;
 pub const CMD_BINARY_API_108: u32 = 0x2081_0108;
 
 pub const SIZE_580_DISP_GET_ACTIVE: usize = 16;
 pub const SIZE_620_DISP_GET_ACTIVE: usize = 20;
+
+pub const SIZE_580_HDCP_CTRL: usize = 2_600;
+pub const SIZE_620_HDCP_CTRL: usize = 2_608;
+const HDCP_CTRL_COMMON_BYTES: usize = 2_599;
+
+pub const SIZE_580_DFP_INIT_MUX_DATA: usize = 12;
+pub const SIZE_620_DFP_INIT_MUX_DATA: usize = 16;
+
+// `NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS` (`0xc372_0101`): 2,048 B in both R580 and R620.
+// R620 inserted `NvBool bBiCubicScalingAllowed` at `+0x44` inside each 92-byte
+// `NVC372_CTRL_IMP_HEAD`, shifting `minFrameIdle..=dscTargetBppX16` (10 B) from
+// `+0x44..+0x4e` (R580) to `+0x46..+0x50` (R620) before `possibleDscSliceCountMask` (`+0x50`).
+pub const SIZE_IMP: usize = 2_048;
+const IMP_HEADS_OFFSET: usize = 8;
+const IMP_HEAD_COUNT: usize = 8;
+const IMP_HEAD_STRIDE: usize = 92;
+const IMP_HEAD_PREFIX: usize = 0x44;
+const IMP_HEAD_SHIFTED_580: usize = 0x44;
+const IMP_HEAD_SHIFTED_620: usize = 0x46;
+const IMP_HEAD_SHIFTED_LEN: usize = 10;
+const IMP_HEAD_TAIL: usize = 0x50;
+const IMP_WINDOWS_OFFSET: usize = 744;
 
 /// `NV0073_CTRL_CMD_DP_GET_CAPS_PARAMS` (`ctrl0073dp.h:1725-1745`):
 /// 580 is 60 B (`+0x00..+0x1f` common prefix, `+0x1f` `bIsDpTunnelingHwBugWarEnabled`,
@@ -224,6 +256,20 @@ pub const SIZE_595_FAN_COOLER_CONTROL: usize = 980;
 const FAN_COOLER_CONTROL_ENTRY_580: usize = 56;
 const FAN_COOLER_CONTROL_ENTRY_595: usize = 60;
 
+pub const SIZE_580_THERM_CHANNEL_INFO: usize = 1_456;
+pub const SIZE_620_THERM_CHANNEL_INFO: usize = 17_392;
+const THERM_CH_SLOTS_580: usize = 32;
+const THERM_CH_INFO_OFFSET_580: usize = 0x30;
+const THERM_CH_INFO_OFFSET_620: usize = 0x34;
+const THERM_CH_INFO_STRIDE_580: usize = 0x2c;
+const THERM_CH_INFO_STRIDE_620: usize = 0x44;
+
+pub const SIZE_580_THERM_CHANNEL_STATUS: usize = 1_832;
+pub const SIZE_620_THERM_CHANNEL_STATUS: usize = 76_540;
+const THERM_CH_STATUS_OFFSET: usize = 0x28;
+const THERM_CH_STATUS_STRIDE_580: usize = 0x38;
+const THERM_CH_STATUS_STRIDE_620: usize = 0x12c;
+
 pub const SIZE_580_PMGR_PWR_POLICY_INFO: usize = 8_620;
 pub const SIZE_620_PMGR_PWR_POLICY_INFO: usize = 20_512;
 /// 610.43.03 `NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO_PARAMS` (accepted next to 580/620).
@@ -382,6 +428,35 @@ fn widen_records(v580: &[u8], out: &mut [u8], from: Records, to: Records, known:
         i += 1;
     }
 }
+
+pub const SIZE_580_PWR_POLICY_CONTROL: usize = 4_432;
+pub const SIZE_620_PWR_POLICY_CONTROL: usize = 13_876;
+const PWR_POL_CTL_SLOTS_580: usize = 32;
+const PWR_POL_CTL_OFFSET: usize = 0x14;
+const PWR_POL_CTL_STRIDE_580: usize = 0x7c;
+const PWR_POL_CTL_STRIDE_620: usize = 0xc4;
+const PWR_POL_CTL_REL_MASK_580: usize = 0x0f94;
+const PWR_POL_CTL_RELS_OFFSET_580: usize = 0x0f98;
+const PWR_POL_CTL_REL_MASK_620: usize = 0x3114;
+const PWR_POL_CTL_RELS_OFFSET_620: usize = 0x3118;
+const PWR_POL_CTL_RELS_BYTES_580: usize = 0x180;
+const PWR_POL_CTL_EXT_MASK_620: usize = 0x35d0;
+const PWR_POL_CTL_EXT_REL_MASK_620: usize = 0x35f0;
+
+// `0x2080_a630` (36 B/slot), `0x2080_a631`, `0x2080_e633`, `0x2080_e634` (12 B/slot):
+// R580 BOARDOBJGRP_E32 starts entries at `+0x08` (32 slots); R620 BOARDOBJGRP_E64 starts at
+// `+0x24` (`a630`/`a631`) or `+0x28` (`e633`/`e634`) for 64 slots.
+pub const SIZE_580_PWR_POLICY_LIMIT_INFO_A630: usize = 1_160;
+pub const SIZE_620_PWR_POLICY_LIMIT_INFO_A630: usize = 2_340;
+pub const SIZE_580_PWR_POLICY_LIMIT_392: usize = 392;
+pub const SIZE_620_PWR_POLICY_LIMIT_GET_A631: usize = 804;
+pub const SIZE_620_PWR_POLICY_LIMIT_SET_E63X: usize = 808;
+const PWR_POL_LIM_SLOTS_580: usize = 32;
+const PWR_POL_LIM_ENTRIES_580: usize = 0x08;
+const PWR_POL_LIM_ENTRIES_620_24: usize = 0x24;
+const PWR_POL_LIM_ENTRIES_620_28: usize = 0x28;
+const PWR_POL_LIM_INFO_BYTES_580: usize = PWR_POL_LIM_SLOTS_580 * 36;
+const PWR_POL_LIM_CTL_BYTES_580: usize = PWR_POL_LIM_SLOTS_580 * 12;
 
 /// `NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS`: 56 B in 580, 320 B in 615/620/621.
 pub const SIZE_580_GPU_FABRIC_PROBE_INFO: usize = 56;
@@ -581,6 +656,10 @@ pub const SIZE_580_GR_INFO_V2: usize = 488;
 pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
     match (cmd, params_len) {
         (CMD_DISP_SYSTEM_GET_ACTIVE, SIZE_620_DISP_GET_ACTIVE) => Some(SIZE_580_DISP_GET_ACTIVE),
+        (CMD_DISP_SPECIFIC_HDCP_CTRL, SIZE_620_HDCP_CTRL) => Some(SIZE_580_HDCP_CTRL),
+        (CMD_DISP_DFP_INIT_MUX_DATA, SIZE_620_DFP_INIT_MUX_DATA) => {
+            Some(SIZE_580_DFP_INIT_MUX_DATA)
+        }
         (CMD_DISP_DP_GET_CAPS, SIZE_620_DISP_DP_GET_CAPS) => Some(SIZE_580_DISP_DP_GET_CAPS),
         (CMD_GPU_GET_INFO_V2, SIZE_620_GPU_GET_INFO_V2 | SIZE_610_GPU_GET_INFO_V2) => {
             Some(SIZE_580_GPU_GET_INFO_V2)
@@ -605,6 +684,12 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         (CMD_FAN_COOLER_GET_STATUS, SIZE_620_FAN_COOLER_STATUS) => Some(SIZE_580_FAN_COOLER_STATUS),
         (CMD_FAN_COOLER_GET_CONTROL, SIZE_595_FAN_COOLER_CONTROL) => {
             Some(SIZE_580_FAN_COOLER_CONTROL)
+        }
+        (CMD_THERM_CHANNEL_GET_INFO, SIZE_620_THERM_CHANNEL_INFO) => {
+            Some(SIZE_580_THERM_CHANNEL_INFO)
+        }
+        (CMD_THERM_CHANNEL_GET_STATUS, SIZE_620_THERM_CHANNEL_STATUS) => {
+            Some(SIZE_580_THERM_CHANNEL_STATUS)
         }
         (CMD_PMGR_PWR_MONITOR_GET_INFO, SIZE_620_PMGR_PWR_MONITOR_INFO) => {
             Some(SIZE_580_PMGR_PWR_MONITOR_INFO)
@@ -641,6 +726,17 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         ) => Some(SIZE_580_THERMAL_DEVICE_INFO),
         (CMD_THERMAL_CHANNEL_GET_INFO, SIZE_610_THERMAL_CHANNEL_INFO) => {
             Some(SIZE_580_THERMAL_CHANNEL_INFO)
+        }
+        (CMD_PMGR_PWR_POLICY_GET_CONTROL, SIZE_620_PWR_POLICY_CONTROL) => {
+            Some(SIZE_580_PWR_POLICY_CONTROL)
+        }
+        (CMD_PMGR_PWR_POLICY_LIMIT_INFO_A630, SIZE_620_PWR_POLICY_LIMIT_INFO_A630) => {
+            Some(SIZE_580_PWR_POLICY_LIMIT_INFO_A630)
+        }
+        (CMD_PMGR_PWR_POLICY_LIMIT_GET_A631, SIZE_620_PWR_POLICY_LIMIT_GET_A631)
+        | (CMD_PMGR_PWR_POLICY_LIMIT_SET_E633, SIZE_620_PWR_POLICY_LIMIT_SET_E63X)
+        | (CMD_PMGR_PWR_POLICY_LIMIT_SET_E634, SIZE_620_PWR_POLICY_LIMIT_SET_E63X) => {
+            Some(SIZE_580_PWR_POLICY_LIMIT_392)
         }
         (CMD_BINARY_API_108, SIZE_620_BINAPI_108) => Some(SIZE_580_BINAPI_108),
         _ => None,
@@ -702,12 +798,58 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             copy(v580_out, &r620_in[..SIZE_580_DISP_GET_ACTIVE]);
             Ok(())
         }
+        CMD_DISP_SPECIFIC_HDCP_CTRL
+            if r620_in.len() == SIZE_620_HDCP_CTRL && v580_out.len() == SIZE_580_HDCP_CTRL =>
+        {
+            copy(
+                &mut v580_out[..HDCP_CTRL_COMMON_BYTES],
+                &r620_in[..HDCP_CTRL_COMMON_BYTES],
+            );
+            Ok(())
+        }
+        CMD_DISP_DFP_INIT_MUX_DATA
+            if r620_in.len() == SIZE_620_DFP_INIT_MUX_DATA
+                && v580_out.len() == SIZE_580_DFP_INIT_MUX_DATA =>
+        {
+            copy(v580_out, &r620_in[..SIZE_580_DFP_INIT_MUX_DATA]);
+            Ok(())
+        }
         CMD_DISP_DP_GET_CAPS
             if r620_in.len() == SIZE_620_DISP_DP_GET_CAPS
                 && v580_out.len() == SIZE_580_DISP_DP_GET_CAPS =>
         {
             // Input fields `subDeviceInstance` (+0x00) and `sorIndex` (+0x04) keep their offsets.
             copy(&mut v580_out[..8], &r620_in[..8]);
+            Ok(())
+        }
+        CMD_DISP_IS_MODE_POSSIBLE if r620_in.len() == SIZE_IMP && v580_out.len() == SIZE_IMP => {
+            copy(
+                &mut v580_out[..IMP_HEADS_OFFSET],
+                &r620_in[..IMP_HEADS_OFFSET],
+            );
+            let mut i = 0usize;
+            while i < IMP_HEAD_COUNT {
+                let h = IMP_HEADS_OFFSET + i * IMP_HEAD_STRIDE;
+                copy(
+                    &mut v580_out[h..h + IMP_HEAD_PREFIX],
+                    &r620_in[h..h + IMP_HEAD_PREFIX],
+                );
+                copy(
+                    &mut v580_out
+                        [h + IMP_HEAD_SHIFTED_580..h + IMP_HEAD_SHIFTED_580 + IMP_HEAD_SHIFTED_LEN],
+                    &r620_in
+                        [h + IMP_HEAD_SHIFTED_620..h + IMP_HEAD_SHIFTED_620 + IMP_HEAD_SHIFTED_LEN],
+                );
+                copy(
+                    &mut v580_out[h + IMP_HEAD_TAIL..h + IMP_HEAD_STRIDE],
+                    &r620_in[h + IMP_HEAD_TAIL..h + IMP_HEAD_STRIDE],
+                );
+                i += 1;
+            }
+            copy(
+                &mut v580_out[IMP_WINDOWS_OFFSET..SIZE_IMP],
+                &r620_in[IMP_WINDOWS_OFFSET..SIZE_IMP],
+            );
             Ok(())
         }
         CMD_GPU_GET_NAME_STRING
@@ -896,6 +1038,66 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             // Output-only control.
             Ok(())
         }
+        CMD_THERM_CHANNEL_GET_INFO
+            if r620_in.len() == SIZE_620_THERM_CHANNEL_INFO
+                && v580_out.len() == SIZE_580_THERM_CHANNEL_INFO =>
+        {
+            Ok(())
+        }
+        CMD_THERM_CHANNEL_GET_STATUS
+            if r620_in.len() == SIZE_620_THERM_CHANNEL_STATUS
+                && v580_out.len() == SIZE_580_THERM_CHANNEL_STATUS =>
+        {
+            copy(&mut v580_out[0..0x08], &r620_in[0..0x08]);
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_GET_CONTROL
+            if r620_in.len() == SIZE_620_PWR_POLICY_CONTROL
+                && v580_out.len() == SIZE_580_PWR_POLICY_CONTROL =>
+        {
+            copy(&mut v580_out[0..0x10], &r620_in[0..0x10]);
+            wr32(
+                v580_out,
+                0x10,
+                rd32(r620_in, 0x10) | rd32(r620_in, PWR_POL_CTL_EXT_MASK_620),
+            );
+            wr32(
+                v580_out,
+                PWR_POL_CTL_REL_MASK_580,
+                rd32(r620_in, PWR_POL_CTL_REL_MASK_620)
+                    | rd32(r620_in, PWR_POL_CTL_EXT_REL_MASK_620),
+            );
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_LIMIT_INFO_A630
+            if r620_in.len() == SIZE_620_PWR_POLICY_LIMIT_INFO_A630
+                && v580_out.len() == SIZE_580_PWR_POLICY_LIMIT_INFO_A630 =>
+        {
+            copy(&mut v580_out[0..0x08], &r620_in[0..0x08]);
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_LIMIT_GET_A631
+        | CMD_PMGR_PWR_POLICY_LIMIT_SET_E633
+        | CMD_PMGR_PWR_POLICY_LIMIT_SET_E634
+            if v580_out.len() == SIZE_580_PWR_POLICY_LIMIT_392
+                && ((cmd == CMD_PMGR_PWR_POLICY_LIMIT_GET_A631
+                    && r620_in.len() == SIZE_620_PWR_POLICY_LIMIT_GET_A631)
+                    || (cmd != CMD_PMGR_PWR_POLICY_LIMIT_GET_A631
+                        && r620_in.len() == SIZE_620_PWR_POLICY_LIMIT_SET_E63X)) =>
+        {
+            let entries_620 = if cmd == CMD_PMGR_PWR_POLICY_LIMIT_GET_A631 {
+                PWR_POL_LIM_ENTRIES_620_24
+            } else {
+                PWR_POL_LIM_ENTRIES_620_28
+            };
+            copy(&mut v580_out[0..0x08], &r620_in[0..0x08]);
+            copy(
+                &mut v580_out
+                    [PWR_POL_LIM_ENTRIES_580..PWR_POL_LIM_ENTRIES_580 + PWR_POL_LIM_CTL_BYTES_580],
+                &r620_in[entries_620..entries_620 + PWR_POL_LIM_CTL_BYTES_580],
+            );
+            Ok(())
+        }
         CMD_NVLINK_GET_PLATFORM_INFO
             if r620_in.len() == SIZE_620_NVLINK_PLATFORM_INFO
                 && v580_out.len() == SIZE_580_NVLINK_PLATFORM_INFO =>
@@ -928,6 +1130,24 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             zero(&mut r620_out[SIZE_580_DISP_GET_ACTIVE..SIZE_620_DISP_GET_ACTIVE]);
             Ok(())
         }
+        CMD_DISP_SPECIFIC_HDCP_CTRL
+            if v580_in.len() == SIZE_580_HDCP_CTRL && r620_out.len() == SIZE_620_HDCP_CTRL =>
+        {
+            zero(r620_out);
+            copy(
+                &mut r620_out[..HDCP_CTRL_COMMON_BYTES],
+                &v580_in[..HDCP_CTRL_COMMON_BYTES],
+            );
+            Ok(())
+        }
+        CMD_DISP_DFP_INIT_MUX_DATA
+            if v580_in.len() == SIZE_580_DFP_INIT_MUX_DATA
+                && r620_out.len() == SIZE_620_DFP_INIT_MUX_DATA =>
+        {
+            copy(&mut r620_out[..SIZE_580_DFP_INIT_MUX_DATA], v580_in);
+            zero(&mut r620_out[SIZE_580_DFP_INIT_MUX_DATA..SIZE_620_DFP_INIT_MUX_DATA]);
+            Ok(())
+        }
         CMD_DISP_DP_GET_CAPS
             if v580_in.len() == SIZE_580_DISP_DP_GET_CAPS
                 && r620_out.len() == SIZE_620_DISP_DP_GET_CAPS =>
@@ -945,6 +1165,15 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                 &mut r620_out
                     [DP_GET_CAPS_DSC_OFF_620..DP_GET_CAPS_DSC_OFF_620 + DP_GET_CAPS_DSC_BYTES],
                 &v580_in[DP_GET_CAPS_DSC_OFF_580..DP_GET_CAPS_DSC_OFF_580 + DP_GET_CAPS_DSC_BYTES],
+            );
+            Ok(())
+        }
+        CMD_DISP_IS_MODE_POSSIBLE if v580_in.len() == SIZE_IMP && r620_out.len() == SIZE_IMP => {
+            // Keep caller's R620 `head[]` intact; outputs (`bIsPossible` at +1904 onward)
+            // match bit-for-bit from `window[]` (+744) through end of struct.
+            copy(
+                &mut r620_out[IMP_WINDOWS_OFFSET..SIZE_IMP],
+                &v580_in[IMP_WINDOWS_OFFSET..SIZE_IMP],
             );
             Ok(())
         }
@@ -1515,6 +1744,56 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                 );
                 i += 1;
             }
+            }
+        }
+        CMD_THERM_CHANNEL_GET_INFO
+            if v580_in.len() == SIZE_580_THERM_CHANNEL_INFO
+                && r620_out.len() == SIZE_620_THERM_CHANNEL_INFO =>
+        {
+            decode_therm_channel_info(v580_in, r620_out);
+            Ok(())
+        }
+        CMD_THERM_CHANNEL_GET_STATUS
+            if v580_in.len() == SIZE_580_THERM_CHANNEL_STATUS
+                && r620_out.len() == SIZE_620_THERM_CHANNEL_STATUS =>
+        {
+            decode_therm_channel_status(v580_in, r620_out);
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_GET_CONTROL
+            if v580_in.len() == SIZE_580_PWR_POLICY_CONTROL
+                && r620_out.len() == SIZE_620_PWR_POLICY_CONTROL =>
+        {
+            decode_pwr_policy_control(v580_in, r620_out);
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_LIMIT_INFO_A630
+            if v580_in.len() == SIZE_580_PWR_POLICY_LIMIT_INFO_A630
+                && r620_out.len() == SIZE_620_PWR_POLICY_LIMIT_INFO_A630 =>
+        {
+            decode_pwr_policy_limit(
+                v580_in,
+                r620_out,
+                PWR_POL_LIM_ENTRIES_620_24,
+                PWR_POL_LIM_INFO_BYTES_580,
+            );
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_LIMIT_GET_A631
+        | CMD_PMGR_PWR_POLICY_LIMIT_SET_E633
+        | CMD_PMGR_PWR_POLICY_LIMIT_SET_E634
+            if v580_in.len() == SIZE_580_PWR_POLICY_LIMIT_392
+                && ((cmd == CMD_PMGR_PWR_POLICY_LIMIT_GET_A631
+                    && r620_out.len() == SIZE_620_PWR_POLICY_LIMIT_GET_A631)
+                    || (cmd != CMD_PMGR_PWR_POLICY_LIMIT_GET_A631
+                        && r620_out.len() == SIZE_620_PWR_POLICY_LIMIT_SET_E63X)) =>
+        {
+            let entries_620 = if cmd == CMD_PMGR_PWR_POLICY_LIMIT_GET_A631 {
+                PWR_POL_LIM_ENTRIES_620_24
+            } else {
+                PWR_POL_LIM_ENTRIES_620_28
+            };
+            decode_pwr_policy_limit(v580_in, r620_out, entries_620, PWR_POL_LIM_CTL_BYTES_580);
             Ok(())
         }
         CMD_BINARY_API_108
@@ -1533,6 +1812,81 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
         }
         _ => Err(status::INVALID_ARGUMENT.0),
     }
+}
+
+/// Expands an R580 `0x2080_853a` (`THERM_CHANNEL_GET_INFO`, 1,456 B) reply into R620 layout (17,392 B).
+#[inline(never)]
+fn decode_therm_channel_info(v580: &[u8], r620: &mut [u8]) {
+    zero(r620);
+    copy(&mut r620[0..0x2c], &v580[0..0x2c]);
+    let mut i = 0usize;
+    while i < THERM_CH_SLOTS_580 {
+        let s = THERM_CH_INFO_OFFSET_580 + i * THERM_CH_INFO_STRIDE_580;
+        let d = THERM_CH_INFO_OFFSET_620 + i * THERM_CH_INFO_STRIDE_620;
+        copy(&mut r620[d..d + 0x21], &v580[s..s + 0x21]);
+        copy(&mut r620[d + 0x21..d + 0x22], &v580[s + 0x22..s + 0x23]);
+        copy(&mut r620[d + 0x25..d + 0x2b], &v580[s + 0x24..s + 0x2a]);
+        i += 1;
+    }
+}
+
+/// Expands an R580 `0x2080_853b` (`THERM_CHANNEL_GET_STATUS`, 1,832 B) reply into R620 layout (76,540 B).
+#[inline(never)]
+fn decode_therm_channel_status(v580: &[u8], r620: &mut [u8]) {
+    zero(r620);
+    copy(
+        &mut r620[..THERM_CH_STATUS_OFFSET],
+        &v580[..THERM_CH_STATUS_OFFSET],
+    );
+    let mut i = 0usize;
+    while i < THERM_CH_SLOTS_580 {
+        let s = THERM_CH_STATUS_OFFSET + i * THERM_CH_STATUS_STRIDE_580;
+        let d = THERM_CH_STATUS_OFFSET + i * THERM_CH_STATUS_STRIDE_620;
+        copy(
+            &mut r620[d..d + THERM_CH_STATUS_STRIDE_580],
+            &v580[s..s + THERM_CH_STATUS_STRIDE_580],
+        );
+        i += 1;
+    }
+}
+
+/// Expands an R580 `0x2080_a61a` (`PMGR_PWR_POLICY_GET_CONTROL`, 4,432 B) reply into R620 layout (13,876 B).
+#[inline(never)]
+fn decode_pwr_policy_control(v580: &[u8], r620: &mut [u8]) {
+    zero(r620);
+    copy(&mut r620[0..0x14], &v580[0..0x14]);
+    let pol_mask = rd32(v580, 0x10);
+    wr32(r620, PWR_POL_CTL_EXT_MASK_620, pol_mask);
+    let mut i = 0usize;
+    while i < PWR_POL_CTL_SLOTS_580 {
+        let s = PWR_POL_CTL_OFFSET + i * PWR_POL_CTL_STRIDE_580;
+        let d = PWR_POL_CTL_OFFSET + i * PWR_POL_CTL_STRIDE_620;
+        copy(
+            &mut r620[d..d + PWR_POL_CTL_STRIDE_580],
+            &v580[s..s + PWR_POL_CTL_STRIDE_580],
+        );
+        i += 1;
+    }
+    let rel_mask = rd32(v580, PWR_POL_CTL_REL_MASK_580);
+    wr32(r620, PWR_POL_CTL_REL_MASK_620, rel_mask);
+    wr32(r620, PWR_POL_CTL_EXT_REL_MASK_620, rel_mask);
+    copy(
+        &mut r620
+            [PWR_POL_CTL_RELS_OFFSET_620..PWR_POL_CTL_RELS_OFFSET_620 + PWR_POL_CTL_RELS_BYTES_580],
+        &v580
+            [PWR_POL_CTL_RELS_OFFSET_580..PWR_POL_CTL_RELS_OFFSET_580 + PWR_POL_CTL_RELS_BYTES_580],
+    );
+}
+
+/// Expands an R580 `0x2080_a630`/`a631`/`e633`/`e634` `PWR_POLICY_LIMIT_*` reply into R620 layout.
+#[inline(never)]
+fn decode_pwr_policy_limit(v580: &[u8], r620: &mut [u8], entries_620: usize, bytes: usize) {
+    zero(r620);
+    copy(&mut r620[0..0x08], &v580[0..0x08]);
+    copy(
+        &mut r620[entries_620..entries_620 + bytes],
+        &v580[PWR_POL_LIM_ENTRIES_580..PWR_POL_LIM_ENTRIES_580 + bytes],
+    );
 }
 
 /// Execution plan for translating a 580-byte R610 or 588-byte R620 `0x2080_0102` (`GPU_GET_INFO_V2`)
@@ -3380,5 +3734,282 @@ mod tests {
             assert_eq!(with_size(size), None);
         }
         assert_eq!(bif_get_data_r620_status(&[0xa5; 267]), None);
+
+    fn display_therm_and_pmgr_extra_r620_compat() {
+        // 0x0073_0282 (HDCP_CTRL): 2,600 B <-> 2,608 B with common 2,599-byte prefix.
+        assert_eq!(
+            target_580_size(CMD_DISP_SPECIFIC_HDCP_CTRL, SIZE_620_HDCP_CTRL),
+            Some(SIZE_580_HDCP_CTRL)
+        );
+        let mut hdcp_r620 = vec![0u8; SIZE_620_HDCP_CTRL];
+        let mut hdcp_v580 = vec![0u8; SIZE_580_HDCP_CTRL];
+        wr32(&mut hdcp_r620, 0x04, 0x0100_0000);
+        wr32(&mut hdcp_r620, 0x0c, 0x0000_000c);
+        encode_single_req(CMD_DISP_SPECIFIC_HDCP_CTRL, &hdcp_r620, &mut hdcp_v580).unwrap();
+        assert_eq!(rd32(&hdcp_v580, 0x04), 0x0100_0000);
+        assert_eq!(rd32(&hdcp_v580, 0x0c), 0x0000_000c);
+        hdcp_v580[0x0a26] = 1; // bPendingKsvListReady
+        decode_single_reply(CMD_DISP_SPECIFIC_HDCP_CTRL, &hdcp_v580, &mut hdcp_r620).unwrap();
+        assert_eq!(hdcp_r620[0x0a26], 1);
+        assert_eq!(hdcp_r620[0x0a2f], 0);
+
+        // 0x0073_1158 (DFP_INIT_MUX_DATA): 16 B <-> 12 B.
+        assert_eq!(
+            target_580_size(CMD_DISP_DFP_INIT_MUX_DATA, SIZE_620_DFP_INIT_MUX_DATA),
+            Some(SIZE_580_DFP_INIT_MUX_DATA)
+        );
+        let mut mux_r620 = [0u8; SIZE_620_DFP_INIT_MUX_DATA];
+        let mut mux_v580 = [0u8; SIZE_580_DFP_INIT_MUX_DATA];
+        mux_r620[..SIZE_580_DFP_INIT_MUX_DATA]
+            .copy_from_slice(&[1, 2, 3, 4, 0x10, 0x20, 0x30, 0x40, 0xaa, 0xbb, 0xcc, 0xdd]);
+        mux_r620[12..16].copy_from_slice(&[0xee, 0xff, 0, 0]);
+        encode_single_req(CMD_DISP_DFP_INIT_MUX_DATA, &mux_r620, &mut mux_v580).unwrap();
+        assert_eq!(
+            &mux_v580,
+            &[1, 2, 3, 4, 0x10, 0x20, 0x30, 0x40, 0xaa, 0xbb, 0xcc, 0xdd]
+        );
+        mux_r620.fill(0x55);
+        decode_single_reply(CMD_DISP_DFP_INIT_MUX_DATA, &mux_v580, &mut mux_r620).unwrap();
+        assert_eq!(
+            &mux_r620[..12],
+            &[1, 2, 3, 4, 0x10, 0x20, 0x30, 0x40, 0xaa, 0xbb, 0xcc, 0xdd]
+        );
+        assert_eq!(&mux_r620[12..16], &[0, 0, 0, 0]);
+
+        // 0xc372_0101 (IS_MODE_POSSIBLE): 92-byte NVC372_CTRL_IMP_HEAD shift (+0x46 -> +0x44).
+        let mut imp_r620 = vec![0u8; SIZE_IMP];
+        let mut imp_v580 = vec![0u8; SIZE_IMP];
+        imp_r620[4] = 1; // numHeads
+        imp_r620[5] = 2; // numWindows
+        for idx in [0usize, 7usize] {
+            let h = IMP_HEADS_OFFSET + idx * IMP_HEAD_STRIDE;
+            imp_r620[h] = idx as u8;
+            wr32(&mut imp_r620, h + 0x04, 594_000); // maxPixelClkKHz (4K60)
+            imp_r620[h + 0x43] = 1; // bLtmAllowed
+            imp_r620[h + 0x44] = 1; // R620 bBiCubicScalingAllowed
+            imp_r620[h + 0x45] = 0x77; // R620 pad
+            imp_r620[h + 0x46..h + 0x4a].copy_from_slice(&[90, 0, 8, 0]);
+            imp_r620[h + 0x4a] = 2; // lut (NVC372_CTRL_IMP_LUT_USAGE_1025)
+            imp_r620[h + 0x4b] = 8; // cursorSize32p
+            imp_r620[h + 0x4c] = 1; // tileMask
+            imp_r620[h + 0x4d] = 1; // bEnableDsc
+            imp_r620[h + 0x4e..h + 0x50].copy_from_slice(&[0x80, 0x00]); // dscTargetBppX16
+            wr32(&mut imp_r620, h + 0x50, 0x5); // possibleDscSliceCountMask
+            imp_r620[h + 0x5b] = 1; // bDisableMidFrameAndDWCFWatermark
+        }
+        imp_r620[IMP_WINDOWS_OFFSET + 8] = 0x42;
+        wr32(&mut imp_r620, 1896, 0x2); // options = NEED_MIN_VPSTATE
+        encode_single_req(CMD_DISP_IS_MODE_POSSIBLE, &imp_r620, &mut imp_v580).unwrap();
+        for idx in [0usize, 7usize] {
+            let h = IMP_HEADS_OFFSET + idx * IMP_HEAD_STRIDE;
+            assert_eq!(rd32(&imp_v580, h + 0x04), 594_000);
+            assert_eq!(imp_v580[h + 0x43], 1);
+            assert_eq!(&imp_v580[h + 0x44..h + 0x48], &[90, 0, 8, 0]);
+            assert_eq!(imp_v580[h + 0x48], 2); // R580 lut
+            assert_eq!(imp_v580[h + 0x49], 8); // R580 cursorSize32p
+            assert_eq!(imp_v580[h + 0x4a], 1); // R580 tileMask
+            assert_eq!(imp_v580[h + 0x4b], 1); // R580 bEnableDsc
+            assert_eq!(&imp_v580[h + 0x4c..h + 0x4e], &[0x80, 0x00]); // dscTargetBppX16
+            assert_eq!(&imp_v580[h + 0x4e..h + 0x50], &[0, 0]); // R580 alignment pad
+            assert_eq!(rd32(&imp_v580, h + 0x50), 0x5);
+            assert_eq!(imp_v580[h + 0x5b], 1);
+        }
+        assert_eq!(imp_v580[IMP_WINDOWS_OFFSET + 8], 0x42);
+        assert_eq!(rd32(&imp_v580, 1896), 0x2);
+        imp_v580[1904] = 1; // bIsPossible = TRUE
+        wr32(&mut imp_v580, 1924, 1_500_000); // minRequiredBandwidthKBPS
+        wr32(&mut imp_v580, 1972, 675_000); // dispClkKHz
+        imp_v580[2036..2044].copy_from_slice(b"HUBCLK\0\0"); // worstCaseDomain
+        decode_single_reply(CMD_DISP_IS_MODE_POSSIBLE, &imp_v580, &mut imp_r620).unwrap();
+        assert_eq!(imp_r620[IMP_HEADS_OFFSET + 0x44], 1);
+        assert_eq!(imp_r620[IMP_HEADS_OFFSET + 0x4a], 2);
+        assert_eq!(imp_r620[1904], 1);
+        assert_eq!(rd32(&imp_r620, 1924), 1_500_000);
+        assert_eq!(rd32(&imp_r620, 1972), 675_000);
+        assert_eq!(&imp_r620[2036..2044], b"HUBCLK\0\0");
+
+        // 0x2080_853a: preserves priChIdx (+0x25) and remaps ch[i] flags (+0x22 -> +0x21).
+        assert_eq!(
+            target_580_size(CMD_THERM_CHANNEL_GET_INFO, SIZE_620_THERM_CHANNEL_INFO),
+            Some(SIZE_580_THERM_CHANNEL_INFO)
+        );
+        let mut info_r620 = vec![0u8; SIZE_620_THERM_CHANNEL_INFO];
+        let mut info_v580 = vec![0u8; SIZE_580_THERM_CHANNEL_INFO];
+        encode_single_req(CMD_THERM_CHANNEL_GET_INFO, &info_r620, &mut info_v580).unwrap();
+        wr32(&mut info_v580, 0x00, 0x1);
+        wr32(&mut info_v580, 0x04, 0x1ff);
+        info_v580[0x25] = 1; // priChIdx = 1
+        let s1 = THERM_CH_INFO_OFFSET_580 + THERM_CH_INFO_STRIDE_580;
+        info_v580[s1] = 1;
+        info_v580[s1 + 0x20] = 0x01;
+        info_v580[s1 + 0x22] = 0xc1; // bit 0x40 checked by libnvidia-ml
+        info_v580[s1 + 0x25] = 0x06;
+        decode_single_reply(CMD_THERM_CHANNEL_GET_INFO, &info_v580, &mut info_r620).unwrap();
+        assert_eq!(rd32(&info_r620, 0x04), 0x1ff);
+        assert_eq!(info_r620[0x25], 1);
+        let d1 = THERM_CH_INFO_OFFSET_620 + THERM_CH_INFO_STRIDE_620;
+        assert_eq!(info_r620[d1 + 0x20], 0x01);
+        assert_eq!(info_r620[d1 + 0x21], 0xc1);
+        assert_eq!(info_r620[d1 + 0x26], 0x06);
+
+        // 0x2080_853b: preserves objMask and expands channel[1].currentTemp to +0x28 + 0x12c + 4.
+        assert_eq!(
+            target_580_size(CMD_THERM_CHANNEL_GET_STATUS, SIZE_620_THERM_CHANNEL_STATUS),
+            Some(SIZE_580_THERM_CHANNEL_STATUS)
+        );
+        let mut st_r620 = vec![0u8; SIZE_620_THERM_CHANNEL_STATUS];
+        let mut st_v580 = vec![0u8; SIZE_580_THERM_CHANNEL_STATUS];
+        wr32(&mut st_r620, 0x00, 0x1);
+        wr32(&mut st_r620, 0x04, 0x1ff);
+        encode_single_req(CMD_THERM_CHANNEL_GET_STATUS, &st_r620, &mut st_v580).unwrap();
+        assert_eq!(rd32(&st_v580, 0x04), 0x1ff);
+        wr32(
+            &mut st_v580,
+            THERM_CH_STATUS_OFFSET + THERM_CH_STATUS_STRIDE_580 + 4,
+            55u32 << 8,
+        );
+        decode_single_reply(CMD_THERM_CHANNEL_GET_STATUS, &st_v580, &mut st_r620).unwrap();
+        assert_eq!(
+            rd32(
+                &st_r620,
+                THERM_CH_STATUS_OFFSET + THERM_CH_STATUS_STRIDE_620 + 4
+            ),
+            55u32 << 8
+        );
+
+        // 0x2080_a613: forwards channelMask (+0x04) and restores totalGpuPowermW (+0x24) & tupleFull.pwrmW (+0x40 + i*0x258).
+        assert_eq!(
+            target_580_size(CMD_PMGR_PWR_MONITOR_GET_STATUS, SIZE_620_PWR_MONITOR_STATUS),
+            Some(SIZE_580_PWR_MONITOR_STATUS)
+        );
+        let mut pwr_r620 = vec![0u8; SIZE_620_PWR_MONITOR_STATUS];
+        let mut pwr_v580 = vec![0u8; SIZE_580_PWR_MONITOR_STATUS];
+        wr32(&mut pwr_r620, 0x00, 0xff);
+        wr32(&mut pwr_r620, 0x04, 0xc1c2b);
+        encode_single_req(CMD_PMGR_PWR_MONITOR_GET_STATUS, &pwr_r620, &mut pwr_v580).unwrap();
+        assert_eq!(rd32(&pwr_v580, 0x04), 0xc1c2b);
+        wr32(&mut pwr_v580, 0x08, 31_260); // totalGpuPowermW
+        wr32(&mut pwr_v580, 0x0c + 0x18, 31_260); // ch[0].tupleFull.pwrmW
+        wr32(
+            &mut pwr_v580,
+            0x0c + PWR_MON_STATUS_CH_STRIDE_580 + 0x18,
+            15_632,
+        );
+        decode_single_reply(CMD_PMGR_PWR_MONITOR_GET_STATUS, &pwr_v580, &mut pwr_r620).unwrap();
+        assert_eq!(rd32(&pwr_r620, 0x04), 0xc1c2b);
+        assert_eq!(rd32(&pwr_r620, 0x24), 31_260);
+        assert_eq!(rd32(&pwr_r620, 0x40), 31_260);
+        assert_eq!(rd32(&pwr_r620, 0x40 + PWR_MON_STATUS_CH_STRIDE_620), 15_632);
+
+        // 0x2080_a61a (PWR_POLICY_GET_CONTROL): 4,432 B <-> 13,876 B.
+        assert_eq!(
+            target_580_size(CMD_PMGR_PWR_POLICY_GET_CONTROL, SIZE_620_PWR_POLICY_CONTROL),
+            Some(SIZE_580_PWR_POLICY_CONTROL)
+        );
+        let mut ctl_r620 = vec![0u8; SIZE_620_PWR_POLICY_CONTROL];
+        let mut ctl_v580 = vec![0u8; SIZE_580_PWR_POLICY_CONTROL];
+        wr32(&mut ctl_r620, 0x10, 0x4);
+        encode_single_req(CMD_PMGR_PWR_POLICY_GET_CONTROL, &ctl_r620, &mut ctl_v580).unwrap();
+        assert_eq!(rd32(&ctl_v580, 0x10), 0x4);
+        wr32(&mut ctl_v580, 0x0c, 0xff);
+        wr32(&mut ctl_v580, 0x14 + 2 * 0x7c, 0x0100_0003); // policies[2] type=3, bEnabled=1
+        wr32(&mut ctl_v580, 0x14 + 2 * 0x7c + 4, 90_000); // limitCurr = 90000 mW
+        wr32(&mut ctl_v580, 0x0f94, 0x1);
+        wr32(&mut ctl_v580, 0x0f98, 0xdead_beef);
+        decode_single_reply(CMD_PMGR_PWR_POLICY_GET_CONTROL, &ctl_v580, &mut ctl_r620).unwrap();
+        assert_eq!(rd32(&ctl_r620, 0x0c), 0xff);
+        assert_eq!(rd32(&ctl_r620, 0x10), 0x4);
+        assert_eq!(rd32(&ctl_r620, 0x35d0), 0x4);
+        assert_eq!(rd32(&ctl_r620, 0x14 + 2 * 0xc4), 0x0100_0003);
+        assert_eq!(rd32(&ctl_r620, 0x14 + 2 * 0xc4 + 4), 90_000);
+        assert_eq!(rd32(&ctl_r620, 0x3114), 0x1);
+        assert_eq!(rd32(&ctl_r620, 0x35f0), 0x1);
+        assert_eq!(rd32(&ctl_r620, 0x3118), 0xdead_beef);
+
+        // 0x2080_a630 (PWR_POLICY_LIMIT_INFO): 1,160 B <-> 2,340 B.
+        assert_eq!(
+            target_580_size(
+                CMD_PMGR_PWR_POLICY_LIMIT_INFO_A630,
+                SIZE_620_PWR_POLICY_LIMIT_INFO_A630
+            ),
+            Some(SIZE_580_PWR_POLICY_LIMIT_INFO_A630)
+        );
+        let mut a630_r620 = vec![0u8; SIZE_620_PWR_POLICY_LIMIT_INFO_A630];
+        let mut a630_v580 = vec![0u8; SIZE_580_PWR_POLICY_LIMIT_INFO_A630];
+        encode_single_req(
+            CMD_PMGR_PWR_POLICY_LIMIT_INFO_A630,
+            &a630_r620,
+            &mut a630_v580,
+        )
+        .unwrap();
+        wr32(&mut a630_v580, 0, 0xff);
+        wr32(&mut a630_v580, 4, 0x0000_0001);
+        a630_v580[0x08] = 0x60;
+        a630_v580[0x09] = 0x60;
+        a630_v580[0x0a] = 0x03;
+        wr32(&mut a630_v580, 0x08 + 4, 1_000);
+        decode_single_reply(
+            CMD_PMGR_PWR_POLICY_LIMIT_INFO_A630,
+            &a630_v580,
+            &mut a630_r620,
+        )
+        .unwrap();
+        assert_eq!(rd32(&a630_r620, 4), 1);
+        assert_eq!(a630_r620[0x24], 0x60);
+        assert_eq!(a630_r620[0x26], 0x03);
+        assert_eq!(rd32(&a630_r620, 0x28), 1_000);
+
+        // 0x2080_a631 (PWR_POLICY_LIMIT_GET): 392 B <-> 804 B.
+        assert_eq!(
+            target_580_size(
+                CMD_PMGR_PWR_POLICY_LIMIT_GET_A631,
+                SIZE_620_PWR_POLICY_LIMIT_GET_A631
+            ),
+            Some(SIZE_580_PWR_POLICY_LIMIT_392)
+        );
+        let mut a631_r620 = vec![0u8; SIZE_620_PWR_POLICY_LIMIT_GET_A631];
+        let mut a631_v580 = vec![0u8; SIZE_580_PWR_POLICY_LIMIT_392];
+        wr32(&mut a631_r620, 4, 0x1);
+        encode_single_req(
+            CMD_PMGR_PWR_POLICY_LIMIT_GET_A631,
+            &a631_r620,
+            &mut a631_v580,
+        )
+        .unwrap();
+        assert_eq!(rd32(&a631_v580, 4), 0x1);
+        wr32(&mut a631_v580, 0x08, 0x6060);
+        wr32(&mut a631_v580, 0x0c, 125_000);
+        decode_single_reply(
+            CMD_PMGR_PWR_POLICY_LIMIT_GET_A631,
+            &a631_v580,
+            &mut a631_r620,
+        )
+        .unwrap();
+        assert_eq!(rd32(&a631_r620, 0x24), 0x6060);
+        assert_eq!(rd32(&a631_r620, 0x28), 125_000);
+
+        // 0x2080_e633 / 0x2080_e634 (PWR_POLICY_LIMIT_SET): 392 B <-> 808 B.
+        for cmd in [
+            CMD_PMGR_PWR_POLICY_LIMIT_SET_E633,
+            CMD_PMGR_PWR_POLICY_LIMIT_SET_E634,
+        ] {
+            assert_eq!(
+                target_580_size(cmd, SIZE_620_PWR_POLICY_LIMIT_SET_E63X),
+                Some(SIZE_580_PWR_POLICY_LIMIT_392)
+            );
+            let mut set_r620 = vec![0u8; SIZE_620_PWR_POLICY_LIMIT_SET_E63X];
+            let mut set_v580 = vec![0u8; SIZE_580_PWR_POLICY_LIMIT_392];
+            wr32(&mut set_r620, 4, 0x1);
+            wr32(&mut set_r620, 0x28 + 4, 125_000);
+            set_r620[0x28 + 8] = 0xf7;
+            encode_single_req(cmd, &set_r620, &mut set_v580).unwrap();
+            assert_eq!(rd32(&set_v580, 4), 0x1);
+            assert_eq!(rd32(&set_v580, 0x08 + 4), 125_000);
+            assert_eq!(set_v580[0x08 + 8], 0xf7);
+            let mut rt_r620 = vec![0u8; SIZE_620_PWR_POLICY_LIMIT_SET_E63X];
+            decode_single_reply(cmd, &set_v580, &mut rt_r620).unwrap();
+            assert_eq!(rd32(&rt_r620, 0x2c), 125_000);
+            assert_eq!(rt_r620[0x30], 0xf7);
+        }
     }
 }

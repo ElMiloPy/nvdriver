@@ -961,6 +961,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .is_some_and(|facts| facts.uses_gsp_rm())
     }
 
+    /// Returns `true` when `owner` negotiated an R620 (`620.*`) client or modeset version.
+    pub fn is_r620_owner(&self, owner: u64) -> bool {
+        self.negotiated_versions
+            .iter()
+            .flatten()
+            .any(|e| e.owner == owner && e.len >= 4 && crate::le::idx::eq(&e.version[..4], b"620."))
+    }
+
     /// Executes `NV_ESC_CHECK_VERSION_STR` (`0xd2`) for file `owner` belonging to `pid`.
     pub fn check_version_str_for_pid(&mut self, owner: u64, pid: u32, bytes: &mut [u8]) -> i32 {
         let mut cur_buf = [0u8; 64];
@@ -10733,5 +10741,28 @@ mod version_negotiation_tests {
         assert_eq!(node.classes.events.generation, gen_before_os_only + 1);
         assert!(find_os_record(&node, client_os_only, 99).is_none());
         assert!(find_os_record(&node, client_live, 88).is_some());
+    }
+
+    #[test]
+    fn is_r620_owner_tracks_negotiated_620_versions() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        let owner_620 = crate::rmapi::server::KERNEL_MODESET_OWNER;
+        let owner_580 = 0x5801_5801u64;
+        assert!(!node.is_r620_owner(owner_620));
+        assert!(ControlNode::<0, 0>::set_negotiated_version_in(
+            &mut node.negotiated_versions,
+            owner_620,
+            0,
+            b"620.70.10",
+        ));
+        assert!(ControlNode::<0, 0>::set_negotiated_version_in(
+            &mut node.negotiated_versions,
+            owner_580,
+            0,
+            b"580.178.04",
+        ));
+        assert!(node.is_r620_owner(owner_620));
+        assert!(!node.is_r620_owner(owner_580));
+        assert!(!node.is_r620_owner(0x9999));
     }
 }
