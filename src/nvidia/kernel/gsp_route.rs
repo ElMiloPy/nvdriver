@@ -2062,6 +2062,12 @@ fn live_mirrors() -> impl Iterator<Item = &'static Mirror> + Clone {
         .filter(|m| m.used && m.retired.is_none())
 }
 
+/// Returns `true` when `(client, object)` is a live GSP-RM mirrored object (e.g. a `0xa06c`
+/// TSG allocated via `gsp_route`, which does not live in `node.classes`).
+pub(crate) fn has_object(client: u32, object: u32) -> bool {
+    find(client, object).is_some()
+}
+
 /// Every mirror (not a client root) of `object` of `client`, live and retired, with its slot:
 /// its hash bucket alone.
 fn mirrors_of(client: u32, object: u32) -> impl Iterator<Item = (usize, Mirror)> {
