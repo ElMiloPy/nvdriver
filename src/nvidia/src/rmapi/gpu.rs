@@ -9939,6 +9939,49 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .and_then(|d| self.gpus.facts_mut(d.gpu_id))
             .is_some_and(|f| f.allows_display_rm_class(object.class))
     }
+
+    #[inline(never)]
+    fn sysmem_phys_pages(&mut self, object: &ObjectRef, cmd: u32, params: &mut [u8]) -> NvStatus {
+        let Some(mem) = self.classes.memory.find(object.client, object.handle) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        let pages = match mem.backing {
+            Backing::System { pages, .. } | Backing::UserPages { pages, .. } => pages,
+            _ => return status::NOT_SUPPORTED,
+        };
+        match cmd {
+            memory::CMD_SYSMEM_NUM_PHYS_PAGES => {
+                if params.len() < 4 {
+                    return status::INVALID_ARGUMENT;
+                }
+                match self.os.num_phys_pages(pages) {
+                    Ok(n) => {
+                        put(params, 0, n);
+                        status::OK
+                    }
+                    Err(st) => st,
+                }
+            }
+            memory::CMD_SYSMEM_PHYS_PAGES => {
+                if params.len() < 16 {
+                    return status::INVALID_ARGUMENT;
+                }
+                let p_pages = crate::le::idx::u64(params, 0);
+                let max_pages = get(params, 8);
+                if p_pages == 0 {
+                    return status::INVALID_ARGUMENT;
+                }
+                match self.os.get_phys_pages(pages, p_pages, max_pages) {
+                    Ok(written) => {
+                        put(params, 8, written);
+                        status::OK
+                    }
+                    Err(st) => st,
+                }
+            }
+            _ => status::NOT_SUPPORTED,
+        }
+    }
 }
 
 impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
@@ -11212,6 +11255,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 });
             params[0..8].copy_from_slice(&page.to_le_bytes());
             return status::OK;
+        }
+        if matches!(
+            method.id,
+            memory::CMD_SYSMEM_NUM_PHYS_PAGES | memory::CMD_SYSMEM_PHYS_PAGES
+        ) {
+            return self.sysmem_phys_pages(object, method.id, params);
         }
         let gsp_short_name = self.gpus.gpu_short_name(entry.gpu_id);
         let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) else {

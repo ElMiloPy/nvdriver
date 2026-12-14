@@ -72,6 +72,10 @@ pub const CMD_P2P_UNREGISTER_VIDMEM: u32 = 0x503c_0105;
 pub const CMD_MEM_SURFACE_INFO: u32 = 0x0041_0110;
 /// 0x410118 `NV0041_CTRL_CMD_GET_MEM_PAGE_SIZE` (8 bytes; `_nv043651rm`).
 pub const CMD_MEM_PAGE_SIZE: u32 = 0x0041_0118;
+/// 0x3e0102 `NV003E_CTRL_CMD_GET_SURFACE_NUM_PHYS_PAGES` (4 bytes; `_nv058784rm`).
+pub const CMD_SYSMEM_NUM_PHYS_PAGES: u32 = 0x003e_0102;
+/// 0x3e0103 `NV003E_CTRL_CMD_GET_SURFACE_PHYS_PAGES` (16 bytes; `_nv058786rm`).
+pub const CMD_SYSMEM_PHYS_PAGES: u32 = 0x003e_0103;
 pub const ADDR_SPACE_SYSMEM: u32 = 1;
 pub const ADDR_SPACE_FBMEM: u32 = 2;
 pub const ADDR_SPACE_REGMEM: u32 = 3;
@@ -2396,6 +2400,20 @@ pub trait OsMemory {
     fn signal_event(&mut self, _notif_handle: u64) {}
     /// Posts a dataless OS event to the `nv_rs_rmapi_file*` token from `OsEvent::file`.
     fn post_os_event_file(&mut self, _file: u64) {}
+    /// Returns the 4 KiB page count of an OS system-memory backing (`osGetNumMemoryPages`).
+    fn num_phys_pages(&mut self, _pages: OsToken) -> Result<u32, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Writes up to `max_pages` `struct page *` pointers into the kernel buffer `pages_out_addr`
+    /// (`osGetMemoryPages`) and returns the number of entries written.
+    fn get_phys_pages(
+        &mut self,
+        _pages: OsToken,
+        _pages_out_addr: u64,
+        _max_pages: u32,
+    ) -> Result<u32, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
 }
 
 /// No operating-system side: page allocation and pinning are unavailable.
