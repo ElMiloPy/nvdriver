@@ -5503,11 +5503,22 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
         } else {
             None
         };
-        match (&*node).prepare_with_file_owner(
+        let top_slice = block(top, top_length);
+        #[cfg(not(nv_rs_edu_guest))]
+        let gsp_parent = escape == nv_rs_core::rmapi::escape::RM_ALLOC
+            && top_slice.len() >= 8
+            && crate::gsp_route::has_object(
+                nv_rs_core::le::idx::u32(top_slice, 0),
+                nv_rs_core::le::idx::u32(top_slice, 4),
+            );
+        #[cfg(nv_rs_edu_guest)]
+        let gsp_parent = false;
+        match (&*node).prepare_with_file_owner_gsp(
             &call,
             file_owner,
             build_major,
-            block(top, top_length),
+            top_slice,
+            gsp_parent,
         ) {
             Step::Finish(value) => {
                 ptr::write(result, value);
