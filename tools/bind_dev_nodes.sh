@@ -5,6 +5,7 @@
 #
 # Refuses to run while stock nvidia.ko is loaded (safe for Dual-GPU hosts).
 set -euo pipefail
+PATH="$PATH:/usr/sbin:/sbin"
 
 usage() {
     echo "Usage: $0 [--bind|--unbind]"
@@ -142,8 +143,8 @@ case "$MODE" in
             exit 1
         fi
         if stock_nvidia_loaded \
-            || { [ -d /sys/module/nvidia_uvm ] && [ ! /sys/module/nvidia_uvm -ef /sys/module/nvidia_rs ]; } \
-            || [ -d /sys/module/nvidia_drm ]; then
+            || { [ -d /sys/module/nvidia_uvm ] && [ ! /sys/module/nvidia_uvm -ef /sys/module/nvidia_rs ] && [ ! -d /sys/module/nvidia_rs_uvm_bridge ]; } \
+            || { [ -d /sys/module/nvidia_drm ] && [ ! -d /sys/module/nvidia_rs_modeset_bridge ]; }; then
             echo "ABORT: stock NVIDIA kernel module (nvidia/nvidia_uvm/nvidia_drm) is loaded; refusing to overwrite /dev/nvidia*." >&2
             exit 1
         fi
@@ -219,6 +220,21 @@ case "$MODE" in
         if selected nvidia-modeset; then
             if [ -c /dev/nvidia-rs-modeset ] && ! stock_nvidia_modeset_loaded; then
                 bind_one /dev/nvidia-rs-modeset /dev/nvidia-modeset || record_alias_failure
+            elif stock_nvidia_modeset_loaded && [ -d /sys/module/nvidia_rs_modeset_bridge ]; then
+                if mountpoint -q /dev/nvidia-modeset 2>/dev/null; then
+                    umount /dev/nvidia-modeset || record_alias_failure
+                fi
+                if [ -L /dev/nvidia-modeset ] || { [ -e /dev/nvidia-modeset ] && [ "$(stat -Lc '%t:%T' /dev/nvidia-modeset 2>/dev/null || true)" != "c3:fe" ]; }; then
+                    rm -f /dev/nvidia-modeset || record_alias_failure
+                fi
+                if [ ! -c /dev/nvidia-modeset ]; then
+                    mknod -m 666 /dev/nvidia-modeset c 195 254 || record_alias_failure
+                else
+                    chmod 666 /dev/nvidia-modeset || record_alias_failure
+                fi
+                if [ -d /dev/char ]; then
+                    ln -sf ../nvidia-modeset /dev/char/195:254
+                fi
             elif [ "$SELECTIVE" -eq 1 ]; then
                 record_alias_failure
             fi
@@ -249,6 +265,9 @@ case "$MODE" in
                     mknod -m "$cap_mode" "$cap_node" c "$caps_major" "$minor"
                 fi
                 chmod "$cap_mode" "$cap_node"
+                if [ -d /dev/char ] && [ ! -e "/dev/char/${caps_major}:${minor}" ]; then
+                    ln -sf "../nvidia-caps/nvidia-cap${minor}" "/dev/char/${caps_major}:${minor}"
+                fi
             done
         fi
         ;;
