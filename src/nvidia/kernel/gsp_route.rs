@@ -5922,9 +5922,14 @@ pub(crate) fn pre_for_file(
             wr(top, 28, ST_NOT_SUPPORTED);
             return Some(0);
         }
-        if let Some(target_len) =
-            nv_rs_core::rmapi::r620_translate::target_580_size(cmd, params.len())
-        {
+        let r620_target =
+            nv_rs_core::rmapi::r620_translate::target_580_size(cmd, params.len()).or_else(|| {
+                (cmd == nv_rs_core::rmapi::r620_translate::CMD_DISP_IS_MODE_POSSIBLE
+                    && params.len() == nv_rs_core::rmapi::r620_translate::SIZE_IMP
+                    && node.is_r620_owner(owner))
+                .then_some(nv_rs_core::rmapi::r620_translate::SIZE_IMP)
+            });
+        if let Some(target_len) = r620_target {
             return forward_r620_resized_gsp(
                 node, m.gpu, g, m.class, client, object, cmd, target_len, top, params,
             );
@@ -6569,55 +6574,63 @@ fn forward_r620_resized_gsp(
     let gsp_status = r.map(|(st, _)| st).ok();
     let mut r620_pwr_rails = None;
     let mut r620_therm_map = None;
-    let st = match fw::route_control_reply(r) {
-        Some(Ok(v580)) => {
-            if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_INFO {
-                r620_pwr_rails = pwr_bindings.rediscovered(v580);
-            } else if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_THERMAL_CHANNEL_GET_INFO {
-                r620_therm_map = thermal_channel_reply(v580);
+    let st = if matches!(r, Ok((0, None)))
+        && matches!(
+            cmd,
+            r620::CMD_PMGR_PWR_POLICY_LIMIT_SET_E633 | r620::CMD_PMGR_PWR_POLICY_LIMIT_SET_E634
+        ) {
+        0
+    } else {
+        match fw::route_control_reply(r) {
+            Some(Ok(v580)) => {
+                if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_INFO {
+                    r620_pwr_rails = pwr_bindings.rediscovered(v580);
+                } else if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_THERMAL_CHANNEL_GET_INFO {
+                    r620_therm_map = thermal_channel_reply(v580);
+                }
+                let st = match r620::decode_single_reply(cmd, v580, params) {
+                    Ok(()) => 0,
+                    Err(st) => st,
+                };
+                if st == 0 && cmd == r620::CMD_CLK_CLIENT_DOMAINS_GET_INFO {
+                    r620::clk_client_domains_info_set_client_path(params, clk_client_path);
+                }
+                if st == 0 {
+                    if matches!(
+                        cmd,
+                        0x2080_0513 | 0x2080_8546 | 0x2080_9004 | 0x2080_a097 | 0x2080_a613 | 0x2080_a61f
+                    ) {
+                        sync_hwmon_from_gsp_reply(node, gpu_id, cmd, v580);
+                    }
+                    // As the non-translated route does after copying a GSP-RM reply back:
+                    // `mirror_control_reply_with_rails` parses 580 reply layouts, so it sees the 580
+                    // reply here (a translated R620 `0x2080_853b` thermal status would otherwise
+                    // never reach hwmon).
+                    let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
+                    if nv_rs_core::gpu::hwmon_telemetry::mirror_control_reply_with_rails(
+                        cmd,
+                        v580,
+                        mirror_therm_map,
+                        mirror_volt_rail,
+                        mirror_pwr_rails.as_ref(),
+                        &mut sample,
+                    ) {
+                        crate::rmapi_node::publish_hwmon_sample(gpu_id, &sample);
+                    }
+                }
+                st
             }
-            let st = match r620::decode_single_reply(cmd, v580, params) {
-                Ok(()) => 0,
-                Err(st) => st,
-            };
-            if st == 0 && cmd == r620::CMD_CLK_CLIENT_DOMAINS_GET_INFO {
-                r620::clk_client_domains_info_set_client_path(params, clk_client_path);
-            }
-            if st == 0 {
+            Some(Err(st)) => st,
+            None => {
+                // Only fall back to native handlers that explicitly understand R620 buffer layouts.
                 if matches!(
                     cmd,
-                    0x2080_0513 | 0x2080_8546 | 0x2080_9004 | 0x2080_a097 | 0x2080_a613 | 0x2080_a61f
+                    r620::CMD_GPU_GET_NAME_STRING | r620::CMD_GR_GET_GLOBAL_SM_ORDER
                 ) {
-                    sync_hwmon_from_gsp_reply(node, gpu_id, cmd, v580);
+                    return None;
                 }
-                // As the non-translated route does after copying a GSP-RM reply back:
-                // `mirror_control_reply_with_rails` parses 580 reply layouts, so it sees the 580
-                // reply here (a translated R620 `0x2080_853b` thermal status would otherwise
-                // never reach hwmon).
-                let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
-                if nv_rs_core::gpu::hwmon_telemetry::mirror_control_reply_with_rails(
-                    cmd,
-                    v580,
-                    mirror_therm_map,
-                    mirror_volt_rail,
-                    mirror_pwr_rails.as_ref(),
-                    &mut sample,
-                ) {
-                    crate::rmapi_node::publish_hwmon_sample(gpu_id, &sample);
-                }
+                ST_NOT_SUPPORTED
             }
-            st
-        }
-        Some(Err(st)) => st,
-        None => {
-            // Only fall back to native handlers that explicitly understand R620 buffer layouts.
-            if matches!(
-                cmd,
-                r620::CMD_GPU_GET_NAME_STRING | r620::CMD_GR_GET_GLOBAL_SM_ORDER
-            ) {
-                return None;
-            }
-            ST_NOT_SUPPORTED
         }
     };
     if let Some((mask, rails)) = r620_pwr_rails {
