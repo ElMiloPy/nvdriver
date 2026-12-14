@@ -21097,3 +21097,23 @@ mod live_ecc_tests {
         unsafe { release_live_ecc_slot(reprobe_gpu) };
     }
 }
+
+/// Resolves `(client, device)` to its `gpu_id` for `nvidia_rs_modeset_bridge.ko`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock()`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn modeset_device_gpu_id(client: u32, device: u32) -> Option<u32> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let entry = (&*ptr).classes.find(client, device)?;
+        if entry.kind == nv_rs_core::rmapi::gpu::Kind::Device {
+            Some(entry.gpu_id)
+        } else {
+            None
+        }
+    }
+}

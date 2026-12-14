@@ -58,6 +58,7 @@ extern int nv_rs_modeset_open_gpu_reset_aware(u32 gpu_id, void *sp, u8 reset_awa
 extern void nv_rs_modeset_close_gpu_reset_aware(u32 gpu_id, void *sp, u8 reset_aware);
 extern u32 nv_rs_modeset_interface(void);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
+extern int nv_rs_rmapi_device_gpu_id(u32 client, u32 device, u32 *gpu_id_out);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
 extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
@@ -1053,6 +1054,7 @@ EXPORT_SYMBOL(nv_rs_modeset_open_gpu_reset_aware);
 EXPORT_SYMBOL(nv_rs_modeset_close_gpu_reset_aware);
 EXPORT_SYMBOL(nv_rs_modeset_interface);
 EXPORT_SYMBOL(nv_rs_modeset_op);
+EXPORT_SYMBOL(nv_rs_rmapi_device_gpu_id);
 EXPORT_SYMBOL(nv_rs_modeset_set_callbacks);
 EXPORT_SYMBOL(nv_rs_modeset_query_gpu_caps);
 EXPORT_SYMBOL(nv_rs_modeset_register_irq_callback);
