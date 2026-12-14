@@ -46,6 +46,8 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_zero(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
+    fn nv_rs_pci_bar1_copy_from(pci: *mut c_void, offset: u64, dst: *mut u8, bytes: u64) -> i32;
+    fn nv_rs_pci_bar1_copy_to(pci: *mut c_void, offset: u64, src: *const u8, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_wc_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_wc_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_wc_read64(pci: *mut c_void, rel_off: u64, value: *mut u64) -> i32;
@@ -143,6 +145,13 @@ pub(crate) struct Ga10xMem {
     /// Direct-mapped CPU-side cache of `(root, va >> 29, pd0_pa)` avoiding 3 BAR1 WC reads
     /// (`PD3 -> PD2 -> PD1`) on repeated maps/unmaps in the same 512 MiB region.
     pd0_cache: [(u64, u64, u64); 64],
+    /// Saved BAR1 identity page-table geometry for PRAMIN rebuild on S3/s2idle resume.
+    bar1_pd1: u64,
+    bar1_pd0: u64,
+    bar1_n_pd0: u32,
+    bar1_small_pt: u64,
+    bar1_len: u64,
+    bar1_kind: fw::Bar1Invalidate,
 }
 
 impl Ga10xMem {
@@ -701,6 +710,49 @@ impl Ga10xMem {
     ///
     /// The window can be shorter than video memory and shorter than one PD0 covers (`fw::bar1_identity_extent`). The
     /// last PD0 is then filled only as far as BAR1 goes; its other PTEs stay invalid (`alloc` zeroes the page).
+    fn populate_bar1_tables(
+        &self,
+        pd1: u64,
+        pd0: u64,
+        n_pd0: usize,
+        small_pt: u64,
+        len: u64,
+        vram: u64,
+    ) -> u64 {
+        let uppers: u64 = if self.v3 { 3 } else { 2 };
+        let mut va = 0u64;
+        while va < len {
+            let pte = self.pte(va, false, 0, false, false);
+            self.wr64(pd0 + (va >> 21) * 16, pte);
+            va += 2 << 20;
+        }
+        for i in 0..n_pd0 as u64 {
+            self.wr64(pd1 + 8 * i, self.pde(pd0 + (i << 12)));
+        }
+        for i in 1..uppers {
+            self.wr64(pd1 + (i << 12), self.pde(pd1 + ((i - 1) << 12)));
+        }
+        if self.v3 && small_pt != 0 {
+            for i in 0..BAR1_DOORBELL_BYTES >> 12 {
+                let reg = VF_DOORBELL_PAGE + (i << 12);
+                self.wr64(
+                    small_pt + 8 * i,
+                    self.pte(
+                        reg,
+                        true,
+                        mmu_v3::PTE_KIND_SMSKED_MESSAGE as u8,
+                        false,
+                        false,
+                    ),
+                );
+            }
+            let [big, small_pde] = mmu_v3::make_dual_pde(None, Some((small_pt, true)), false);
+            self.wr64(pd0 + (vram >> 21) * 16, big);
+            self.wr64(pd0 + (vram >> 21) * 16 + 8, small_pde);
+        }
+        self.pde(pd1 + ((uppers - 1) << 12))
+    }
+
     #[inline(never)]
     pub fn bar1_identity(&mut self, chip: nv_rs_core::gpu::chip_arch::BootId) -> Result<(), i32> {
         let kind = fw::Bar1Invalidate::from_boot(chip);
@@ -744,18 +796,6 @@ impl Ga10xMem {
             self.free(pd1, uppers << 12);
             return Err(ENOMEM);
         };
-        let mut va = 0u64;
-        while va < len {
-            let pte = self.pte(va, false, 0, false, false);
-            self.wr64(pd0 + (va >> 21) * 16, pte);
-            va += 2 << 20;
-        }
-        for i in 0..n_pd0 as u64 {
-            self.wr64(pd1 + 8 * i, self.pde(pd0 + (i << 12)));
-        }
-        for i in 1..uppers {
-            self.wr64(pd1 + (i << 12), self.pde(pd1 + ((i - 1) << 12)));
-        }
         let mut small = None;
         if self.v3 {
             let Some(pt) = self.alloc_top(0x1000, 0x1000) else {
@@ -763,25 +803,9 @@ impl Ga10xMem {
                 self.free(pd1, uppers << 12);
                 return Err(ENOMEM);
             };
-            for i in 0..BAR1_DOORBELL_BYTES >> 12 {
-                let reg = VF_DOORBELL_PAGE + (i << 12);
-                self.wr64(
-                    pt + 8 * i,
-                    self.pte(
-                        reg,
-                        true,
-                        mmu_v3::PTE_KIND_SMSKED_MESSAGE as u8,
-                        false,
-                        false,
-                    ),
-                );
-            }
-            let [big, small_pde] = mmu_v3::make_dual_pde(None, Some((pt, true)), false);
-            self.wr64(pd0 + (vram >> 21) * 16, big);
-            self.wr64(pd0 + (vram >> 21) * 16 + 8, small_pde);
             small = Some(pt);
         }
-        let entry = self.pde(pd1 + ((uppers - 1) << 12));
+        let entry = self.populate_bar1_tables(pd1, pd0, n_pd0, small.unwrap_or(0), len, vram);
         let r = kind.replace_bar1_root(self, root, old, entry, self.info.fb_length, || {
             self.bar1_check(vram)
         });
@@ -806,6 +830,12 @@ impl Ga10xMem {
         }
         self.bar1_mapped = vram;
         self.bar1_doorbell = if self.v3 { vram } else { 0 };
+        self.bar1_pd1 = pd1;
+        self.bar1_pd0 = pd0;
+        self.bar1_n_pd0 = n_pd0 as u32;
+        self.bar1_small_pt = small.unwrap_or(0);
+        self.bar1_len = len;
+        self.bar1_kind = kind;
         if self.int_top <= vram {
             let wc_rc = unsafe {
                 nv_rs_pci_bar1_wc_map(self.regs.0, self.int_floor, self.int_top - self.int_floor)
@@ -830,6 +860,128 @@ impl Ga10xMem {
             pd0,
             root,
         );
+        Ok(())
+    }
+
+    /// Re-populates BAR1 identity page tables through PRAMIN after S3/s2idle resume and verifies BAR1.
+    #[inline(never)]
+    pub fn rebuild_bar1(&mut self) -> Result<(), i32> {
+        if self.bar1_pd1 == 0 || self.bar1_pd0 == 0 || self.bar1_mapped == 0 {
+            return Err(EINVAL);
+        }
+        let had_wc = self.pt_wc;
+        self.pt_wc = false;
+        let entry = self.populate_bar1_tables(
+            self.bar1_pd1,
+            self.bar1_pd0,
+            self.bar1_n_pd0 as usize,
+            self.bar1_small_pt,
+            self.bar1_len,
+            self.bar1_mapped,
+        );
+        for slot in self.pd0_cache.iter_mut() {
+            unsafe {
+                core::ptr::write_volatile(&mut slot.0, 0);
+                core::ptr::write_volatile(&mut slot.1, 0);
+                core::ptr::write_volatile(&mut slot.2, 0);
+            }
+        }
+        let r = self
+            .fb_flush()
+            .and_then(|()| {
+                self.bar1_kind
+                    .update_bar1_root(self, self.info.bar1_pde, entry, self.info.fb_length)
+            })
+            .and_then(|()| self.bar1_check(self.bar1_mapped));
+        self.pt_wc = had_wc;
+        r
+    }
+
+    /// Visits every allocated 4 KiB run in the kernel-side video memory bitmap, coalesced.
+    pub fn for_each_allocated_run(&self, mut f: impl FnMut(u64, u64)) {
+        if self.map.is_null() || self.int_pages == 0 {
+            return;
+        }
+        let mut i = 0usize;
+        while i < self.int_pages {
+            if !self.bit(i) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            i += 1;
+            while i < self.int_pages && self.bit(i) {
+                i += 1;
+            }
+            let phys = self.int_floor + ((start as u64) << 12);
+            let bytes = ((i - start) as u64) << 12;
+            f(phys, bytes);
+        }
+    }
+
+    /// Copies `bytes` from VRAM physical address `phys` into `dst` (BAR1 WC with PRAMIN fallback).
+    #[inline(never)]
+    pub fn copy_from_bar1(&self, phys: u64, dst: *mut u8, bytes: u64) -> Result<(), i32> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if dst.is_null() {
+            return Err(EINVAL);
+        }
+        if phys.checked_add(bytes).is_some_and(|e| e <= self.bar1_mapped) {
+            let rc = unsafe { nv_rs_pci_bar1_copy_from(self.regs.0, phys, dst, bytes) };
+            if rc == 0 {
+                return Ok(());
+            }
+        }
+        if (phys & 3) != 0 || (bytes & 3) != 0 {
+            return Err(EINVAL);
+        }
+        let mut off = 0u64;
+        while off < bytes {
+            let w = self.rd32(phys + off);
+            let p = unsafe { dst.add(off as usize) };
+            unsafe {
+                *p = (w & 0xff) as u8;
+                *p.add(1) = ((w >> 8) & 0xff) as u8;
+                *p.add(2) = ((w >> 16) & 0xff) as u8;
+                *p.add(3) = ((w >> 24) & 0xff) as u8;
+            }
+            off += 4;
+        }
+        Ok(())
+    }
+
+    /// Copies `bytes` from `src` into VRAM physical address `phys` (BAR1 WC with PRAMIN fallback).
+    #[inline(never)]
+    pub fn copy_to_bar1(&self, phys: u64, src: *const u8, bytes: u64) -> Result<(), i32> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if src.is_null() {
+            return Err(EINVAL);
+        }
+        if phys.checked_add(bytes).is_some_and(|e| e <= self.bar1_mapped) {
+            let rc = unsafe { nv_rs_pci_bar1_copy_to(self.regs.0, phys, src, bytes) };
+            if rc == 0 {
+                return Ok(());
+            }
+        }
+        if (phys & 3) != 0 || (bytes & 3) != 0 {
+            return Err(EINVAL);
+        }
+        let mut off = 0u64;
+        while off < bytes {
+            let p = unsafe { src.add(off as usize) };
+            let w = unsafe {
+                u32::from(*p)
+                    | (u32::from(*p.add(1)) << 8)
+                    | (u32::from(*p.add(2)) << 16)
+                    | (u32::from(*p.add(3)) << 24)
+            };
+            self.wr32(phys + off, w);
+            off += 4;
+        }
         Ok(())
     }
 

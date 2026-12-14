@@ -2371,6 +2371,7 @@ pub fn static_info_for_ga10x(s: &StaticInfo) -> Option<crate::gpu::ga10x_gsp::St
             best = len - r.reserved;
             out.heap_base = r.base;
             out.heap_limit = r.limit - r.reserved;
+            out.rsvd_end = r.limit.saturating_add(1);
         }
     }
     if best == 0 {

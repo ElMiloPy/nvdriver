@@ -43,6 +43,12 @@ extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 extern void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced);
+#ifndef NV_RS_PCI_TEST_EDU
+extern bool nv_rs_ga10x_is_active(u32 gpu_id);
+extern bool nv_rs_ga10x_is_suspended(u32 gpu_id);
+extern int nv_rs_ga10x_pm_suspend(u32 gpu_id);
+extern int nv_rs_ga10x_pm_resume(u32 gpu_id);
+#endif
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
@@ -540,6 +546,22 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
     struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
     int stop_err, clean_err;
 
+#ifndef NV_RS_PCI_TEST_EDU
+    if (nv_rs_ga10x_is_active(gpu_id)) {
+        int pm_err = nv_rs_ga10x_pm_suspend(gpu_id);
+
+        if (pm_err == 0) {
+            nv_rs_pci_put(lease);
+            return nv_rs_pm_enter_d3hot(pdev);
+        }
+        if (pm_err != -EOPNOTSUPP) {
+            dev_err(&pdev->dev, "GA10x GSP-RM suspend failed (%d)\n", pm_err);
+            nv_rs_pci_put(lease);
+            return pm_err;
+        }
+    }
+#endif
+
     stop_err = nv_rs_gpu_owner_runtime_stop(owner);
     clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, false);
     if (stop_err)
@@ -773,24 +795,39 @@ static int nv_rs_pm_do_resume(struct device *dev)
         return -EIO;
     }
 
-    nv_rs_rmapi_runtime_userd_ready(gpu_id, true);
-    if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
-        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
-        if (lease)
-            nv_rs_pci_pm_resume_enter(lease);
-        error = nv_rs_gpu_owner_runtime_start(owner);
-        if (error && was_revoked && lease)
-            nv_rs_pci_revoke_bus_master_for_suspend(lease);
-        if (lease) {
-            nv_rs_pci_pm_resume_leave(lease);
-            nv_rs_pci_put(lease);
-        }
+#ifndef NV_RS_PCI_TEST_EDU
+    if (nv_rs_ga10x_is_suspended(gpu_id)) {
+        error = nv_rs_ga10x_pm_resume(gpu_id);
         if (error) {
-            dev_err(dev, "runtime engine bring-up failed on PM resume (%d)\n", error);
+            dev_err(dev, "GA10x GSP-RM resume failed (%d)\n", error);
             nv_rs_pm_return_to_d3hot(pdev, true);
             nv_rs_gpu_pm_resume_fail(gpu);
             nv_rs_pm_mark_runtime_suspended_for_retry(dev, gpu_id);
             return -EIO;
+        }
+        nv_rs_rmapi_runtime_userd_ready(gpu_id, true);
+    } else
+#endif
+    {
+        nv_rs_rmapi_runtime_userd_ready(gpu_id, true);
+        if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
+            struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+            if (lease)
+                nv_rs_pci_pm_resume_enter(lease);
+            error = nv_rs_gpu_owner_runtime_start(owner);
+            if (error && was_revoked && lease)
+                nv_rs_pci_revoke_bus_master_for_suspend(lease);
+            if (lease) {
+                nv_rs_pci_pm_resume_leave(lease);
+                nv_rs_pci_put(lease);
+            }
+            if (error) {
+                dev_err(dev, "runtime engine bring-up failed on PM resume (%d)\n", error);
+                nv_rs_pm_return_to_d3hot(pdev, true);
+                nv_rs_gpu_pm_resume_fail(gpu);
+                nv_rs_pm_mark_runtime_suspended_for_retry(dev, gpu_id);
+                return -EIO;
+            }
         }
     }
 

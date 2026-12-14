@@ -905,6 +905,11 @@ u32 nv_rs_acpi_nvpcf_dsm(u32 rev, u32 subfunc, const u8 *in_data, u16 in_len,
     return rm_status;
 }
 
+bool nv_rs_os_platform_supports_s0ix(void)
+{
+    return (acpi_gbl_FADT.flags & ACPI_FADT_LOW_POWER_S0) != 0;
+}
+
 #else
 
 int nv_rs_acpi_power_init(void) { return 0; }
@@ -925,5 +930,6 @@ u32 nv_rs_acpi_nvpcf_dsm(u32 rev, u32 subfunc, const u8 *in_data, u16 in_len,
     (void)out_len;
     return 0x56u;
 }
+bool nv_rs_os_platform_supports_s0ix(void) { return false; }
 
 #endif
