@@ -1938,6 +1938,12 @@ pub(crate) fn is_live_subdevice(client: u32, gpu: u32, handle: u32) -> bool {
     handle != 0 && find(client, handle).is_some_and(|m| m.class == 0x2080 && m.gpu == gpu)
 }
 
+/// Returns `true` when `(client, object)` is a live GSP-RM mirrored object (e.g. a `0xa06c`
+/// TSG allocated via `gsp_route`, which does not live in `node.classes`).
+pub(crate) fn has_object(client: u32, object: u32) -> bool {
+    find(client, object).is_some()
+}
+
 /// Slot index of a mirrored object (not a client root) via O(1) hash lookup.
 fn find_slot(client: u32, object: u32) -> Option<usize> {
     find_slot_of(table(), client, object, |class| class != CLASS_ROOT)

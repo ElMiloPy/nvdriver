@@ -1143,6 +1143,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         build_major: Option<u32>,
         top: &mut [u8],
     ) -> Step {
+        self.prepare_with_file_owner_gsp(call, file_owner, build_major, top, false)
+    }
+
+    /// [`Self::prepare_with_file_owner`] with `gsp_parent` set when `(hClient, hParent)` is
+    /// mirrored on the GSP-RM side (e.g. a `0xa06c` TSG not stored in `self.classes`).
+    pub fn prepare_with_file_owner_gsp(
+        &self,
+        call: &Call,
+        file_owner: u64,
+        build_major: Option<u32>,
+        top: &mut [u8],
+        gsp_parent: bool,
+    ) -> Step {
         let Call {
             caller,
             escape,
@@ -1188,7 +1201,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 caller.pid,
                                 build_major,
                             )
-                            && self.alloc_parent_is_gsp(top)
+                            && (gsp_parent || self.alloc_parent_is_gsp(top))
                         {
                             r620_translate::SIZE_620_CHANNEL_ALLOC as u32
                         } else {
