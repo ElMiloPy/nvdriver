@@ -2093,10 +2093,11 @@ pub fn rpc_large_dropped(records: usize, k: usize, pushed: bool) -> core::ops::R
     }
 }
 
-/// Most records a large RPC may use: a two-element kernel scratch splits into 3 records of max_rpc_payload.
-pub const RPC_LARGE_MAX_RECORDS: usize = 3;
+/// Most records a large RPC may use: covers the two-element kernel control scratch (3 records)
+/// as well as the largest `u16::MAX`-page `ALLOC_MEMORY` FBSR suspend payload (9 R580 records).
+pub const RPC_LARGE_MAX_RECORDS: usize = 9;
 /// Slots of the transport's stale ring: (function, sequence) of replies that are dropped when they come.
-pub const RPC_STALE_SLOTS: usize = 8;
+pub const RPC_STALE_SLOTS: usize = 20;
 
 /// What the receive of a large RPC does after reply record k of n payload bytes lands at got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6125,7 +6126,7 @@ mod tests {
         const F: u32 = 0x2080_0001;
         let abi = GspAbiVersion::R580;
         let max = max_rpc_payload(abi);
-        let tx_len = 3 * max + 1;
+        let tx_len = RPC_LARGE_MAX_RECORDS * max + 1;
         let mut buf = vec![0u8; tx_len];
         let mut fake = Fake::new(10, None, vec![]);
 
@@ -6209,7 +6210,7 @@ mod tests {
         let mut fake = Fake::new(10, None, vec![(0, max), (0, max), (0, 10)]);
 
         assert_eq!(
-            rpc_large(&mut fake, F, &mut buf, 3 * max + 1, abi),
+            rpc_large(&mut fake, F, &mut buf, RPC_LARGE_MAX_RECORDS * max + 1, abi),
             Ok((0, 2 * max + 10))
         );
         assert_eq!(fake.pushes, vec![(F, 10, max), (C, 11, max), (C, 12, 10)]);
@@ -6219,12 +6220,55 @@ mod tests {
     #[test]
     fn ga10x_large_rpc_stale_ring_holds_the_marks() {
         let abi = GspAbiVersion::R580;
+        assert!(rpc_records(2 * MAX_ELEMENT_BYTES, abi) <= RPC_LARGE_MAX_RECORDS);
         assert_eq!(
-            rpc_records(2 * MAX_ELEMENT_BYTES, abi),
+            rpc_records(0x38 + (u16::MAX as usize) * 8, abi),
             RPC_LARGE_MAX_RECORDS
         );
-        assert_eq!(RPC_LARGE_MAX_RECORDS, 3);
+        assert_eq!(RPC_LARGE_MAX_RECORDS, 9);
         const { assert!(2 * RPC_LARGE_MAX_RECORDS <= RPC_STALE_SLOTS) };
+    }
+
+    #[test]
+    fn ga10x_large_rpc_fbsr_alloc_memory_records() {
+        const F: u32 = super::super::gsp_rpc::func::ALLOC_MEMORY;
+        const C: u32 = super::super::gsp_rpc::func::CONTINUATION_RECORD;
+        let abi = GspAbiVersion::R580;
+        let max = max_rpc_payload(abi);
+
+        // 16 GiB GA104GLM FBSR ALLOC_MEMORY (31,328 pages -> 250,680 B, 4 records; reply is 0x38 B).
+        let ga104_len = 0x38 + 31_328 * 8;
+        assert_eq!(rpc_records(ga104_len, abi), 4);
+        let mut buf = vec![0u8; ga104_len];
+        let mut fake = Fake::new(10, None, vec![(0, 0x38)]);
+        assert_eq!(
+            rpc_large(&mut fake, F, &mut buf, ga104_len, abi),
+            Ok((0, 0x38))
+        );
+        assert_eq!(
+            fake.pushes,
+            vec![
+                (F, 10, max),
+                (C, 11, max),
+                (C, 12, max),
+                (C, 13, ga104_len - 3 * max),
+            ]
+        );
+        assert_eq!(fake.waits, vec![(F, 10)]);
+        assert_eq!(fake.stale, vec![(C, 11), (C, 12), (C, 13)]);
+
+        // Maximum u16::MAX-page FBSR ALLOC_MEMORY (65,535 pages -> 524,336 B, 9 records).
+        let max_fbsr_len = 0x38 + (u16::MAX as usize) * 8;
+        assert_eq!(rpc_records(max_fbsr_len, abi), RPC_LARGE_MAX_RECORDS);
+        let mut buf = vec![0u8; max_fbsr_len];
+        let mut fake = Fake::new(20, None, vec![(0, 0x38)]);
+        assert_eq!(
+            rpc_large(&mut fake, F, &mut buf, max_fbsr_len, abi),
+            Ok((0, 0x38))
+        );
+        assert_eq!(fake.pushes.len(), RPC_LARGE_MAX_RECORDS);
+        assert_eq!(fake.waits, vec![(F, 20)]);
+        assert_eq!(fake.stale.len(), RPC_LARGE_MAX_RECORDS - 1);
     }
 
     #[test]
@@ -6321,7 +6365,8 @@ mod tests {
             assert_eq!(rpc_records_for(max_payload + 1, max_payload), 2);
             assert_eq!(rpc_records_for(2 * max_payload, max_payload), 2);
             assert_eq!(rpc_records_for(2 * max_payload + 1, max_payload), 3);
-            assert_eq!(rpc_records_for(scratch, max_payload), RPC_LARGE_MAX_RECORDS);
+            assert_eq!(rpc_records_for(scratch, max_payload), 3);
+            assert!(rpc_records_for(scratch, max_payload) <= RPC_LARGE_MAX_RECORDS);
             assert_eq!(rpc_records_for(3 * max_payload, max_payload), 3);
             assert_eq!(rpc_records_for(3 * max_payload + 1, max_payload), 4);
             assert_eq!(
@@ -6385,12 +6430,18 @@ mod tests {
         assert!(fake.pushes.is_empty());
         assert_eq!(fake.seq, 7);
 
-        // 3 records + 1 byte is rejected with TooLarge before sending anything.
+        // More than RPC_LARGE_MAX_RECORDS records is rejected with TooLarge before sending anything.
         let max_payload = max_rpc_payload(GspAbiVersion::R620);
-        let mut big = vec![0u8; 3 * max_payload + 1];
+        let mut big = vec![0u8; RPC_LARGE_MAX_RECORDS * max_payload + 1];
         let mut fake = Fake::new(100, None, vec![]);
         assert_eq!(
-            rpc_large_for(&mut fake, F, &mut big, 3 * max_payload + 1, max_payload),
+            rpc_large_for(
+                &mut fake,
+                F,
+                &mut big,
+                RPC_LARGE_MAX_RECORDS * max_payload + 1,
+                max_payload,
+            ),
             Err(LargeRpcErr::TooLarge)
         );
         assert!(fake.pushes.is_empty());
