@@ -84,7 +84,10 @@ fn inputs_of(model: &Model) -> Inputs {
 fn gp10x_pack() -> Vec<u8> {
     use std::vec::Vec;
     let words = |values: &[u32]| -> Vec<u8> {
-        values.iter().flat_map(|value| value.to_le_bytes()).collect()
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
     };
     let layout = words(&[0, 256, 0x2b00, 16, 0, 0x100, 0x100, 0, 0]);
     let rows: Vec<(u32, u32, u32, u32, u32, Vec<u8>)> = vec![
@@ -195,13 +198,31 @@ fn gp10x_load_refuses_sec2_direct_and_second_image_gates() {
     let mut falcon = PmuFalcon::default();
     let mut pmu = PmuState::default();
     assert_eq!(
-        load_gp10x(&mut io, &pack, &mut workspace, &mut image, rest, &mut falcon, &mut pmu, &inputs),
+        load_gp10x(
+            &mut io,
+            &pack,
+            &mut workspace,
+            &mut image,
+            rest,
+            &mut falcon,
+            &mut pmu,
+            &inputs
+        ),
         Err(Error::Unsupported(Unsupported::SecondImage))
     );
     inputs.acr.byte_38b = false;
     inputs.acr.byte_391 = true;
     assert_eq!(
-        load_gp10x(&mut io, &pack, &mut workspace, &mut image, rest, &mut falcon, &mut pmu, &inputs),
+        load_gp10x(
+            &mut io,
+            &pack,
+            &mut workspace,
+            &mut image,
+            rest,
+            &mut falcon,
+            &mut pmu,
+            &inputs
+        ),
         Err(Error::Unsupported(Unsupported::SecondImage))
     );
 }
@@ -257,7 +278,17 @@ fn gp10x_type0_load_refuses_sec2_direct_gate() {
     let mut falcon = PmuFalcon::default();
     let mut pmu = PmuState::default();
     assert_eq!(
-        load_gp10x_type0(&mut io, &pack, &mut workspace, &mut image, rest, &mut falcon, &mut pmu, &inputs),
+        load_gp10x_type0(
+            &mut io,
+            &pack,
+            &mut workspace,
+            &mut image,
+            rest,
+            &mut falcon,
+            &mut pmu,
+            &inputs,
+            None
+        ),
         Err(Error::Unsupported(Unsupported::SecondImage))
     );
 }
@@ -452,7 +483,7 @@ fn gv100_devinit_launch_status_uses_post_and_keeps_timeout() {
             &inputs,
             &[0; 0x54],
             vbios_devinit::gv100_preos,
-            |_, _, _, _, _, pmu, _, _, image, wait_for_halt| {
+            |_, _, _, _, _, pmu, _, _, _, image, wait_for_halt| {
                 assert!(wait_for_halt);
                 image_type.set(image);
                 pmu.word_f60 = image;
@@ -891,6 +922,7 @@ fn gp104_devinit_launch_matches_original() {
         &mut pmu,
         &inputs,
         &descriptor,
+        None,
         vbios_devinit::PMU_IMAGE_TYPE_DEVINIT,
         true,
     );
@@ -944,4 +976,54 @@ fn gp104_devinit_launch_matches_original() {
         assert_eq!(pmu.word_f60, NO_IMAGE);
         assert_eq!(io.trace.last(), Some(&format!("r:2240c:{post:x}")));
     }
+}
+
+#[test]
+fn pmu_vaspace_maps_image_at_first_va_page() {
+    let mut storage = [0u8; PMU_VASPACE_BYTES];
+    build_pmu_vaspace(0x1_0000_0000, 0x4520, 0x1_0000_6000, &mut storage).unwrap();
+    // VA limit word in the instance page.
+    assert_eq!(crate::le::u64(&storage, 0x208), PMU_VASPACE_LIMIT);
+    // PDB low: SystemCoherent aperture (2), version 2 (0x400), 64 KiB
+    // pages (0x800), root page at (tables_bus + 0x1000) >> 12 << 12.
+    let low = crate::le::u32(&storage, 0x200);
+    assert_eq!(low, 0x7000 | 0x2 | 0x400 | 0x800);
+    assert_eq!(crate::le::u32(&storage, 0x204), 1);
+    // Root -> PD2, PD2 -> PD1, PD1 -> PD0, dual PD0 second entry.
+    assert_eq!(
+        crate::le::u64(&storage, 0x1000),
+        (0x1_0000_8000u64 >> 12) << 8 | 2
+    );
+    assert_eq!(
+        crate::le::u64(&storage, 0x2000),
+        (0x1_0000_9000u64 >> 12) << 8 | 2
+    );
+    assert_eq!(
+        crate::le::u64(&storage, 0x3000),
+        (0x1_0000_a000u64 >> 12) << 8 | 2
+    );
+    assert_eq!(
+        crate::le::u64(&storage, 0x4008),
+        (0x1_0000_b000u64 >> 12) << 8 | 2
+    );
+    assert_eq!(crate::le::u64(&storage, 0x4000), 0);
+    // First PTE maps VA 0x1000 to the image bus address; 0x4520 bytes
+    // need 5 pages, the 6th slot stays zero.
+    let first = crate::mmu::encode_pte(
+        crate::mmu::Architecture::Pascal,
+        crate::mmu::Pte {
+            address: 0x1_0000_0000,
+            aperture: crate::mmu::Aperture::SystemCoherent,
+            protection: crate::mmu::Protection::ReadWriteAtomic,
+            cached: true,
+            access_counters_disabled: false,
+        },
+        0x1000,
+    )
+    .unwrap();
+    assert_eq!(crate::le::u64(&storage, 5 * 0x1000 + 8), first);
+    assert_ne!(crate::le::u64(&storage, 5 * 0x1000 + 4 * 8), 0);
+    assert_eq!(crate::le::u64(&storage, 5 * 0x1000 + 6 * 8), 0);
+    let mut bad = [0u8; PMU_VASPACE_BYTES];
+    assert!(build_pmu_vaspace(0x1_0000_0001, 0x1000, 0x1_0000_6000, &mut bad).is_err());
 }

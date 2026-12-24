@@ -3302,10 +3302,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             // type 6); the direct-SEC2-IMEM loader is not
                             // the stock mechanism for this family.
                             nv_rs_core::gpu::legacy_hal::chip::AcrFalconTarget::Sec2 => {
-                                let result = crate::devinit_bringup::gp10x_acr_load(
-                                    &mut guard, &pack,
-                                );
-                                acr = Some(result);
+                                #[cfg(not(nv_rs_edu_guest))]
+                                {
+                                    let result = crate::devinit_bringup::gp10x_acr_load(
+                                        &mut guard, &pack,
+                                    );
+                                    acr = Some(result);
+                                }
+                                #[cfg(nv_rs_edu_guest)]
+                                let _ = &mut acr;
                             }
                             _ => {
                                 let result = run_legacy_acr_hs_falcon(

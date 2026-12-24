@@ -2074,6 +2074,14 @@ pub(crate) fn gp10x_acr_load(
         }
     };
     let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
+    let mut vaspace_buf = match HeapBuf::alloc(acr_unload::PMU_VASPACE_BYTES) {
+        Some(buf) => buf,
+        None => {
+            let _ = dma.close();
+            unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0006) };
+            return Err(-12);
+        }
+    };
     let mut inputs = gp104_devinit_inputs();
     inputs.acr = acr_unload::AcrBytes::GP10X;
     let mut falcon = acr_unload::PmuFalcon::default();
@@ -2095,6 +2103,7 @@ pub(crate) fn gp10x_acr_load(
                 &mut falcon,
                 &mut pmu_state,
                 &inputs,
+                Some(vaspace_buf.as_mut_slice()),
             )
             .map(|status| status.0)
             .map_err(|_| 0x8000_00ff),
