@@ -92,6 +92,23 @@ authentication/startup or expected a different input. Suspects in
    load for GP10x, which do not exist in the tree
    (`gr_bringup.rs` / `pmu_bringup.rs` are GV100-only).
 
+## Type-0 launch attempt (guest evidence)
+
+`load_gp10x_type0` runs the launch and times out (`0x65`, ~4 s longer
+than the type-6 no-op). Root cause confirmed in REA: `_nv052043rm`
+calls `_nv052341rm` only when the launch flag `param_7` is set
+(type 0: `(1, 2, 1, 1, 1)`; type 6: `param_7 = 0`, skipped).
+`_nv052341rm` → `_nv026096rm` maps the image allocation (param_10)
+into the PMU's BAR2 address space (MemorySystem `+0x120`, request
+struct `0x168` bytes) and returns the VA; the boot loader then reads
+the image at `VA + layout[2]`. `acr_unload::launch` skips this
+mapping (it relies on the descriptor's bus address, correct for
+type 6/Devinit). Remaining work: Pascal PMU vaspace binding
+(`mmu::bar2_setup` equivalent of `acr_load_bar2.rs`), the
+`_nv052341rm` mapping as a new `Services` method, the `_nv016753rm`
+region gather, and the `acrExecuteHsBin_IMPL` region-copy loop
+(`_nv043739rm`/`_nv052695rm`/`_nv043773rm`).
+
 ## Also fixed this session
 
 - `acr_wpr_region::data` now reads until the low nibble echoes the
