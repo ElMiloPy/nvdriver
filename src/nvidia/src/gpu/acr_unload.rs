@@ -1214,6 +1214,31 @@ fn run_image<S: Services>(
         if inputs.memory_8ccf {
             io.memory_slot_f10()?;
         }
+        if image_type == 0 {
+            // `_nv052272rm` (only when the launch flag `param_7` is
+            // set, as for type 0): program the PMU DMA base from the
+            // image address. The stock code uses the VA returned by
+            // `_nv052341rm`; here the allocation's bus address is
+            // used, the form the type-6/Devinit descriptor already
+            // carries at `+0x24`.
+            let falcon = pmu();
+            let value = flcn::rd(io, &falcon, 0x48)?;
+            flcn::wr(io, &falcon, 0x48, value | 1)?;
+            let value = flcn::rd(io, &falcon, 0x90)?;
+            flcn::wr(io, &falcon, 0x90, value | 0x10000)?;
+            let cache = if inputs.gpu_914 { inputs.gpu_252c } else { 1 };
+            let cache_bits: u32 = match cache {
+                2 => 0,
+                1 => 0x2000_0000,
+                _ => 0x3000_0000,
+            };
+            flcn::wr(
+                io,
+                &falcon,
+                0x54,
+                (((address >> 12) & 0x0fff_ffff) | u64::from(cache_bits) | 0x4000_0000) as u32,
+            )?;
+        }
         let status = launch(
             io,
             pack,
