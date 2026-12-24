@@ -2125,6 +2125,18 @@ pub(crate) fn gp10x_acr_load(
     if let Ok(mailbox) = guard.read(0x10_a040) {
         unsafe { nv_rs_bringup_note(pci, 0x4449_0011, mailbox) };
     }
+    if let Ok(dma_base) = guard.read(0x10_a054) {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0012, dma_base) };
+    }
+    if let Ok(dma_ctrl) = guard.read(0x10_a048) {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0013, dma_ctrl) };
+    }
+    if let Ok(dma_en) = guard.read(0x10_a090) {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0014, dma_en) };
+    }
+    if let Ok(idle) = guard.read(0x10_a04c) {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0015, idle) };
+    }
     if let Some(dma) = dma {
         let _ = dma.close();
     }
