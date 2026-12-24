@@ -39,7 +39,31 @@ Beastop source reverted to clean master afterwards. Log:
   `adapter_start.rs::run_legacy_acr_hs_falcon` is a separate hand-rolled
   MMIO loader, not that machinery.
 
-## Hypothesis (unverified)
+## Correction (REA, second session)
+
+The header-word diagnostic (beastop, trial admission, reverted) decoded
+the tag `0x18` layout record as nine dwords:
+
+```
+[0, 1, 0x2b00, 16, 1, 1, 0x2a00, 1, 0]
+```
+
+`_nv016905rm` unpacks the image (tags `0x26`/`0x23`) and the layout
+record (tags `0x1a`/`0x18`) via `_nv012101rm` into a struct, then
+`_nv016741rm` (the HS runner) places the signature (`_nv016965rm`) and
+launches through **PMU `+0x2e0` (`_nv052043rm`)** — the same
+bootloader-launch machinery as Devinit — not via direct SEC2 IMEM
+MMIO. `layout[2]` (`0x2b00`) is the in-image offset of the 0x78-byte
+region descriptor (`image + 0x200 + layout[2]`, matching
+`acr_load::run_hs`).
+
+So `run_legacy_acr_hs_falcon`'s direct-SEC2-IMEM approach is the wrong
+mechanism, not just a field-layout bug. The fix is to route the GP10x
+ACR HS through the `acr_unload::launch` path (PMU `+0x2e0`) with the
+bundle prepared like `nvdec_hs_run::prepare_tagged` / `acr_load::run_hs`
+(image + layout + signature placement + region-descriptor gather).
+
+## Hypothesis (unverified, superseded by the correction above)
 
 The HS halts with mailbox0 = 0, so the SEC2 HS either failed
 authentication/startup or expected a different input. Suspects in
