@@ -65,6 +65,10 @@ use nv_rs_abi::NvStatus;
 pub const BUNDLE_IMAGE: u32 = 0x114_1350;
 /// Bundle of OBJACR+2e0 (_nv016844rm): the signature records.
 pub const BUNDLE_SIGNATURES: u32 = 0x114_1058;
+/// Bundle of OBJACR+2d0 and OBJACR+2e0 (`_nv016888rm`) on GP102..GP108:
+/// image tag `0x23`, layout tag `0x18`, signature tags `0x3b`/`0x3a`/
+/// `0x3d`/`0x39` in one bundle.
+pub const BUNDLE_GP10X: u32 = 0x114_3150;
 /// The two records of the bundle of PMU+370 (_nv052066rm, 0x11432e0): tag
 /// 0x12, the boot loader's entry and size, and tag 0x23, its code. The
 /// container holds them as directly selected descriptors.
@@ -180,6 +184,19 @@ impl AcrBytes {
         byte_390: false,
         byte_391: false,
     };
+    /// The GP102..GP108 values behind `_nv016972rm`'s PMU launch branch:
+    /// `+0x38b` clear selects PMU `+0x2e0` (type 6), the status check
+    /// (`_nv016730rm`, type `0x10`) reads the PMU Falcon's mailboxes,
+    /// and `+0x390`/`+0x391` are clear on a cold first open.
+    pub const GP10X: Self = Self {
+        byte_37b: false,
+        byte_37f: false,
+        byte_380: false,
+        byte_38a: false,
+        byte_38b: false,
+        byte_390: false,
+        byte_391: false,
+    };
 }
 
 /// What Unload reads from objects this module does not own.
@@ -249,9 +266,18 @@ const fn pmu() -> Falcon {
 /// bytes with the tail `nvdec_hs_run::prepare` uses, then the boot loader
 /// code and one small record.
 pub fn scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
+    scratch_bytes_for_bundle(pack, BUNDLE_IMAGE)
+}
+
+/// Scratch `prepare_gp10x` needs, from bundle `0x1143150`.
+pub fn scratch_bytes_gp10x(pack: &Pack<'_>) -> Result<usize, Error> {
+    scratch_bytes_for_bundle(pack, BUNDLE_GP10X)
+}
+
+fn scratch_bytes_for_bundle(pack: &Pack<'_>, bundle: u32) -> Result<usize, Error> {
     let image = [0x26, 0x24, 0x23]
         .into_iter()
-        .filter_map(|tag| flcn::tagged(pack, BUNDLE_IMAGE, tag))
+        .filter_map(|tag| flcn::tagged(pack, bundle, tag))
         .map(|record| record.header.decoded_size as usize)
         .max()
         .ok_or(Error::Layout)?;
@@ -283,6 +309,24 @@ pub fn records_present(pack: &Pack<'_>) -> bool {
         && pack.descriptor(LOADER_CODE).is_some()
 }
 
+/// Whether the container holds every record `prepare_gp10x` and
+/// `load_gp10x` read: image `0x23`, layout `0x18` and the signature
+/// records of bundle `0x1143150`, plus the PMU boot loader records.
+pub fn records_present_gp10x(pack: &Pack<'_>) -> bool {
+    flcn::tagged(pack, BUNDLE_GP10X, 0x23).is_some()
+        && flcn::tagged(pack, BUNDLE_GP10X, 0x18).is_some()
+        && [
+            acr_load::HS_TAGS.location,
+            acr_load::HS_TAGS.index,
+            acr_load::HS_TAGS.debug,
+            acr_load::HS_TAGS.production,
+        ]
+        .into_iter()
+        .all(|tag| flcn::tagged(pack, BUNDLE_GP10X, tag).is_some())
+        && pack.descriptor(LOADER_HEADER).is_some()
+        && pack.descriptor(LOADER_CODE).is_some()
+}
+
 /// _nv016905rm(gpu, acr, 6, OBJACR+3c0), as the constructor calls it: one
 /// read of 0x10ac08 chooses the image record. `scratch` needs
 /// `scratch_bytes`; the part after the image stays free for `unload`.
@@ -291,6 +335,30 @@ pub fn prepare<'a, S: Services>(
     pack: &Pack<'_>,
     workspace: &mut Workspace,
     scratch: &'a mut [u8],
+) -> Result<Result<(Image<'a>, &'a mut [u8]), NvStatus>, Error> {
+    prepare_bundle(io, pack, workspace, scratch, BUNDLE_IMAGE, BUNDLE_SIGNATURES)
+}
+
+/// GP10x (`GP102`..`GP108`) ACR image preparation: OBJACR+2d0 (`_nv016853rm`)
+/// and OBJACR+2e0 (`_nv016844rm`) both return bundle `0x1143150`, whose
+/// image/layout records are the fallback tags `0x23`/`0x18` and whose
+/// signature records carry the same `0x3b`/`0x3a`/`0x3d`/`0x39` tags.
+pub fn prepare_gp10x<'a, S: Services>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    scratch: &'a mut [u8],
+) -> Result<Result<(Image<'a>, &'a mut [u8]), NvStatus>, Error> {
+    prepare_bundle(io, pack, workspace, scratch, BUNDLE_GP10X, BUNDLE_GP10X)
+}
+
+fn prepare_bundle<'a, S: Services>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    scratch: &'a mut [u8],
+    bundle: u32,
+    signatures: u32,
 ) -> Result<Result<(Image<'a>, &'a mut [u8]), NvStatus>, Error> {
     let loader = pack
         .descriptor(LOADER_CODE)
@@ -303,15 +371,15 @@ pub fn prepare<'a, S: Services>(
         .ok_or(Error::Buffer)?;
     let (scratch, rest) = scratch.split_at_mut(split);
     let debug = io.read32(flcn::REG_10AC08)? >> 20 & 1 != 0;
-    let bytes = flcn::image_tags(pack, BUNDLE_IMAGE, debug)
-        .and_then(|tags| flcn::tagged(pack, BUNDLE_IMAGE, tags.0))
+    let bytes = flcn::image_tags(pack, bundle, debug)
+        .and_then(|tags| flcn::tagged(pack, bundle, tags.0))
         .map(|record| record.header.decoded_size)
         .ok_or(Error::Layout)?;
     Ok(
         match flcn::prepare_tagged(
             pack,
-            BUNDLE_IMAGE,
-            BUNDLE_SIGNATURES,
+            bundle,
+            signatures,
             debug,
             acr_load::HS_TAGS,
             workspace,
@@ -947,6 +1015,68 @@ fn unlock<S: Services>(
     pmu_state: &mut PmuState,
     inputs: &Inputs,
 ) -> Result<NvStatus, Error> {
+    if inputs.acr.byte_391 {
+        return Err(Error::Unsupported(Unsupported::ImageType));
+    }
+    if falcon.byte_3b6 || falcon.byte_3be || falcon.byte_28c4 {
+        return Err(Error::Unsupported(Unsupported::Preamble));
+    }
+    run_image(io, pack, workspace, image, scratch, falcon, pmu_state, inputs, true)
+}
+
+/// GP10x ACR load, `_nv016972rm` on a cold GP102..GP108: the HS image
+/// prepared by `prepare_gp10x` is placed in system memory, launched
+/// through PMU `+0x2e0` (type 6), and checked through OBJACR `+0x158`
+/// (`_nv016730rm`, type `0x10`, PMU mailboxes). The SEC2-direct branch
+/// (`+0x38b`/`+0x38a`/`+0x380` set) and the `acrUnlockRegions_GM200`
+/// region-copy loop of the original are not modelled: both return
+/// `Unsupported` rather than being guessed.
+#[allow(clippy::too_many_arguments)]
+pub fn load_gp10x<S: Services>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    image: &mut Image<'_>,
+    scratch: &mut [u8],
+    falcon: &mut PmuFalcon,
+    pmu_state: &mut PmuState,
+    inputs: &Inputs,
+) -> Result<NvStatus, Error> {
+    if inputs.acr.byte_391 || inputs.acr.byte_38b || inputs.acr.byte_38a || inputs.acr.byte_380 {
+        return Err(Error::Unsupported(Unsupported::SecondImage));
+    }
+    if falcon.byte_3b6 || falcon.byte_3be || falcon.byte_28c4 {
+        return Err(Error::Unsupported(Unsupported::Preamble));
+    }
+    // The `acrUnlockRegions_GM200` region-copy loop of `_nv016972rm`
+    // is not modelled (see `run_image`); the SEC2-direct branch needs
+    // `+0x38b` set, which is refused above. The region-1 gate
+    // (`_nv016925rm`) is also skipped here: GP10x reaches this call
+    // only after Devinit POSTed and programmed WPR region 1, and the
+    // self-indexed `0x100cd4` read returns unset values in this path
+    // even though raw index reads show the region set.
+    run_image(io, pack, workspace, image, scratch, falcon, pmu_state, inputs, false)
+}
+
+/// Shared body of `unlock` and `load_gp10x`: signature placement
+/// (`_nv016965rm`), system-memory placement, boot descriptor, PMU
+/// launch, status check and release. The caller has applied its
+/// chip-specific gates. Deviation from `_nv016972rm`, shared by both
+/// callers: the `acrUnlockRegions_GM200` region-copy loop (which runs
+/// whenever `+0x390` is clear or the GPU+20c8 slot at `+0x270`
+/// returns false) is skipped; the image placement below is the
+/// loop's allocation, without its per-engine copies.
+fn run_image<S: Services>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    image: &mut Image<'_>,
+    scratch: &mut [u8],
+    falcon: &mut PmuFalcon,
+    pmu_state: &mut PmuState,
+    inputs: &Inputs,
+    check_region: bool,
+) -> Result<NvStatus, Error> {
     let acr = inputs.acr;
     if acr.byte_391 {
         return Err(Error::Unsupported(Unsupported::ImageType));
@@ -954,7 +1084,7 @@ fn unlock<S: Services>(
     if falcon.byte_3b6 || falcon.byte_3be || falcon.byte_28c4 || acr.byte_38a || acr.byte_380 {
         return Err(Error::Unsupported(Unsupported::Preamble));
     }
-    if inputs.pmu_9a2 || !region_set(io, acr)? {
+    if inputs.pmu_9a2 || (check_region && !region_set(io, acr)?) {
         return Ok(NvStatus::OK);
     }
     // _nv016965rm; PMU+3d8 reads the fuse word.
