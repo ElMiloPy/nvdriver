@@ -77,16 +77,18 @@ authentication/startup or expected a different input. Suspects in
    writes the tag at word 0 and every 64 words).
 3. No `CPUCTL_ALIAS` handling (cf. `acr_load.rs` `_nv028764rm`).
 
-## Next REA steps (before any code change)
+## Next implementation steps (before any hardware run)
 
-1. Decompile the OBJACR SEC2 load path: `_nv016905rm` (type 6 image
-   prep) and `_nv016972rm` (SEC2 load), plus the falcon-constructor
-   (`_nv005876rm`) implementations behind vtable `+0x1e0` / `+0xad0` /
-   `+0xac0` to get the exact IMEM/DMEM/kick/halt sequence and header
-   field layout for the `0x1143150` image.
-2. Implement the SEC2 HS load from that evidence (preferably reusing
-   `falcon_imem::load` / `acr_unload::launch` patterns), with a Unicorn
-   oracle for the MMIO sequence.
-3. Only then address FECS start (falcon_ls_start-style) and GR
-   golden-context load for GP10x, which do not exist in the tree
-   (`gr_bringup.rs` / `pmu_bringup.rs` are GV100-only).
+1. Map `_nv052043rm`'s section handling for the descriptor built by
+   `_nv016741rm` (descriptor `+0x20` count, `+0x24`/`+0x28` sizes,
+   `+0x30` layout copy, `+0x40`/`+0x48` data words) against
+   `acr_unload::launch` / `acr_load::run_hs`, including the region
+   gather (`_nv016753rm`, OBJACR `+0x110`) into the in-image
+   descriptor at `image + 0x200 + layout[2]`.
+2. Implement GP10x ACR HS preparation + launch reusing
+   `nvdec_hs_run::prepare_tagged` / `acr_unload::launch`, with a
+   Unicorn oracle for the MMIO sequence; replace the direct-SEC2
+   `run_legacy_acr_hs_falcon`.
+3. Only then address FECS start and GR golden-context load for GP10x,
+   which do not exist in the tree (`gr_bringup.rs` / `pmu_bringup.rs`
+   are GV100-only).
