@@ -49,6 +49,9 @@ const NOTE_STATUS: u32 = 0x4449_0004;
 /// seed on this legacy path reads `0x00000000` and any failure reads `0x8000xxxx` in dmesg.
 const NOTE_TIMER_INIT: u32 = 0x544d_0001;
 const NOTE_ROM_SOURCE: u32 = 0x4449_0005;
+/// GP10x ACR load (`_nv016972rm`) executed status, or `0x8000_00xx`
+/// with the error code when preparation or the load refused.
+const NOTE_ACR_GP10X: u32 = 0x4449_0006;
 
 const DMA_BUF_BYTES: usize = 0x8000;
 
@@ -162,6 +165,30 @@ impl Drop for HeapBuf {
 
 pub(crate) struct DevinitIo<'a, R = LockedGpuRegisters> {
     pub(crate) guard: &'a mut R,
+    monotonic_timeout: bool,
+    /// System-memory allocation for the GP10x ACR image (`_nv016972rm`).
+    dma: Option<LinuxDma>,
+    image: Option<(Backing, DeviceMapping)>,
+}
+
+impl<R: RegisterIo> DevinitIo<'_, R> {
+    fn system_memory(&mut self, bytes: u64) -> Option<(Backing, DeviceMapping)> {
+        let dma = self.dma.as_mut()?;
+        let backing = dma.allocate(bytes.max(1), 0x1000).ok()?;
+        match dma.map(&backing) {
+            Ok(mapping) => Some((backing, mapping)),
+            Err(_) => {
+                let _ = dma.release(&backing);
+                None
+            }
+        }
+    }
+    fn system_release(&mut self, memory: (Backing, DeviceMapping)) {
+        if let Some(dma) = self.dma.as_mut() {
+            let _ = dma.unmap(&memory.0, &memory.1);
+            let _ = dma.release(&memory.0);
+        }
+    }
 }
 
 impl<R: RegisterIo> RegisterIo for DevinitIo<'_, R> {
@@ -275,24 +302,46 @@ impl<R: RegisterIo> acr_load::Services for DevinitIo<'_, R> {
     type Descriptor = usize;
     fn descriptor_create(
         &mut self,
-        _: DescriptorRequest,
+        request: DescriptorRequest,
     ) -> Result<Result<usize, NvStatus>, NvStatus> {
-        Err(NvStatus::NOT_SUPPORTED)
+        if request.space != acr_load::SPACE_SYSTEM || !request.contiguous || self.image.is_some() {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        Ok(match self.system_memory(request.bytes) {
+            Some(memory) => {
+                self.image = Some(memory);
+                Ok(0)
+            }
+            None => Err(acr_load::NO_MEMORY),
+        })
     }
     fn descriptor_allocate(&mut self, _: usize, _: u32) -> Result<Result<u64, NvStatus>, NvStatus> {
-        Err(NvStatus::NOT_SUPPORTED)
+        let Some((_, mapping)) = self.image else {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        };
+        Ok(Ok(mapping.address))
     }
     fn descriptor_free(&mut self, _: usize) -> Result<(), NvStatus> {
+        if let Some(memory) = self.image.take() {
+            self.system_release(memory);
+        }
         Ok(())
     }
     fn descriptor_destroy(&mut self, _: usize) -> Result<(), NvStatus> {
+        if let Some(memory) = self.image.take() {
+            self.system_release(memory);
+        }
         Ok(())
     }
     fn map(&mut self, _: usize, _: u32) -> Result<bool, NvStatus> {
-        Err(NvStatus::NOT_SUPPORTED)
+        Ok(self.image.is_some())
     }
     fn unmap(&mut self, _: usize, _: u32) -> Result<(), NvStatus> {
-        Err(NvStatus::NOT_SUPPORTED)
+        let (Some((backing, mapping)), Some(dma)) = (self.image, self.dma.as_mut()) else {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        };
+        dma.sync_for_device(&backing, &mapping, 0, backing.bytes)
+            .map_err(|_| NvStatus(0xffff))
     }
     fn transfer_begin(&mut self, _: usize, _: u32) -> Result<bool, NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)
@@ -303,8 +352,13 @@ impl<R: RegisterIo> acr_load::Services for DevinitIo<'_, R> {
     fn copy_to(&mut self, _: usize, _: u64, _: &[u8]) -> Result<(), NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)
     }
-    fn store_words(&mut self, _: usize, _: u64, _: &[u8]) -> Result<(), NvStatus> {
-        Err(NvStatus::NOT_SUPPORTED)
+    fn store_words(&mut self, _: usize, offset: u64, bytes: &[u8]) -> Result<(), NvStatus> {
+        let (Some((backing, _)), Some(dma)) = (self.image, self.dma.as_mut()) else {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        };
+        // The PMU is held in reset or halted until the launch reads this
+        // memory, and nothing else was given its address.
+        unsafe { dma.write_backing(&backing, offset, bytes) }.map_err(|_| NvStatus(0xffff))
     }
     fn copy_from(&mut self, _: usize, _: u64, _: &mut [u8]) -> Result<(), NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)
@@ -665,6 +719,9 @@ pub(crate) fn cold_post_if_needed(
     let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
     let mut io = DevinitIo {
         guard,
+        monotonic_timeout: false,
+        dma: None,
+        image: None,
     };
     let res = acr_unload::gv100_devinit_on_pmu(
         &mut io,
@@ -837,6 +894,9 @@ fn run_gp104_devinit(
     let pci = guard.pci_token();
     let mut io = DevinitIo {
         guard,
+        monotonic_timeout: true,
+        dma: None,
+        image: None,
     };
     io.guard
         .devinit_progress()
@@ -1966,6 +2026,94 @@ mod rom_capture_tests {
 /// Run GP104 Devinit before Pascal runtime or framebuffer discovery.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
+/// GP102..GP108 ACR load (`_nv016972rm`): prepare the bundle `0x1143150`
+/// HS image and launch it through the PMU (`_nv052043rm`, type 6) with
+/// the image placed in system memory. Replaces the direct-SEC2-IMEM
+/// loader, which the stock driver does not use for this chip family.
+/// Returns the executed status as `0` on success; preparation refusal
+/// (missing records, region 1 unset) also returns `0`, matching the
+/// original's no-op paths.
+#[inline(never)]
+pub(crate) fn gp10x_acr_load(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+) -> Result<(), i32> {
+    let pci = guard.pci_token();
+    if !acr_unload::records_present_gp10x(pack) {
+        unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0001) };
+        return Ok(());
+    }
+    let scratch_len = match acr_unload::scratch_bytes_gp10x(pack) {
+        Ok(len) => len,
+        Err(_) => {
+            unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0002) };
+            return Err(-22);
+        }
+    };
+    let mut dma = match unsafe { LinuxDma::from_owned_pci(pci, 32) } {
+        Ok(dma) => dma,
+        Err(_) => {
+            unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0003) };
+            return Err(-5);
+        }
+    };
+    let mut scratch = match HeapBuf::alloc(scratch_len) {
+        Some(scratch) => scratch,
+        None => {
+            let _ = dma.close();
+            unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0004) };
+            return Err(-12);
+        }
+    };
+    let mut ws_buf = match HeapBuf::alloc(mem::size_of::<Workspace>()) {
+        Some(ws_buf) => ws_buf,
+        None => {
+            let _ = dma.close();
+            unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0005) };
+            return Err(-12);
+        }
+    };
+    let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
+    let mut inputs = gp104_devinit_inputs();
+    inputs.acr = acr_unload::AcrBytes::GP10X;
+    let mut falcon = acr_unload::PmuFalcon::default();
+    let mut pmu_state = acr_unload::PmuState::default();
+    let mut io = DevinitIo {
+        guard,
+        monotonic_timeout: false,
+        dma: Some(dma),
+        image: None,
+    };
+    let status: Result<u32, u32> =
+        match acr_unload::prepare_gp10x(&mut io, pack, ws, scratch.as_mut_slice()) {
+            Ok(Ok((mut image, rest))) => acr_unload::load_gp10x(
+                &mut io,
+                pack,
+                ws,
+                &mut image,
+                rest,
+                &mut falcon,
+                &mut pmu_state,
+                &inputs,
+            )
+            .map(|status| status.0)
+            .map_err(|_| 0x8000_00ff),
+            Ok(Err(status)) => Ok(status.0),
+            Err(_) => Err(0x8000_00ff),
+        };
+    let code = match status {
+        Ok(code) => code,
+        Err(code) => code,
+    };
+    unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, code) };
+    let dma = io.dma.take();
+    drop(io);
+    if let Some(dma) = dma {
+        let _ = dma.close();
+    }
+    Ok(())
+}
+
 pub(crate) fn gp104_runtime_vram(
     guard: &mut LockedGpuRegisters,
     device: u16,
@@ -2098,6 +2246,9 @@ mod tests {
         let mut registers = Registers(BTreeMap::from([(0x1584, 0x123)]));
         let mut io = DevinitIo {
             guard: &mut registers,
+            monotonic_timeout: false,
+            dma: None,
+            image: None,
         };
 
         let word = acr_load::Services::vbios_slot_238(&mut io, 1).unwrap();
@@ -2112,6 +2263,9 @@ mod tests {
         let mut registers = Registers(BTreeMap::new());
         let mut io = DevinitIo {
             guard: &mut registers,
+            monotonic_timeout: false,
+            dma: None,
+            image: None,
         };
         let mut clock = crate::clock::LinuxClock;
         let started = clock.monotonic_ns();

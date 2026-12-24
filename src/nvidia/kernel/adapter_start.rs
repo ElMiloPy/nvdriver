@@ -3287,16 +3287,32 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
                 if let Ok(loaded) = &legacy_fw {
                     if let Ok(pack) = loaded.pack() {
-                        let result = run_legacy_acr_hs_falcon(
-                            &mut guard,
-                            &pack,
-                            profile.id,
-                            plan.falcon_base,
-                        );
-                        if let Ok(mb0) = result {
-                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+                        match plan.target {
+                            // GP102..GP108: `_nv016972rm` launches the
+                            // SEC2 HS image through the PMU (`_nv052043rm`,
+                            // type 6); the direct-SEC2-IMEM loader is not
+                            // the stock mechanism for this family.
+                            nv_rs_core::gpu::legacy_hal::chip::AcrFalconTarget::Sec2 => {
+                                let result = crate::devinit_bringup::gp10x_acr_load(
+                                    &mut guard, &pack,
+                                );
+                                acr = Some(result);
+                            }
+                            _ => {
+                                let result = run_legacy_acr_hs_falcon(
+                                    &mut guard,
+                                    &pack,
+                                    profile.id,
+                                    plan.falcon_base,
+                                );
+                                if let Ok(mb0) = result {
+                                    unsafe {
+                                        nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0)
+                                    };
+                                }
+                                acr = Some(result);
+                            }
                         }
-                        acr = Some(result);
                     }
                 }
             }
