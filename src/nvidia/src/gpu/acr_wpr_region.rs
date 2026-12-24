@@ -36,9 +36,18 @@ pub trait Services: RegisterIo {
     fn log_region(&mut self, module: u32, location: u32, region: u32) -> Result<(), NvStatus>;
 }
 
+/// `_nv016948rm`: write the index, then read until the low nibble
+/// echoes it; the data is bits [31:4] of that read. A single read
+/// returns the previously latched entry, not the indexed one.
 fn data<S: Services>(services: &mut S, index: u32) -> Result<u32, NvStatus> {
-    services.write32(INDEXED_REGISTER, index)?;
-    Ok(services.read32(INDEXED_REGISTER)? >> 4)
+    services.write32(INDEXED_REGISTER, index & 0xf)?;
+    for _ in 0..100 {
+        let value = services.read32(INDEXED_REGISTER)?;
+        if value & 0xf == index & 0xf {
+            return Ok(value >> 4);
+        }
+    }
+    Err(NvStatus(0xffff))
 }
 
 /// The inner error is the executed original status: the status of
@@ -145,8 +154,10 @@ mod tests {
 
     #[test]
     fn region_bounds_and_nibbles() {
+        // Each scripted read echoes its index in the low nibble, as
+        // `_nv016948rm` requires before accepting the data.
         let mut model = Model {
-            reads: [0x0001_2342, 0x0001_2353, 0xa50, 0x5a1].into(),
+            reads: [0x0001_2344, 0x0001_2355, 0xa00, 0x501].into(),
             trace: Vec::new(),
             check: 0,
         };
