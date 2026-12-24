@@ -3283,8 +3283,17 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         match pre_gsp_boot::acr_bootstrap_plan(profile.id) {
             Ok(plan) => {
                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
-                let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
-                let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
+                // GP102..GP108: skip the WPR1 bounds query. Its results
+                // are discarded, and the self-indexed `0x100cd4` read
+                // sequence desyncs the region-1 gate in `gp10x_acr_load`
+                // (`_nv016925rm` is the first WPR_INFO access in stock).
+                if !matches!(
+                    plan.target,
+                    nv_rs_core::gpu::legacy_hal::chip::AcrFalconTarget::Sec2
+                ) {
+                    let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
+                    let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
+                }
                 if let Ok(loaded) = &legacy_fw {
                     if let Ok(pack) = loaded.pack() {
                         match plan.target {
