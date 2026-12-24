@@ -1021,7 +1021,10 @@ fn unlock<S: Services>(
     if falcon.byte_3b6 || falcon.byte_3be || falcon.byte_28c4 {
         return Err(Error::Unsupported(Unsupported::Preamble));
     }
-    run_image(io, pack, workspace, image, scratch, falcon, pmu_state, inputs, true)
+    run_image(
+        io, pack, workspace, image, scratch, falcon, pmu_state, inputs, IMAGE_TYPE, DMA_INDEX,
+        TAG_IMAGE, true, 0,
+    )
 }
 
 /// GP10x ACR load, `_nv016972rm` on a cold GP102..GP108: the HS image
@@ -1050,12 +1053,45 @@ pub fn load_gp10x<S: Services>(
     }
     // The `acrUnlockRegions_GM200` region-copy loop of `_nv016972rm`
     // is not modelled (see `run_image`); the SEC2-direct branch needs
-    // `+0x38b` set, which is refused above. The region-1 gate
-    // (`_nv016925rm`) is also skipped here: GP10x reaches this call
-    // only after Devinit POSTed and programmed WPR region 1, and the
-    // self-indexed `0x100cd4` read returns unset values in this path
-    // even though raw index reads show the region set.
-    run_image(io, pack, workspace, image, scratch, falcon, pmu_state, inputs, false)
+    // `+0x38b` set, which is refused above.
+    run_image(
+        io, pack, workspace, image, scratch, falcon, pmu_state, inputs, IMAGE_TYPE, DMA_INDEX,
+        TAG_IMAGE, true, 0,
+    )
+}
+
+/// GP10x ACR **Load**, `_nv016931rm` → `_nv016741rm` with image type
+/// 0: the HS image prepared by `prepare_gp10x` is placed in system
+/// memory and launched through PMU `+0x2e0` (`_nv052043rm`, flags
+/// `(1, 2, 1, 1, 1)`, `+0x20 = 1`, tag `0x82`). This is the
+/// first-open load that starts SEC2/FECS, unlike `load_gp10x`
+/// (type 6, the Unload). Deviations from `_nv016741rm`, shared with
+/// `run_image`: the region gather (OBJACR `+0x110`, `_nv016753rm`)
+/// and the `acrExecuteHsBin_IMPL` region-copy loop are skipped, and
+/// the descriptor embeds the bus address at `+0x40` (the `+0x24`
+/// form) instead of passing the allocation handle as `param_10`.
+/// The region-1 gate is skipped: Devinit already POSTed and
+/// programmed WPR region 1 before this call.
+#[allow(clippy::too_many_arguments)]
+pub fn load_gp10x_type0<S: Services>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    image: &mut Image<'_>,
+    scratch: &mut [u8],
+    falcon: &mut PmuFalcon,
+    pmu_state: &mut PmuState,
+    inputs: &Inputs,
+) -> Result<NvStatus, Error> {
+    if inputs.acr.byte_391 || inputs.acr.byte_38b || inputs.acr.byte_38a || inputs.acr.byte_380 {
+        return Err(Error::Unsupported(Unsupported::SecondImage));
+    }
+    if falcon.byte_3b6 || falcon.byte_3be || falcon.byte_28c4 {
+        return Err(Error::Unsupported(Unsupported::Preamble));
+    }
+    run_image(
+        io, pack, workspace, image, scratch, falcon, pmu_state, inputs, 0, 1, 0x82, false, 2,
+    )
 }
 
 /// Shared body of `unlock` and `load_gp10x`: signature placement
@@ -1075,7 +1111,11 @@ fn run_image<S: Services>(
     falcon: &mut PmuFalcon,
     pmu_state: &mut PmuState,
     inputs: &Inputs,
+    image_type: u32,
+    index_word: u32,
+    tag: u32,
     check_region: bool,
+    flags: u32,
 ) -> Result<NvStatus, Error> {
     let acr = inputs.acr;
     if acr.byte_391 {
@@ -1124,13 +1164,13 @@ fn run_image<S: Services>(
         contiguous: true,
         space: acr_load::SPACE_SYSTEM,
         cache: if inputs.gpu_914 { inputs.gpu_252c } else { 1 },
-        flags: 0,
+        flags: u64::from(flags),
     })? {
         Ok(allocation) => allocation,
         Err(status) => return Ok(status),
     };
     let status = 'run: {
-        let address = match io.descriptor_allocate(allocation, TAG_IMAGE)? {
+        let address = match io.descriptor_allocate(allocation, tag)? {
             Ok(address) => address,
             Err(status) => break 'run status,
         };
@@ -1149,7 +1189,7 @@ fn run_image<S: Services>(
             (0x04, inputs.stale[0]),
             (0x08, inputs.stale[1]),
             (0x0c, inputs.stale[2]),
-            (0x20, DMA_INDEX),
+            (0x20, index_word),
             (0x24, address as u32),
             (0x28, (address >> 32) as u32),
             (0x2c, layout[0]),
@@ -1183,13 +1223,13 @@ fn run_image<S: Services>(
             pmu_state,
             inputs,
             &descriptor,
-            IMAGE_TYPE,
+            image_type,
             true,
         )?;
         if status != NvStatus::OK {
             break 'run status;
         }
-        // OBJACR+158 with type 6: OBJACR+37f chooses the Falcon.
+        // OBJACR+158: OBJACR+37f chooses the Falcon.
         let mut checked = pmu();
         if acr.byte_37f {
             checked.base = acr_load::SEC2_BASE;
