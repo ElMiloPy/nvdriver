@@ -1,0 +1,68 @@
+# GP104 first-open: SEC2 ACR HS diagnosis (beastop VFIO guest, trial admission)
+
+Diagnostic build on the beastop copy only (trial admission patch + stage
+notes in `adapter_start.rs::run_legacy_acr_hs_falcon`); worktree untouched.
+Beastop source reverted to clean master afterwards. Log:
+`manual-vfio-both-20261224-030200.log`.
+
+## Observed `[T]` (guest dmesg bringup notes, BDF `0000:03:00.0`)
+
+- `4c470003 00087000` — ACR plan resolved: SEC2 falcon base `0x87000`.
+- `4c470025 00244300` — HS image unpacked: image `0x4300` (17152) bytes,
+  header `0x24` (36) bytes, matching `gp10x.fw` records for bundle
+  `0x1143150` tags `0x23` / `0x18`. Signature patch location `0x3a20`
+  (tag `0x3b`) is inside the image.
+- `4c470026 00000012` — after the kick (`CPUCTL=0x2`, Falcon start bit),
+  final `CPUCTL=0x12`: HALTED (bit 4) set. The HS halted promptly.
+- `4c470006 00000000` — mailbox0 (`falcon_base + 0x040`) reads 0.
+- `4c470004 00180000` — FECS size discovery returned invalid; the
+  `0x180000` fallback was used. FECS never responded.
+- `native-hello` spins in userspace (state `R`, empty kernel stack);
+  `nvidia_rs_rtN` kthreads are parked in `nv_rs_runtime_park_wait`
+  (normal parked state, see `docs/RUNTIME_KTHREAD_STATES.md`). First-open
+  itself returns; the GPU engines are never activated, so libcuda polls
+  forever. This is not a kernel hang.
+
+## Stock facts `[D]` (REA 7.2.0 / Ghidra, `nv-kernel.o_binary` 580.178.04)
+
+- `_nv016888rm` is only a bundle accessor returning `&DAT_01143150`;
+  the SEC2 ACR load is dispatched through the OBJACR vtable.
+- `_nv000283rm`'s tail is trivial: vtable `+0x788` is one of
+  `_nv031063rm`/`_nv031064rm`/`_nv031065rm` (register reads only) followed
+  by `+0x780` (`_nv031066rm`–`_nv031069rm`: PMC writes only). No GR/FECS
+  activation happens there.
+- `_nv024078rm` (posted branch of `_nv030186rm`) iterates an object
+  table calling `_nv049230rm`; not an engine start.
+- The REA-faithful PMU HS launch (`_nv052043rm`, used by
+  `acr_unload::launch` / `gp104_devinit_on_pmu`) drives the Devinit
+  image and POST works. The SEC2 ACR path in
+  `adapter_start.rs::run_legacy_acr_hs_falcon` is a separate hand-rolled
+  MMIO loader, not that machinery.
+
+## Hypothesis (unverified)
+
+The HS halts with mailbox0 = 0, so the SEC2 HS either failed
+authentication/startup or expected a different input. Suspects in
+`run_legacy_acr_hs_falcon`, in order:
+
+1. The 36-byte header fields at offsets `16` and `28`/`32` are never
+   loaded; the loader loads only `os_code`/`os_data`/`app_code` and
+   never an `app_data` section into DMEM.
+2. IMEM tag (`0x188`) is only written at 256-byte boundaries, not at
+   word 0 when `dst_off % 256 != 0` (cf. `falcon_imem::load`, which
+   writes the tag at word 0 and every 64 words).
+3. No `CPUCTL_ALIAS` handling (cf. `acr_load.rs` `_nv028764rm`).
+
+## Next REA steps (before any code change)
+
+1. Decompile the OBJACR SEC2 load path: `_nv016905rm` (type 6 image
+   prep) and `_nv016972rm` (SEC2 load), plus the falcon-constructor
+   (`_nv005876rm`) implementations behind vtable `+0x1e0` / `+0xad0` /
+   `+0xac0` to get the exact IMEM/DMEM/kick/halt sequence and header
+   field layout for the `0x1143150` image.
+2. Implement the SEC2 HS load from that evidence (preferably reusing
+   `falcon_imem::load` / `acr_unload::launch` patterns), with a Unicorn
+   oracle for the MMIO sequence.
+3. Only then address FECS start (falcon_ls_start-style) and GR
+   golden-context load for GP10x, which do not exist in the tree
+   (`gr_bringup.rs` / `pmu_bringup.rs` are GV100-only).
