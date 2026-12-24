@@ -83,6 +83,14 @@ pub const DMA_INDEX: u32 = 4;
 pub const IMAGE_TYPE: u32 = 6;
 /// PMU+f60 when no image is running.
 pub const NO_IMAGE: u32 = 0x14;
+/// VA base of the unpublished PMU vaspace built for a GP10x type-0 load:
+/// the Falcon space of `mmu::gp106_sec2` (instance, root, PD2, PD1, dual
+/// PD0, PT), with the image at its first page.
+pub const PMU_VASPACE_VA: u64 = 0x1000;
+pub const PMU_VASPACE_LIMIT: u64 = 0x2000_0fff;
+/// Six 4 KiB pages: instance, root, PD2, PD1, dual PD0, PT.
+pub const PMU_VASPACE_PAGES: usize = 6;
+pub const PMU_VASPACE_BYTES: usize = PMU_VASPACE_PAGES * 0x1000;
 /// Statuses the original returns on the modelled paths.
 pub const BUSY: NvStatus = NvStatus(99);
 pub const RESET_NOT_ALLOWED: NvStatus = NvStatus(0x1b);
@@ -336,7 +344,14 @@ pub fn prepare<'a, S: Services>(
     workspace: &mut Workspace,
     scratch: &'a mut [u8],
 ) -> Result<Result<(Image<'a>, &'a mut [u8]), NvStatus>, Error> {
-    prepare_bundle(io, pack, workspace, scratch, BUNDLE_IMAGE, BUNDLE_SIGNATURES)
+    prepare_bundle(
+        io,
+        pack,
+        workspace,
+        scratch,
+        BUNDLE_IMAGE,
+        BUNDLE_SIGNATURES,
+    )
 }
 
 /// GP10x (`GP102`..`GP108`) ACR image preparation: OBJACR+2d0 (`_nv016853rm`)
@@ -692,8 +707,80 @@ pub fn launch_hs<S: Services>(
     descriptor: &[u8; 0x54],
 ) -> Result<NvStatus, Error> {
     launch(
-        io, pack, workspace, scratch, state, pmu_state, inputs, descriptor, IMAGE_TYPE, true,
+        io, pack, workspace, scratch, state, pmu_state, inputs, descriptor, None, IMAGE_TYPE, true,
     )
+}
+
+/// The unpublished PMU vaspace `_nv052341rm` maps into for a GP10x
+/// type-0 load, built in the same system-memory allocation as the
+/// image: `_nv040837rm`'s PDB (version 2, 64 KiB pages, SystemCoherent
+/// root) and the Pascal single-directory chain of
+/// `mmu::gp106_sec2::Mapping::prepare`, but with the image PTEs in the
+/// SystemCoherent aperture and the tables at `tables_bus` instead of
+/// in framebuffer memory. The DMA base (`_nv052272rm`) points at the
+/// instance page and the boot descriptor carries VAs, so the HS
+/// loader's DMA fetches walk this table instead of needing a BAR2
+/// vaspace.
+fn build_pmu_vaspace(
+    image_bus: u64,
+    image_bytes: u32,
+    tables_bus: u64,
+    storage: &mut [u8],
+) -> Result<(), Error> {
+    let pages = u64::from(image_bytes).div_ceil(0x1000);
+    if storage.len() != PMU_VASPACE_BYTES
+        || image_bus & 0xfff != 0
+        || tables_bus & 0xfff != 0
+        || pages == 0
+        || PMU_VASPACE_VA + pages * 0x1000 > 0x20_0000
+    {
+        return Err(Error::Layout);
+    }
+    for byte in storage.iter_mut() {
+        *byte = core::hint::black_box(0);
+    }
+    let address = |index: usize| tables_bus + (index as u64) * 0x1000;
+    crate::le::set::u64(storage, 0x208, PMU_VASPACE_LIMIT);
+    let pdb = crate::mmu::ramin::encode_pdb(
+        Some(crate::mmu::ramin::RootDescriptor {
+            dma_address: address(1),
+            aperture: crate::mmu::ramin::Aperture::SystemCoherent,
+            volatile: false,
+        }),
+        crate::mmu::ramin::Target::Base,
+        false,
+        crate::mmu::ramin::BaseFeatures {
+            version2: true,
+            big_page_64k: true,
+        },
+    )
+    .map_err(|_| Error::Layout)?;
+    pdb.apply_unpublished(&mut storage[..0x1000])
+        .map_err(|_| Error::Layout)?;
+    for parent in 1..=4usize {
+        let offset = parent * 0x1000 + if parent == 4 { 8 } else { 0 };
+        crate::le::set::u64(storage, offset, (address(parent + 1) >> 12) << 8 | 2);
+    }
+    for page in 0..pages {
+        let entry = crate::mmu::encode_pte(
+            crate::mmu::Architecture::Pascal,
+            crate::mmu::Pte {
+                address: image_bus + page * 0x1000,
+                aperture: crate::mmu::Aperture::SystemCoherent,
+                protection: crate::mmu::Protection::ReadWriteAtomic,
+                cached: true,
+                access_counters_disabled: false,
+            },
+            0x1000,
+        )
+        .map_err(|_| Error::Layout)?;
+        crate::le::set::u64(
+            storage,
+            5 * 0x1000 + ((PMU_VASPACE_VA / 0x1000 + page) * 8) as usize,
+            entry,
+        );
+    }
+    Ok(())
 }
 
 /// Decoded PMU boot loader and the small record used by `launch_hs`.
@@ -814,6 +901,7 @@ where
         &mut PmuState,
         &Inputs,
         &[u8; 0x54],
+        Option<u64>,
         u32,
         bool,
     ) -> Result<NvStatus, Error>,
@@ -831,6 +919,7 @@ where
         pmu_state,
         inputs,
         descriptor,
+        None,
         super::vbios_devinit::PMU_IMAGE_TYPE_DEVINIT,
         true,
     )?;
@@ -894,6 +983,7 @@ fn launch<S: Services>(
     pmu_state: &mut PmuState,
     inputs: &Inputs,
     descriptor: &[u8; 0x54],
+    dma_instance: Option<u64>,
     image_type: u32,
     wait_for_halt: bool,
 ) -> Result<NvStatus, Error> {
@@ -935,6 +1025,29 @@ fn launch<S: Services>(
     }
     let value = flcn::rd(io, &falcon, flcn::DMACTL)?;
     flcn::wr(io, &falcon, flcn::DMACTL, value & !1)?;
+    // `_nv052272rm`, after the resets above: the DMA base is the
+    // vaspace instance page built by `build_pmu_vaspace`. The 0x48/0x90
+    // enables are gated on Falcon+3af, as in the original.
+    if let Some(instance) = dma_instance {
+        if !state.byte_3af {
+            let value = flcn::rd(io, &falcon, 0x48)?;
+            flcn::wr(io, &falcon, 0x48, value | 1)?;
+            let value = flcn::rd(io, &falcon, 0x90)?;
+            flcn::wr(io, &falcon, 0x90, value | 0x10000)?;
+        }
+        let cache = if inputs.gpu_914 { inputs.gpu_252c } else { 1 };
+        let cache_bits: u32 = match cache {
+            2 => 0,
+            1 => 0x2000_0000,
+            _ => 0x3000_0000,
+        };
+        flcn::wr(
+            io,
+            &falcon,
+            0x54,
+            (((instance >> 12) & 0x0fff_ffff) | u64::from(cache_bits) | 0x4000_0000) as u32,
+        )?;
+    }
     // _nv052291rm.
     let value = io.read32(REG_10AE24)?;
     io.write32(REG_10AE24, value | 0x80)?;
@@ -1023,7 +1136,7 @@ fn unlock<S: Services>(
     }
     run_image(
         io, pack, workspace, image, scratch, falcon, pmu_state, inputs, IMAGE_TYPE, DMA_INDEX,
-        TAG_IMAGE, true, 0,
+        TAG_IMAGE, true, 0, None,
     )
 }
 
@@ -1056,7 +1169,7 @@ pub fn load_gp10x<S: Services>(
     // `+0x38b` set, which is refused above.
     run_image(
         io, pack, workspace, image, scratch, falcon, pmu_state, inputs, IMAGE_TYPE, DMA_INDEX,
-        TAG_IMAGE, true, 0,
+        TAG_IMAGE, true, 0, None,
     )
 }
 
@@ -1067,11 +1180,13 @@ pub fn load_gp10x<S: Services>(
 /// first-open load that starts SEC2/FECS, unlike `load_gp10x`
 /// (type 6, the Unload). Deviations from `_nv016741rm`, shared with
 /// `run_image`: the region gather (OBJACR `+0x110`, `_nv016753rm`)
-/// and the `acrExecuteHsBin_IMPL` region-copy loop are skipped, and
-/// the descriptor embeds the bus address at `+0x40` (the `+0x24`
-/// form) instead of passing the allocation handle as `param_10`.
-/// The region-1 gate is skipped: Devinit already POSTed and
-/// programmed WPR region 1 before this call.
+/// and the `acrExecuteHsBin_IMPL` region-copy loop are skipped.
+/// Instead of passing the allocation handle as `param_10` to
+/// `_nv052341rm`/`_nv026096rm`, `run_image` builds the unpublished
+/// PMU vaspace of `build_pmu_vaspace` in the same allocation and
+/// carries VAs in the descriptor. The region-1 gate is skipped:
+/// Devinit already POSTed and programmed WPR region 1 before this
+/// call.
 #[allow(clippy::too_many_arguments)]
 pub fn load_gp10x_type0<S: Services>(
     io: &mut S,
@@ -1082,6 +1197,7 @@ pub fn load_gp10x_type0<S: Services>(
     falcon: &mut PmuFalcon,
     pmu_state: &mut PmuState,
     inputs: &Inputs,
+    vaspace_storage: Option<&mut [u8]>,
 ) -> Result<NvStatus, Error> {
     if inputs.acr.byte_391 || inputs.acr.byte_38b || inputs.acr.byte_38a || inputs.acr.byte_380 {
         return Err(Error::Unsupported(Unsupported::SecondImage));
@@ -1090,7 +1206,20 @@ pub fn load_gp10x_type0<S: Services>(
         return Err(Error::Unsupported(Unsupported::Preamble));
     }
     run_image(
-        io, pack, workspace, image, scratch, falcon, pmu_state, inputs, 0, 1, 0x82, false, 2,
+        io,
+        pack,
+        workspace,
+        image,
+        scratch,
+        falcon,
+        pmu_state,
+        inputs,
+        0,
+        1,
+        0x82,
+        false,
+        2,
+        vaspace_storage,
     )
 }
 
@@ -1116,7 +1245,11 @@ fn run_image<S: Services>(
     tag: u32,
     check_region: bool,
     flags: u32,
+    mut vaspace_storage: Option<&mut [u8]>,
 ) -> Result<NvStatus, Error> {
+    if image_type == 0 && vaspace_storage.is_none() {
+        return Err(Error::Buffer);
+    }
     let acr = inputs.acr;
     if acr.byte_391 {
         return Err(Error::Unsupported(Unsupported::ImageType));
@@ -1152,6 +1285,19 @@ fn run_image<S: Services>(
         return Err(Error::Unsupported(Unsupported::SecondImage));
     }
     let bytes = image.bytes.wrapping_add(0xff) & !0xff;
+    // Type 0 needs the PMU vaspace `_nv052341rm` builds; append its six
+    // pages to the same allocation, after the image, page-aligned.
+    let vaspace = image_type == 0;
+    let tables_offset: u64 = if vaspace {
+        (u64::from(bytes) + 0xfff) & !0xfff
+    } else {
+        0
+    };
+    let total = if vaspace {
+        tables_offset + PMU_VASPACE_BYTES as u64
+    } else {
+        u64::from(bytes)
+    };
     let source = image
         .prepared
         .image
@@ -1159,7 +1305,7 @@ fn run_image<S: Services>(
         .ok_or(Error::Layout)?;
     let layout = image.prepared.layout.0;
     let allocation = match io.descriptor_create(DescriptorRequest {
-        bytes: u64::from(bytes),
+        bytes: total,
         alignment: 0x100,
         contiguous: true,
         space: acr_load::SPACE_SYSTEM,
@@ -1178,20 +1324,34 @@ fn run_image<S: Services>(
         let mapped = io.map(allocation, 0)?;
         if mapped {
             io.store_words(allocation, 0, source)?;
+            if vaspace {
+                let Some(storage) = vaspace_storage.take() else {
+                    break 'run acr_load::NO_MEMORY;
+                };
+                build_pmu_vaspace(address, image.bytes, address + tables_offset, storage)?;
+                io.store_words(allocation, tables_offset, storage)?;
+            }
             io.unmap(allocation, 0)?;
         }
         io.gpu_section(false)?;
         if !mapped {
             break 'run acr_load::NO_MEMORY;
         }
+        // Type 0: the descriptor carries VAs into the vaspace; the
+        // other types keep the allocation's bus address.
+        let (va, data) = if vaspace {
+            (PMU_VASPACE_VA, PMU_VASPACE_VA + u64::from(layout[2]))
+        } else {
+            (address, address.wrapping_add(u64::from(layout[2])))
+        };
         let mut descriptor = [0u8; 0x54];
         for (offset, value) in [
             (0x04, inputs.stale[0]),
             (0x08, inputs.stale[1]),
             (0x0c, inputs.stale[2]),
             (0x20, index_word),
-            (0x24, address as u32),
-            (0x28, (address >> 32) as u32),
+            (0x24, va as u32),
+            (0x28, (va >> 32) as u32),
             (0x2c, layout[0]),
             (0x30, layout[1]),
             (0x34, layout[5]),
@@ -1201,7 +1361,6 @@ fn run_image<S: Services>(
         ] {
             acr_load::put(&mut descriptor, offset, value);
         }
-        let data = address.wrapping_add(u64::from(layout[2]));
         acr_load::put(&mut descriptor, 0x40, data as u32);
         acr_load::put(&mut descriptor, 0x44, (data >> 32) as u32);
         acr_load::put(&mut descriptor, 0x48, layout[3]);
@@ -1214,31 +1373,6 @@ fn run_image<S: Services>(
         if inputs.memory_8ccf {
             io.memory_slot_f10()?;
         }
-        if image_type == 0 {
-            // `_nv052272rm` (only when the launch flag `param_7` is
-            // set, as for type 0): program the PMU DMA base from the
-            // image address. The stock code uses the VA returned by
-            // `_nv052341rm`; here the allocation's bus address is
-            // used, the form the type-6/Devinit descriptor already
-            // carries at `+0x24`.
-            let falcon = pmu();
-            let value = flcn::rd(io, &falcon, 0x48)?;
-            flcn::wr(io, &falcon, 0x48, value | 1)?;
-            let value = flcn::rd(io, &falcon, 0x90)?;
-            flcn::wr(io, &falcon, 0x90, value | 0x10000)?;
-            let cache = if inputs.gpu_914 { inputs.gpu_252c } else { 1 };
-            let cache_bits: u32 = match cache {
-                2 => 0,
-                1 => 0x2000_0000,
-                _ => 0x3000_0000,
-            };
-            flcn::wr(
-                io,
-                &falcon,
-                0x54,
-                (((address >> 12) & 0x0fff_ffff) | u64::from(cache_bits) | 0x4000_0000) as u32,
-            )?;
-        }
         let status = launch(
             io,
             pack,
@@ -1248,6 +1382,11 @@ fn run_image<S: Services>(
             pmu_state,
             inputs,
             &descriptor,
+            if vaspace {
+                Some(address + tables_offset)
+            } else {
+                None
+            },
             image_type,
             true,
         )?;
