@@ -79,16 +79,22 @@ authentication/startup or expected a different input. Suspects in
 
 ## Next implementation steps (before any hardware run)
 
-1. Map `_nv052043rm`'s section handling for the descriptor built by
-   `_nv016741rm` (descriptor `+0x20` count, `+0x24`/`+0x28` sizes,
-   `+0x30` layout copy, `+0x40`/`+0x48` data words) against
-   `acr_unload::launch` / `acr_load::run_hs`, including the region
-   gather (`_nv016753rm`, OBJACR `+0x110`) into the in-image
-   descriptor at `image + 0x200 + layout[2]`.
-2. Implement GP10x ACR HS preparation + launch reusing
-   `nvdec_hs_run::prepare_tagged` / `acr_unload::launch`, with a
-   Unicorn oracle for the MMIO sequence; replace the direct-SEC2
-   `run_legacy_acr_hs_falcon`.
-3. Only then address FECS start and GR golden-context load for GP10x,
-   which do not exist in the tree (`gr_bringup.rs` / `pmu_bringup.rs`
-   are GV100-only).
+1. **Pivot: implement the Load, not the Unload.** `_nv016931rm` →
+   `_nv016741rm` (type 0/3/4, PMU `+0x2e0` launch with region
+   gather via OBJACR `+0x110` / `_nv016753rm`) is the first-open
+   ACR Load. `_nv016972rm` (type 6) is the Unload (clears protected
+   regions); `load_gp10x` currently implements the Unload, which is
+   why FECS never starts. Model the type-0 bundle getters
+   (OBJACR `+0x270`/`+0x210`/`+0x200`) for GP102..GP108 in
+   `_nv016731rm`/`_nv005947rm`, then port `acr_load::run_hs`
+   (GV100, type 1) to GP10x (bundle `0x1143150`, type 0).
+2. With the Load running, address FECS start and GR golden-context
+   load for GP10x, which do not exist in the tree
+   (`gr_bringup.rs` / `pmu_bringup.rs` are GV100-only).
+
+## Also fixed this session
+
+- `acr_wpr_region::data` now reads until the low nibble echoes the
+  index (`_nv016948rm`); a single read returns the previously
+  latched entry. The adapter_start WPR1 query is skipped for SEC2
+  targets so `_nv016925rm` is the first WPR_INFO access.
