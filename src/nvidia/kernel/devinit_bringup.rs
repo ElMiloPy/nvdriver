@@ -2117,6 +2117,14 @@ pub(crate) fn gp10x_acr_load(
     unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, code) };
     let dma = io.dma.take();
     drop(io);
+    // Diagnostic: PMU CPUCTL (halted bit 0x10) and MAILBOX0 after the
+    // load, to tell a halted HS from one hung on a DMA wait.
+    if let Ok(cpuctl) = guard.read(0x10_a100) {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0010, cpuctl) };
+    }
+    if let Ok(mailbox) = guard.read(0x10_a040) {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0011, mailbox) };
+    }
     if let Some(dma) = dma {
         let _ = dma.close();
     }
