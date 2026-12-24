@@ -206,6 +206,62 @@ fn gp10x_load_refuses_sec2_direct_and_second_image_gates() {
     );
 }
 
+#[test]
+fn gp10x_type0_load_refuses_sec2_direct_gate() {
+    let bytes = gp10x_pack();
+    let pack = Pack::parse(&bytes).unwrap();
+    let mut io = model("fail=", "10ac08=0", "", &[]);
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0u8; scratch_bytes_gp10x(&pack).unwrap()];
+    let (mut image, rest) = prepare_gp10x(&mut io, &pack, &mut workspace, &mut scratch)
+        .unwrap()
+        .unwrap();
+    let mut inputs = Inputs {
+        acr: AcrBytes::GP10X,
+        gpu: GpuFlags {
+            byte_915: true,
+            byte_917: false,
+            byte_918: false,
+            byte_919: false,
+            byte_926: false,
+        },
+        gpu_91d: false,
+        gpu_69e4: 0,
+        gpu_22c0_1eb: false,
+        gpu_914: false,
+        gpu_252c: 0,
+        gpu_97c: false,
+        gpu_4de4: false,
+        gpu_e00: 0,
+        gpu_997: false,
+        mc_present: true,
+        pmu_9a2: false,
+        pmu_state: 0,
+        gpu_1e70_108: false,
+        lpwr_234: false,
+        memory_8ccf: false,
+        vbios_2d8: false,
+        clock: clock_gating::Inputs {
+            gpu_22c8: Some(clock_gating::Object22c8 {
+                ptr_11c0: false,
+                byte_269: false,
+                byte_280: false,
+                child_11d8: None,
+            }),
+            gpu_6d41: false,
+        },
+        stale: [0; 5],
+        max_imem_words: 0x1_0000,
+    };
+    inputs.acr.byte_38b = true;
+    let mut falcon = PmuFalcon::default();
+    let mut pmu = PmuState::default();
+    assert_eq!(
+        load_gp10x_type0(&mut io, &pack, &mut workspace, &mut image, rest, &mut falcon, &mut pmu, &inputs),
+        Err(Error::Unsupported(Unsupported::SecondImage))
+    );
+}
+
 /// The gate on the readings of transcript lines 37715 to 37722 (OBJACR
 /// PreInitLocked reaches it at first open) and on those the traced Load left.
 #[test]

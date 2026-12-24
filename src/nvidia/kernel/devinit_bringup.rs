@@ -2026,13 +2026,13 @@ mod rom_capture_tests {
 /// Run GP104 Devinit before Pascal runtime or framebuffer discovery.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-/// GP102..GP108 ACR load (`_nv016972rm`): prepare the bundle `0x1143150`
-/// HS image and launch it through the PMU (`_nv052043rm`, type 6) with
-/// the image placed in system memory. Replaces the direct-SEC2-IMEM
-/// loader, which the stock driver does not use for this chip family.
-/// Returns the executed status as `0` on success; preparation refusal
-/// (missing records, region 1 unset) also returns `0`, matching the
-/// original's no-op paths.
+/// GP102..GP108 ACR **Load** (`_nv016931rm` → `_nv016741rm`, image
+/// type 0): prepare the bundle `0x1143150` HS image and launch it
+/// through the PMU (`_nv052043rm`) with the image placed in system
+/// memory. Replaces the direct-SEC2-IMEM loader, which the stock
+/// driver does not use for this chip family. Returns the executed
+/// status as `0` on success; preparation refusal (missing records)
+/// also returns `0`, matching the original's no-op paths.
 #[inline(never)]
 pub(crate) fn gp10x_acr_load(
     guard: &mut LockedGpuRegisters,
@@ -2086,7 +2086,7 @@ pub(crate) fn gp10x_acr_load(
     };
     let status: Result<u32, u32> =
         match acr_unload::prepare_gp10x(&mut io, pack, ws, scratch.as_mut_slice()) {
-            Ok(Ok((mut image, rest))) => acr_unload::load_gp10x(
+            Ok(Ok((mut image, rest))) => acr_unload::load_gp10x_type0(
                 &mut io,
                 pack,
                 ws,
