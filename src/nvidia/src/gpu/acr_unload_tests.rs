@@ -50,6 +50,9 @@ fn inputs_of(model: &Model) -> Inputs {
         gpu_22c0_1eb: flag("o1eb"),
         gpu_914: flag("g914"),
         gpu_252c: model.n("g252c"),
+        gpu_429: false,
+        gpu_916: false,
+        gpu_998: false,
         gpu_97c: flag("g97c"),
         gpu_4de4: flag("g4de4"),
         gpu_e00: model.n("ge00") as u16,
@@ -171,6 +174,9 @@ fn gp10x_load_refuses_sec2_direct_and_second_image_gates() {
         gpu_22c0_1eb: false,
         gpu_914: false,
         gpu_252c: 0,
+        gpu_429: false,
+        gpu_916: false,
+        gpu_998: false,
         gpu_97c: false,
         gpu_4de4: false,
         gpu_e00: 0,
@@ -251,6 +257,9 @@ fn gp10x_type0_load_refuses_sec2_direct_gate() {
         gpu_22c0_1eb: false,
         gpu_914: false,
         gpu_252c: 0,
+        gpu_429: false,
+        gpu_916: false,
+        gpu_998: false,
         gpu_97c: false,
         gpu_4de4: false,
         gpu_e00: 0,
@@ -982,7 +991,14 @@ fn gp104_devinit_launch_matches_original() {
 #[test]
 fn pmu_vaspace_maps_image_at_first_va_page() {
     let mut storage = [0u8; PMU_VASPACE_BYTES];
-    build_pmu_vaspace(0x1_0000_0000, 0x4520, 0x1_0000_6000, crate::mmu::ramin::Aperture::SystemCoherent, &mut storage).unwrap();
+    build_pmu_vaspace(
+        0x1_0000_0000,
+        0x4520,
+        0x1_0000_6000,
+        crate::mmu::ramin::Aperture::SystemCoherent,
+        &mut storage,
+    )
+    .unwrap();
     // VA limit word in the instance page.
     assert_eq!(crate::le::u64(&storage, 0x208), PMU_VASPACE_LIMIT);
     // PDB low: SystemCoherent aperture (2), version 2 (0x400), 64 KiB
@@ -1026,5 +1042,29 @@ fn pmu_vaspace_maps_image_at_first_va_page() {
     assert_ne!(crate::le::u64(&storage, 5 * 0x1000 + 4 * 8), 0);
     assert_eq!(crate::le::u64(&storage, 5 * 0x1000 + 6 * 8), 0);
     let mut bad = [0u8; PMU_VASPACE_BYTES];
-    assert!(build_pmu_vaspace(0x1_0000_0001, 0x1000, 0x1_0000_6000, crate::mmu::ramin::Aperture::SystemCoherent, &mut bad).is_err());
+    assert!(build_pmu_vaspace(
+        0x1_0000_0001,
+        0x1000,
+        0x1_0000_6000,
+        crate::mmu::ramin::Aperture::SystemCoherent,
+        &mut bad
+    )
+    .is_err());
+}
+
+#[test]
+fn pmu_c20_cache_bits_follow_the_original_selection() {
+    // Mirrors tools/check_gpu_pmu_c20_binary.py.
+    let bits = pmu_c20_cache_bits;
+    assert_eq!(bits(true, false, 0, true, false), 0);
+    assert_eq!(bits(false, false, 0, true, false), 0x3000_0000);
+    assert_eq!(bits(false, true, 0, true, false), 0x2000_0000);
+    assert_eq!(bits(false, true, 7, true, false), 0x3000_0000);
+    assert_eq!(bits(false, false, 7, true, false), 0x3000_0000);
+    assert_eq!(bits(true, true, 7, true, false), 0);
+    // The InitLocked _nv052295rm override: +916 clear and +998 set
+    // forces cache bits 0 regardless of the _nv052273rm selection.
+    assert_eq!(bits(false, true, 0, false, true), 0);
+    assert_eq!(bits(false, false, 0, false, true), 0);
+    assert_eq!(bits(false, true, 0, false, false), 0x2000_0000);
 }

@@ -1677,6 +1677,11 @@ pub(crate) fn unload_inputs(
         gpu_22c0_1eb: false,
         gpu_914: software.gpu_914,
         gpu_252c: extra.gpu_252c,
+        // Not decoded for this board; with +998 clear the InitLocked
+        // _nv052295rm override does not fire.
+        gpu_429: false,
+        gpu_916: false,
+        gpu_998: false,
         gpu_97c: extra.gpu_97c,
         gpu_4de4: software.gpu_4de4 & 0xff != 0,
         gpu_e00: extra.gpu_e00,

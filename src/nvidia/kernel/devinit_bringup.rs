@@ -483,6 +483,13 @@ pub(crate) fn gp104_devinit_inputs() -> acr_unload::Inputs {
         gpu_22c0_1eb: false,
         gpu_914: false,
         gpu_252c: 0,
+        // GPU+429 is not decoded for GP104; the _nv052273rm selection
+        // below takes the GPU+914-clear branch. GPU+916/GPU+998 are
+        // likewise undecoded: with +998 clear the InitLocked
+        // _nv052295rm override does not fire.
+        gpu_429: false,
+        gpu_916: false,
+        gpu_998: false,
         // _nv028520rm skips ICD halt when byte_3b6 is set and Devinit is not
         // yet complete (0x2240c bit 1 == 0), which is always true here.
         gpu_97c: false,
@@ -707,6 +714,9 @@ pub(crate) fn cold_post_if_needed(
         gpu_22c0_1eb: false,
         gpu_914: false,
         gpu_252c: 0,
+        gpu_429: false,
+        gpu_916: false,
+        gpu_998: false,
         // _nv028520rm skips ICD halt when byte_3b6 is set and Devinit is not
         // yet complete (0x2240c bit 1 == 0), which is always true here.
         gpu_97c: true,
