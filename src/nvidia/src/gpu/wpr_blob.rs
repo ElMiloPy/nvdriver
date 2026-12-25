@@ -974,9 +974,14 @@ fn compose_clients(
     } else {
         None
     };
-    let graphics_policy = Policy {
-        falcon_3a2: !build.eager_graphics,
-        ..LAZY_BOOTSTRAP
+    let graphics_policy = if build.eager_graphics {
+        Policy {
+            bootstrap_owner: BootstrapOwner::None,
+            falcon_3a2: false,
+            ..LAZY_BOOTSTRAP
+        }
+    } else {
+        LAZY_BOOTSTRAP
     };
     let mut gpccs = Client {
         entry: Entry::from_plan(parts.gpccs, graphics_policy),

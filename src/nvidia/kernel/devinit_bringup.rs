@@ -423,6 +423,26 @@ fn stage_gp104_wpr_shadow(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn start_gp104_fecs_gpccs(guard: &mut LockedGpuRegisters, pci: *mut c_void) {
+    let wpr_start = guard
+        .write(0x100_cd4, 2)
+        .and_then(|()| guard.read(0x100_cd4))
+        .unwrap_or(0);
+    let wpr_end = guard
+        .write(0x100_cd4, 3)
+        .and_then(|()| guard.read(0x100_cd4))
+        .unwrap_or(0);
+    let fecs_sctl = guard.read(0x40_9240).unwrap_or(0);
+    let fecs_bootvec = guard.read(0x40_9104).unwrap_or(0);
+    let gpccs_sctl = guard.read(0x41_a240).unwrap_or(0);
+    let ctxsw_rst = guard.read(0x40_9614).unwrap_or(0);
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4449_0022, wpr_start);
+        nv_rs_bringup_note(pci, 0x4449_0023, wpr_end);
+        nv_rs_bringup_note(pci, 0x4449_0024, fecs_sctl);
+        nv_rs_bringup_note(pci, 0x4449_0026, fecs_bootvec);
+        nv_rs_bringup_note(pci, 0x4449_0027, gpccs_sctl);
+        nv_rs_bringup_note(pci, 0x4449_0028, ctxsw_rst);
+    }
     let _ = guard.write(0x40_9840, 0);
     let _ = guard.write(0x40_9800, 0);
     if let Ok(v) = guard.read(0x40_910c) {
@@ -440,9 +460,11 @@ fn start_gp104_fecs_gpccs(guard: &mut LockedGpuRegisters, pci: *mut c_void) {
         mb0 = guard.read(0x40_9800).unwrap_or(0);
     }
     let mb6 = guard.read(0x40_9818).unwrap_or(0);
+    let fecs_cpuctl = guard.read(0x40_9100).unwrap_or(0);
     unsafe {
         nv_rs_bringup_note(pci, 0x4449_0020, mb0);
         nv_rs_bringup_note(pci, 0x4449_0021, mb6);
+        nv_rs_bringup_note(pci, 0x4449_0025, fecs_cpuctl);
     }
 }
 
