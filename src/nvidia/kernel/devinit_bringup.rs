@@ -177,6 +177,9 @@ pub(crate) struct DevinitIo<'a, R = LockedGpuRegisters> {
     /// Framebuffer instance location for the GP10x type-0 PMU
     /// vaspace tables, written through the PRAMIN window.
     vaspace_fb: Option<u64>,
+    /// PCI token for diagnostic notes, set only by the GP10x ACR
+    /// load path; null where no note is emitted.
+    pci: *mut c_void,
 }
 
 impl<R: RegisterIo> DevinitIo<'_, R> {
@@ -398,23 +401,25 @@ impl<R: RegisterIo> acr_load::Services for DevinitIo<'_, R> {
         // Diagnostic: read back the PDB low word (offset 512) and the
         // first directory entry (page 1, offset 0) so a guest log can
         // tell whether the tables landed where the DMA base points.
-        let pci = self.guard.pci_token();
-        let mut probe = [0u8; 4];
-        let readback = (|| -> Result<(), ()> {
-            window
-                .read(&mut io, address + 512, &mut probe)
-                .map_err(|_| ())?;
-            let pdb_low = u32::from_le_bytes(probe);
-            unsafe { nv_rs_bringup_note(pci, NOTE_VASPACE_PDB, pdb_low) };
-            window
-                .read(&mut io, address + 0x1000, &mut probe)
-                .map_err(|_| ())?;
-            let dir_entry = u32::from_le_bytes(probe);
-            unsafe { nv_rs_bringup_note(pci, NOTE_VASPACE_DIR, dir_entry) };
-            Ok(())
-        })();
-        if readback.is_err() {
-            unsafe { nv_rs_bringup_note(pci, NOTE_VASPACE_READBACK, 0x8000_0001) };
+        if !self.pci.is_null() {
+            let pci = self.pci;
+            let mut probe = [0u8; 4];
+            let readback = (|| -> Result<(), ()> {
+                window
+                    .read(&mut io, address + 512, &mut probe)
+                    .map_err(|_| ())?;
+                let pdb_low = u32::from_le_bytes(probe);
+                unsafe { nv_rs_bringup_note(pci, NOTE_VASPACE_PDB, pdb_low) };
+                window
+                    .read(&mut io, address + 0x1000, &mut probe)
+                    .map_err(|_| ())?;
+                let dir_entry = u32::from_le_bytes(probe);
+                unsafe { nv_rs_bringup_note(pci, NOTE_VASPACE_DIR, dir_entry) };
+                Ok(())
+            })();
+            if readback.is_err() {
+                unsafe { nv_rs_bringup_note(pci, NOTE_VASPACE_READBACK, 0x8000_0001) };
+            }
         }
         Ok(())
     }
@@ -788,6 +793,7 @@ pub(crate) fn cold_post_if_needed(
         dma: None,
         image: None,
         vaspace_fb: None,
+        pci: core::ptr::null_mut(),
     };
     let res = acr_unload::gv100_devinit_on_pmu(
         &mut io,
@@ -964,6 +970,7 @@ fn run_gp104_devinit(
         dma: None,
         image: None,
         vaspace_fb: None,
+        pci: core::ptr::null_mut(),
     };
     io.guard
         .devinit_progress()
@@ -2176,6 +2183,7 @@ pub(crate) fn gp10x_acr_load(
         dma: Some(dma),
         image: None,
         vaspace_fb: Some(VASPACE_FB),
+        pci,
     };
     let status: Result<u32, u32> =
         match acr_unload::prepare_gp10x(&mut io, pack, ws, scratch.as_mut_slice()) {
@@ -2365,6 +2373,7 @@ mod tests {
             dma: None,
             image: None,
             vaspace_fb: None,
+            pci: core::ptr::null_mut(),
         };
 
         let word = acr_load::Services::vbios_slot_238(&mut io, 1).unwrap();
@@ -2383,6 +2392,7 @@ mod tests {
             dma: None,
             image: None,
             vaspace_fb: None,
+            pci: core::ptr::null_mut(),
         };
         let mut clock = crate::clock::LinuxClock;
         let started = clock.monotonic_ns();
