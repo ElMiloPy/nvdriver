@@ -398,6 +398,21 @@ impl<R: RegisterIo> acr_load::Services for DevinitIo<'_, R> {
         window
             .write(&mut io, address, tables)
             .map_err(|_| NvStatus(0xffff))?;
+        // Flush NV_PBUS_FB_FLUSH (0x70000) so all PRAMIN-written vaspace pages
+        // are visible in VRAM before PMU launches.
+        use nv_rs_core::mmu::pramin::Registers as _;
+        io.write32(nv_rs_core::mmu::bar2_setup::FLUSH, 1)?;
+        let mut flushed = false;
+        for _ in 0..10_000u32 {
+            let v = io.read32(nv_rs_core::mmu::bar2_setup::FLUSH)?;
+            if v != u32::MAX && (v & 3) == 0 {
+                flushed = true;
+                break;
+            }
+        }
+        if !flushed {
+            return Err(NvStatus(0x65));
+        }
         // Diagnostic: read back the PDB low word (offset 512) and the
         // first directory entry (page 1, offset 0) so a guest log can
         // tell whether the tables landed where the DMA base points.
@@ -2175,6 +2190,10 @@ pub(crate) fn gp10x_acr_load(
     }
     let mut inputs = gp104_devinit_inputs();
     inputs.acr = acr_unload::AcrBytes::GP10X;
+    // VASPACE_FB places the PMU instance block and page tables in VRAM, matching
+    // stock _nv052295rm mode 0 override (gpu_916=false, gpu_998=true -> c20+0x84=0
+    // -> 0x10a054 TARGET=0 LOCAL_FB) instead of 0x3000_0000 (SYS_MEM_NONCOHERENT).
+    inputs.gpu_998 = true;
     let mut falcon = acr_unload::PmuFalcon::default();
     let mut pmu_state = acr_unload::PmuState::default();
     let mut io = DevinitIo {
