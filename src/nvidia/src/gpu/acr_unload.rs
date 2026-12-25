@@ -1183,7 +1183,7 @@ fn unlock<S: Services>(
     }
     run_image(
         io, pack, workspace, image, scratch, falcon, pmu_state, inputs, IMAGE_TYPE, DMA_INDEX,
-        TAG_IMAGE, true, 0, None, None,
+        TAG_IMAGE, true, 0, None, None, None,
     )
 }
 
@@ -1216,7 +1216,7 @@ pub fn load_gp10x<S: Services>(
     // `+0x38b` set, which is refused above.
     run_image(
         io, pack, workspace, image, scratch, falcon, pmu_state, inputs, IMAGE_TYPE, DMA_INDEX,
-        TAG_IMAGE, true, 0, None, None,
+        TAG_IMAGE, true, 0, None, None, None,
     )
 }
 
@@ -1246,6 +1246,7 @@ pub fn load_gp10x_type0<S: Services>(
     inputs: &Inputs,
     vaspace_storage: Option<&mut [u8]>,
     vaspace_tables: Option<u64>,
+    wpr: Option<super::gp106_acr::WprRegion>,
 ) -> Result<NvStatus, Error> {
     if inputs.acr.byte_391 || inputs.acr.byte_38b || inputs.acr.byte_38a || inputs.acr.byte_380 {
         return Err(Error::Unsupported(Unsupported::SecondImage));
@@ -1269,6 +1270,7 @@ pub fn load_gp10x_type0<S: Services>(
         2,
         vaspace_storage,
         vaspace_tables,
+        wpr,
     )
 }
 
@@ -1296,6 +1298,7 @@ fn run_image<S: Services>(
     flags: u32,
     mut vaspace_storage: Option<&mut [u8]>,
     vaspace_tables: Option<u64>,
+    wpr: Option<super::gp106_acr::WprRegion>,
 ) -> Result<NvStatus, Error> {
     if image_type == 0 && (vaspace_storage.is_none() || vaspace_tables.is_none()) {
         return Err(Error::Buffer);
@@ -1328,6 +1331,10 @@ fn run_image<S: Services>(
         },
     )
     .map_err(Error::Signature)?;
+    if let Some(region) = wpr {
+        super::gp106_acr::patch_wpr(prepared.image, prepared.layout, region)
+            .map_err(|_| Error::Layout)?;
+    }
     if acr.byte_390 && io.vbios_slot_270()? {
         return Err(Error::Unsupported(Unsupported::SecondImage));
     }

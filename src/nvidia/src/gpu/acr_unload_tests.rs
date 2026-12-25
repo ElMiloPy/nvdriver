@@ -297,7 +297,8 @@ fn gp10x_type0_load_refuses_sec2_direct_gate() {
             &mut pmu,
             &inputs,
             None,
-            None
+            None,
+            None,
         ),
         Err(Error::Unsupported(Unsupported::SecondImage))
     );

@@ -607,6 +607,62 @@ fn nvdec_absence_and_alternate_selection_are_distinct() {
 
 #[test]
 #[ignore = "set NV_RS_GP104_WPR_FIRMWARE to gp104-runtime.fw from extract_gv100_firmware.py --family gp104-runtime"]
+fn gp104_eager_graphics_clears_lazy_bootstrap_for_fecs_and_gpccs() {
+    let bytes = std::fs::read(std::env::var_os("NV_RS_GP104_WPR_FIRMWARE").unwrap()).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    let firmware = super::Firmware::Gp104;
+    let mut workspace = Box::new(Workspace::new());
+    let inputs = super::Inputs {
+        region_base: 0x1_defe_0000,
+        pmu_debug_word: 0,
+        pmu_hwcfg: 0x0010_0080,
+        sec2_hwcfg: 0x0010_0080,
+        nvdec_select_word: None,
+    };
+    let mut scratch = vec![0; firmware.scratch_bytes(&pack, None).unwrap()];
+    let mut lazy_img = vec![0u8; 0xa0000];
+    let mut eager_img = vec![0u8; 0xa0000];
+    let mut lazy_composed = Composed::EMPTY;
+    let mut eager_composed = Composed::EMPTY;
+    firmware
+        .compose_into(
+            &pack,
+            &inputs,
+            &mut workspace,
+            &mut scratch,
+            &mut lazy_img,
+            &mut lazy_composed,
+        )
+        .unwrap();
+    firmware
+        .compose_eager_graphics_into(
+            &pack,
+            &inputs,
+            &mut workspace,
+            &mut scratch,
+            &mut eager_img,
+            &mut eager_composed,
+        )
+        .unwrap();
+    assert_eq!(lazy_composed.total_bytes, eager_composed.total_bytes);
+    assert_eq!(
+        lazy_composed.request.allocation_bytes,
+        eager_composed.request.allocation_bytes
+    );
+    for (img, expected_gfx_lazy) in [(&lazy_img, 1u32), (&eager_img, 0u32)] {
+        for slot in 0..super::MAX_CLIENTS {
+            let base = slot * 24;
+            let falcon_id = u32::from_le_bytes(img[base..base + 4].try_into().unwrap());
+            let lazy = u32::from_le_bytes(img[base + 12..base + 16].try_into().unwrap());
+            if falcon_id == super::FALCON_FECS || falcon_id == super::FALCON_GPCCS {
+                assert_eq!(lazy, expected_gfx_lazy, "falcon_id={falcon_id}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "set NV_RS_GP104_WPR_FIRMWARE to gp104-runtime.fw from extract_gv100_firmware.py --family gp104-runtime"]
 fn gp104_images_match_the_original_with_and_without_nvdec() {
     let bytes = std::fs::read(std::env::var_os("NV_RS_GP104_WPR_FIRMWARE").unwrap()).unwrap();
     let pack = Pack::parse(&bytes).unwrap();
