@@ -1210,3 +1210,74 @@ fn gather_copy_engine_branch_matches_nv016753rm() {
     let st_err = gather(&mut io, &regions, props, &mut desc, &mut shadow_buf).unwrap();
     assert_eq!(st_err, NvStatus(0x56));
 }
+
+#[test]
+#[ignore = "requires target/firmware/nvidia-rs/580.178.04/gp104-runtime.fw"]
+fn run_hs_gp10x_executes_against_gp104_runtime_pack() {
+    use crate::gpu::gp106_acr;
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/firmware/nvidia-rs/580.178.04/gp104-runtime.fw");
+    let raw = std::fs::read(&path).expect("read gp104-runtime.fw");
+    let pack = Pack::parse(&raw).expect("parse gp104-runtime.fw");
+    assert!(gp106_acr::records_present(&pack));
+    let hs_len = gp106_acr::scratch_bytes(&pack).expect("hs scratch");
+    let loader_len = gp106_acr::loader_scratch_bytes(&pack).expect("loader scratch");
+    let mut hs_scratch = vec![0u8; hs_len];
+    let mut loader_scratch = vec![0u8; loader_len];
+    let mut ws = Box::new(Workspace::new());
+    let mut io = model(
+        "fail= ia=0 ix=2f ba=0 bx=e va=1000 k1=0 v238=0 g6=0 buffer=0",
+        "10ac08=0 80=8f 20c=0 200=1fec9ff1 87000=0 87004=0 87008=8 87014=0 87040=0 87044=0 87048=0 87054=0 87058=0 87084=0 87090=0 870a4=0 87100=10 87104=0 87108=100 8710c=0 87114=0 8711c=0 8712c=0 87130=0 87180=0 87184=0 87188=0 8718c=0 871c0=0 87268=0 873c0=0 87604=0",
+        "",
+        &[],
+    );
+    io.reads.insert(0x870dc, vec![0x5000, 0]);
+    io.addresses = vec![0x0001_ffd2_0000, 0x0001_ffd1_0000];
+    let image = gp106_acr::prepare(&mut io, &pack, &mut ws, &mut hs_scratch)
+        .expect("gp106_acr::prepare err")
+        .expect("gp106_acr::prepare status");
+    assert_eq!(
+        image.bytes.len() & 0xff,
+        0,
+        "gp106_acr image len {} not 256-byte aligned",
+        image.bytes.len()
+    );
+    let region = gp106_acr::WprRegion {
+        primary: 0x0001_ffe0_0000,
+        shadow: 0x0001_ffd6_0000,
+        bytes: 0xa_0000,
+        attributes: [0xc, 0xc],
+    };
+    gp106_acr::patch_wpr(image.bytes, image.layout, region).expect("patch_wpr");
+    let mut falcon = gv100_sec2(0);
+    let mut state = Sec2State::default();
+    let inputs = RunInputs {
+        properties: Properties::GV100_CPU_COPY,
+        gpu: GpuFlags {
+            byte_915: true,
+            byte_917: false,
+            byte_918: false,
+            byte_919: false,
+            byte_926: false,
+        },
+        mc_present: true,
+        gpu_91c: false,
+        gpu_997: false,
+        gpu_1e70_108: false,
+        lpwr_234: false,
+        instance_space: SPACE_FRAMEBUFFER,
+        stale: [0; 3],
+        max_imem_words: 0x1_0000,
+    };
+    let status = run_hs_gp10x(
+        &mut io,
+        &pack,
+        &mut ws,
+        &mut loader_scratch,
+        &image,
+        &mut falcon,
+        &mut state,
+        &inputs,
+    );
+    assert_eq!(status, Ok(NvStatus::OK));
+}

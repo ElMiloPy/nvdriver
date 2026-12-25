@@ -428,6 +428,7 @@ fn stage_gp104_wpr_shadow(
 #[cfg(not(nv_rs_edu_guest))]
 struct Sec2AcrIo<'a> {
     guard: &'a mut LockedGpuRegisters,
+    sec2: nv_rs_core::gpu::gp106_sec2_inputs::Sec2,
     hs_image_fb: u64,
     hs_image_bytes: u32,
     vaspace_fb: u64,
@@ -502,8 +503,19 @@ impl flcn::Io for Sec2AcrIo<'_> {
     fn timeout_check(&mut self, token: &mut u64, _line: u32) -> Result<NvStatus, NvStatus> {
         Ok(timeout_check_default(token))
     }
-    fn fifo_lookup(&mut self, _: u32, _: u32, _: u32) -> Result<Result<u32, NvStatus>, NvStatus> {
-        Err(NvStatus::NOT_SUPPORTED)
+    fn fifo_lookup(
+        &mut self,
+        input_type: u32,
+        input: u32,
+        output_type: u32,
+    ) -> Result<Result<u32, NvStatus>, NvStatus> {
+        match (input_type, input, output_type) {
+            (0, acr_load::SEC2_ENGINE, 8) => Ok(Ok(self.sec2.mc_engine)),
+            (8, engine, 6) if engine == self.sec2.mc_engine => {
+                Ok(Ok(u32::from(self.sec2.reset_bit)))
+            }
+            _ => Err(NvStatus::NOT_SUPPORTED),
+        }
     }
     fn gpu_section(&mut self, _: bool) -> Result<(), NvStatus> {
         Ok(())
@@ -666,7 +678,21 @@ fn run_gp104_sec2_acr(
     region: nv_rs_core::gpu::gp106_acr::WprRegion,
     pci: *mut c_void,
 ) -> Result<u32, i32> {
-    use nv_rs_core::gpu::gp106_acr;
+    use nv_rs_core::gpu::{gp106_acr, gp106_sec2_inputs};
+    let sec2 = match gp106_sec2_inputs::read(guard) {
+        Ok(sec2) => sec2,
+        Err(err) => {
+            let code = match err {
+                gp106_sec2_inputs::Error::Register(_) => 0x8000_00e1,
+                gp106_sec2_inputs::Error::Pbdma => 0x8000_00e2,
+                gp106_sec2_inputs::Error::Format => 0x8000_00e3,
+                gp106_sec2_inputs::Error::Absent => 0x8000_00e4,
+                gp106_sec2_inputs::Error::Changed => 0x8000_00e5,
+            };
+            unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, code) };
+            return Ok(code);
+        }
+    };
     let hs_len = gp106_acr::scratch_bytes(pack).map_err(|_| -22)?;
     let loader_len = gp106_acr::loader_scratch_bytes(pack).map_err(|_| -22)?;
     let mut hs_scratch = HeapBuf::alloc(hs_len).ok_or(-12)?;
@@ -706,6 +732,7 @@ fn run_gp104_sec2_acr(
     let code = {
         let mut io = Sec2AcrIo {
             guard,
+            sec2,
             hs_image_fb,
             hs_image_bytes,
             vaspace_fb: sec2_vaspace_fb,
@@ -722,9 +749,22 @@ fn run_gp104_sec2_acr(
             &inputs,
         ) {
             Ok(status) => status.0,
-            Err(_) => 0x8000_00f3,
+            Err(acr_load::Error::Provider(s)) => 0x8001_0000 | (s.0 & 0xffff),
+            Err(acr_load::Error::Buffer) => 0x8002_0000,
+            Err(acr_load::Error::Layout) => 0x8003_0000,
+            Err(acr_load::Error::Falcon(_)) => 0x8004_0000,
+            Err(acr_load::Error::Unsupported(_)) => 0x8005_0000,
+            Err(acr_load::Error::Changed(_)) => 0x8006_0000,
+            Err(acr_load::Error::Signature(_)) => 0x8007_0000,
         }
     };
+    unsafe {
+        nv_rs_bringup_note(
+            pci,
+            0x4449_0016,
+            (u32::from(sec2.reset_bit) << 8) | sec2.mc_engine,
+        );
+    }
     unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, code) };
     if let Ok(cpuctl) = guard.read(acr_load::SEC2_BASE + 0x100) {
         unsafe { nv_rs_bringup_note(pci, 0x4449_0010, cpuctl) };
