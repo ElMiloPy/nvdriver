@@ -914,6 +914,7 @@ pub(super) fn mc_gate<S: Services>(io: &mut S, gpu_997: bool) -> Result<(), Erro
 
 /// Falcon+248, _nv028470rm(gpu, falcon, descriptor, 1, 2, 1, 1, 1, image, 0).
 /// `scratch` holds the two boot loader records.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn launch<S: Services>(
     io: &mut S,
@@ -1301,6 +1302,93 @@ pub fn run_hs<S: Services>(
         }
     }
     release(io, Some(image))?;
+    Ok(status)
+}
+
+/// Run an already-prepared and WPR-patched GP10x HS ACR image
+/// (`gp106_acr::prepare` + `patch_wpr`) on SEC2 (`0x8_7000`) through
+/// `launch` (`_nv028470rm`) and `run_status` (`_nv016730rm`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn run_hs_gp10x<S: Services>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    loader_scratch: &mut [u8],
+    image: &super::gp106_acr::Image<'_>,
+    falcon: &mut Falcon,
+    state: &mut Sec2State,
+    inputs: &RunInputs,
+) -> Result<NvStatus, Error> {
+    let layout = image.layout.0;
+    let bytes = (image.bytes.len() as u32).wrapping_add(0xff) & !0xff;
+    let source = image.bytes.get(..bytes as usize).ok_or(Error::Layout)?;
+    let image_desc = match io.descriptor_create(DescriptorRequest {
+        bytes: u64::from(bytes),
+        alignment: 0x100,
+        contiguous: true,
+        space: SPACE_FRAMEBUFFER,
+        cache: 1,
+        flags: 0,
+    })? {
+        Ok(desc) => desc,
+        Err(status) => return Ok(status),
+    };
+    let mut status = match io.descriptor_allocate(image_desc, TAG_HS_IMAGE)? {
+        Ok(_) => NvStatus::OK,
+        Err(status) => status,
+    };
+    if status == NvStatus::OK {
+        io.gpu_section(true)?;
+        let mapped = io.map(image_desc, 0)?;
+        if mapped {
+            io.copy_to(image_desc, 0, source)?;
+            io.unmap(image_desc, UNMAP_RELEASE)?;
+        }
+        io.gpu_section(false)?;
+        io.bus_flush()?;
+        if !mapped {
+            status = NO_MEMORY;
+        }
+    }
+    if status == NvStatus::OK {
+        let mut descriptor = [0u8; 0x54];
+        for (index, value) in inputs.stale.into_iter().enumerate() {
+            put(&mut descriptor, 4 + index * 4, value);
+        }
+        for (offset, value) in [
+            (0x20, 1),
+            (0x2c, layout[0]),
+            (0x30, layout[1]),
+            (0x34, layout[5]),
+            (0x38, layout[6]),
+            (0x40, layout[2]),
+            (0x48, layout[3]),
+        ] {
+            put(&mut descriptor, offset, value);
+        }
+        if inputs.lpwr_234 {
+            io.lpwr_slot_178()?;
+        }
+        if inputs.gpu_1e70_108 {
+            io.gpu_1e70_slot_100()?;
+        }
+        status = launch(
+            io,
+            pack,
+            workspace,
+            loader_scratch,
+            falcon,
+            state,
+            inputs,
+            &mut descriptor,
+            image_desc,
+        )?;
+        if status == NvStatus::OK {
+            status = run_status(io, falcon)?;
+        }
+    }
+    release(io, Some(image_desc))?;
     Ok(status)
 }
 

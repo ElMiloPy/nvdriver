@@ -254,6 +254,24 @@ impl<R: RegisterIo> clock_gating::Services for DevinitIo<'_, R> {
     }
 }
 
+fn timeout_start_default(microseconds: u32) -> u64 {
+    let mut clock = crate::clock::LinuxClock;
+    let duration = if microseconds == 0 {
+        4_000_000_000
+    } else {
+        u64::from(microseconds) * 1000 + clock.tick_resolution_ns()
+    };
+    clock.monotonic_ns().saturating_add(duration)
+}
+
+fn timeout_check_default(token: &mut u64) -> NvStatus {
+    if crate::clock::LinuxClock.monotonic_ns() >= *token {
+        flcn::TIMEOUT
+    } else {
+        NvStatus::OK
+    }
+}
+
 impl<R: RegisterIo> flcn::Io for DevinitIo<'_, R> {
     type Timeout = u64;
     fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
@@ -264,21 +282,10 @@ impl<R: RegisterIo> flcn::Io for DevinitIo<'_, R> {
         Ok(())
     }
     fn timeout_start(&mut self, microseconds: u32, _flags: u32) -> Result<u64, NvStatus> {
-        let mut clock = crate::clock::LinuxClock;
-        // Default pre-compute Linux timeout from _nv049687.
-        let duration = if microseconds == 0 {
-            4_000_000_000
-        } else {
-            u64::from(microseconds) * 1000 + clock.tick_resolution_ns()
-        };
-        Ok(clock.monotonic_ns().saturating_add(duration))
+        Ok(timeout_start_default(microseconds))
     }
     fn timeout_check(&mut self, token: &mut u64, _line: u32) -> Result<NvStatus, NvStatus> {
-        if crate::clock::LinuxClock.monotonic_ns() >= *token {
-            Ok(flcn::TIMEOUT)
-        } else {
-            Ok(NvStatus::OK)
-        }
+        Ok(timeout_check_default(token))
     }
     fn fifo_lookup(&mut self, _: u32, _: u32, _: u32) -> Result<Result<u32, NvStatus>, NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)
@@ -416,6 +423,316 @@ fn stage_gp104_wpr_shadow(
         bytes: region_bytes,
         attributes: [0xc, 0xc],
     })
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct Sec2AcrIo<'a> {
+    guard: &'a mut LockedGpuRegisters,
+    hs_image_fb: u64,
+    hs_image_bytes: u32,
+    vaspace_fb: u64,
+    vaspace_buf: &'a mut [u8],
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl RegisterIo for Sec2AcrIo<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.guard.read(offset).map_err(|_| NvStatus(0xffff))
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.guard.write(offset, value).map_err(|_| NvStatus(0xffff))
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl clock_gating::Services for Sec2AcrIo<'_> {
+    fn feature_state(&mut self, _feature: u32, _descriptor: u32) -> Result<u32, NvStatus> {
+        Ok(0)
+    }
+    fn record_feature(
+        &mut self,
+        _feature: u32,
+        _descriptor: u32,
+        _flag: bool,
+    ) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn graphics_select(&mut self) -> Result<(), NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+    fn graphics_write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+    fn nv042890(&mut self) -> Result<bool, NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+    fn nv042924(&mut self) -> Result<(), NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+    fn nv042925(&mut self) -> Result<(), NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+    fn child_slot_118(&mut self, _: bool) -> Result<(), NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+    fn child_slot_178(&mut self, _: u32) -> Result<bool, NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+    fn graphics_slot_c78(&mut self) -> Result<u32, NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+    fn graphics_slot_1038(&mut self) -> Result<(), NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl flcn::Io for Sec2AcrIo<'_> {
+    type Timeout = u64;
+    fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+        unsafe { nv_rs_os_busy_us(microseconds) };
+        Ok(())
+    }
+    fn timeout_reset(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn timeout_start(&mut self, microseconds: u32, _flags: u32) -> Result<u64, NvStatus> {
+        Ok(timeout_start_default(microseconds))
+    }
+    fn timeout_check(&mut self, token: &mut u64, _line: u32) -> Result<NvStatus, NvStatus> {
+        Ok(timeout_check_default(token))
+    }
+    fn fifo_lookup(&mut self, _: u32, _: u32, _: u32) -> Result<Result<u32, NvStatus>, NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+    fn gpu_section(&mut self, _: bool) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn lsfm_manages_falcon(&mut self) -> Result<bool, NvStatus> {
+        Ok(false)
+    }
+    fn vbios_slot_270(&mut self) -> Result<bool, NvStatus> {
+        Ok(false)
+    }
+    fn fuse_register_67c(&mut self) -> Result<u32, NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+    fn gpu_slot_3b8(&mut self) -> Result<bool, NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl acr_load::Services for Sec2AcrIo<'_> {
+    type Descriptor = u32;
+    fn descriptor_create(
+        &mut self,
+        request: DescriptorRequest,
+    ) -> Result<Result<u32, NvStatus>, NvStatus> {
+        Ok(Ok(if request.bytes > 0x1000 { 1 } else { 2 }))
+    }
+    fn descriptor_allocate(
+        &mut self,
+        _: u32,
+        tag: u32,
+    ) -> Result<Result<u64, NvStatus>, NvStatus> {
+        match tag {
+            acr_load::TAG_HS_IMAGE => Ok(Ok(self.hs_image_fb)),
+            acr_load::TAG_INSTANCE => Ok(Ok(self.vaspace_fb)),
+            _ => Err(NvStatus::NOT_SUPPORTED),
+        }
+    }
+    fn descriptor_free(&mut self, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn descriptor_destroy(&mut self, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn map(&mut self, _: u32, _: u32) -> Result<bool, NvStatus> {
+        Ok(true)
+    }
+    fn unmap(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn transfer_begin(&mut self, _: u32, _: u32) -> Result<bool, NvStatus> {
+        Ok(true)
+    }
+    fn transfer_end(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn store_words(&mut self, _: u32, _: u64, _: &[u8]) -> Result<(), NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+    fn copy_to(&mut self, _: u32, offset: u64, source: &[u8]) -> Result<(), NvStatus> {
+        pramin_write_and_flush(self.guard, self.hs_image_fb.wrapping_add(offset), source)
+    }
+    fn copy_from(&mut self, _: u32, _: u64, _: &mut [u8]) -> Result<(), NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+    fn fill(&mut self, _: u32, _: u8) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus::OK)
+    }
+    fn os_flush(&mut self, _: u32, _: u64) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn copy_buffer(&mut self, _: u64) -> Result<bool, NvStatus> {
+        Ok(false)
+    }
+    fn bus_flush(&mut self) -> Result<(), NvStatus> {
+        self.guard
+            .write(nv_rs_core::mmu::bar2_setup::FLUSH, 1)
+            .map_err(|_| NvStatus(0xffff))?;
+        for _ in 0..10_000u32 {
+            let v = self
+                .guard
+                .read(nv_rs_core::mmu::bar2_setup::FLUSH)
+                .map_err(|_| NvStatus(0xffff))?;
+            if v != u32::MAX && (v & 3) == 0 {
+                return Ok(());
+            }
+        }
+        Err(NvStatus(0x65))
+    }
+    fn address_space_create(&mut self, _: u64, _: u64, _: u64) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus::OK)
+    }
+    fn address_space_pin(&mut self) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus::OK)
+    }
+    fn instance_block_init(&mut self, _: u32) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus::OK)
+    }
+    fn page_size(&mut self, _: u32) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus::OK)
+    }
+    #[inline(never)]
+    fn address_space_map(&mut self, _: u32, _: u64) -> Result<Result<u64, NvStatus>, NvStatus> {
+        let base = self.vaspace_fb;
+        let pages = [
+            base,
+            base + 0x1000,
+            base + 0x2000,
+            base + 0x3000,
+            base + 0x4000,
+            base + 0x5000,
+        ];
+        let mapping =
+            nv_rs_core::mmu::gp106_sec2::Mapping::new(pages, self.hs_image_fb, self.hs_image_bytes)
+                .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        mapping
+            .prepare(self.vaspace_buf)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        pramin_write_and_flush(self.guard, base, self.vaspace_buf)?;
+        Ok(Ok(nv_rs_core::mmu::gp106_sec2::VA))
+    }
+    fn address_space_unmap(&mut self, _: u64, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn address_space_unpin(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn address_space_destroy(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn gpu_1e70_slot_100(&mut self) -> Result<bool, NvStatus> {
+        Ok(false)
+    }
+    fn lpwr_slot_178(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn vbios_slot_238(&mut self, _: u32) -> Result<u32, NvStatus> {
+        Ok(0)
+    }
+    fn vbios_slot_240(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn pmu_slot_508(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn pmu_slot_2f8_status(&mut self, _: NvStatus) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn gpu_check(&mut self) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus::OK)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn run_gp104_sec2_acr(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    ws: &mut Workspace,
+    region: nv_rs_core::gpu::gp106_acr::WprRegion,
+    pci: *mut c_void,
+) -> Result<u32, i32> {
+    use nv_rs_core::gpu::gp106_acr;
+    let hs_len = gp106_acr::scratch_bytes(pack).map_err(|_| -22)?;
+    let loader_len = gp106_acr::loader_scratch_bytes(pack).map_err(|_| -22)?;
+    let mut hs_scratch = HeapBuf::alloc(hs_len).ok_or(-12)?;
+    let mut loader_scratch = HeapBuf::alloc(loader_len).ok_or(-12)?;
+    let mut vaspace_buf = HeapBuf::alloc(nv_rs_core::mmu::gp106_sec2::STORAGE_BYTES).ok_or(-12)?;
+    let image = match gp106_acr::prepare(guard, pack, ws, hs_scratch.as_mut_slice()) {
+        Ok(Ok(image)) => image,
+        Ok(Err(status)) => return Ok(status.0),
+        Err(_) => return Ok(0x8000_00f1),
+    };
+    if gp106_acr::patch_wpr(image.bytes, image.layout, region).is_err() {
+        return Ok(0x8000_00f2);
+    }
+    let hs_image_fb = region.shadow.saturating_sub(0x4_0000) & !0xfff;
+    let sec2_vaspace_fb = hs_image_fb.saturating_sub(0x1_0000) & !0xfff;
+    let hs_image_bytes = image.bytes.len() as u32;
+    let mut falcon = acr_load::gv100_sec2(0);
+    let mut state = acr_load::Sec2State::default();
+    let inputs = acr_load::RunInputs {
+        properties: acr_load::Properties::GV100_CPU_COPY,
+        gpu: GpuFlags {
+            byte_915: true,
+            byte_917: false,
+            byte_918: false,
+            byte_919: false,
+            byte_926: false,
+        },
+        mc_present: true,
+        gpu_91c: false,
+        gpu_997: false,
+        gpu_1e70_108: false,
+        lpwr_234: false,
+        instance_space: acr_load::SPACE_FRAMEBUFFER,
+        stale: [0; 3],
+        max_imem_words: 0x1_0000,
+    };
+    let code = {
+        let mut io = Sec2AcrIo {
+            guard,
+            hs_image_fb,
+            hs_image_bytes,
+            vaspace_fb: sec2_vaspace_fb,
+            vaspace_buf: vaspace_buf.as_mut_slice(),
+        };
+        match acr_load::run_hs_gp10x(
+            &mut io,
+            pack,
+            ws,
+            loader_scratch.as_mut_slice(),
+            &image,
+            &mut falcon,
+            &mut state,
+            &inputs,
+        ) {
+            Ok(status) => status.0,
+            Err(_) => 0x8000_00f3,
+        }
+    };
+    unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, code) };
+    if let Ok(cpuctl) = guard.read(acr_load::SEC2_BASE + 0x100) {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0010, cpuctl) };
+    }
+    if let Ok(mailbox) = guard.read(acr_load::SEC2_BASE + 0x040) {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0011, mailbox) };
+    }
+    Ok(code)
 }
 
 /// Start eager-bootstrapped FECS and GPCCS LS Falcons after GP104 ACR Load
@@ -2241,67 +2558,16 @@ mod rom_capture_tests {
     }
 }
 
-/// Run GP104 Devinit before Pascal runtime or framebuffer discovery.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-/// GP102..GP108 ACR **Load** (`_nv016931rm` → `_nv016741rm`, image
-/// type 0): prepare the bundle `0x1143150` HS image and launch it
-/// through the PMU (`_nv052043rm`) with the image placed in system
-/// memory. Replaces the direct-SEC2-IMEM loader, which the stock
-/// driver does not use for this chip family. Returns the executed
-/// status as `0` on success; preparation refusal (missing records)
-/// also returns `0`, matching the original's no-op paths.
-#[inline(never)]
-pub(crate) fn gp10x_acr_load(
+fn run_gp10x_pmu_fallback(
     guard: &mut LockedGpuRegisters,
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
-    vram_bytes: u64,
+    ws: &mut Workspace,
+    scratch: &mut [u8],
+    dma: LinuxDma,
+    pci: *mut c_void,
 ) -> Result<(), i32> {
-    let pci = guard.pci_token();
-    if !acr_unload::records_present_gp10x(pack) {
-        unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0001) };
-        return Ok(());
-    }
-    let scratch_len = match acr_unload::scratch_bytes_gp10x(pack) {
-        Ok(len) => len,
-        Err(_) => {
-            unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0002) };
-            return Err(-22);
-        }
-    };
-    let mut dma = match unsafe { LinuxDma::from_owned_pci(pci, 32) } {
-        Ok(dma) => dma,
-        Err(_) => {
-            unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0003) };
-            return Err(-5);
-        }
-    };
-    let mut scratch = match HeapBuf::alloc(scratch_len) {
-        Some(scratch) => scratch,
-        None => {
-            let _ = dma.close();
-            unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0004) };
-            return Err(-12);
-        }
-    };
-    let mut ws_buf = match HeapBuf::alloc(mem::size_of::<Workspace>()) {
-        Some(ws_buf) => ws_buf,
-        None => {
-            let _ = dma.close();
-            unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0005) };
-            return Err(-12);
-        }
-    };
-    let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
-    // Ensure PGRAPH (0x200 bit 0x1000) is out of reset before ACR Load
-    // when staging WPR1 graphics Falcons.
-    if let Ok(pmc) = guard.read(0x200) {
-        if pmc & 0x1000 == 0 {
-            let _ = guard.write(0x200, pmc | 0x1000);
-            let _ = guard.read(0x200);
-        }
-    }
-    let wpr = stage_gp104_wpr_shadow(guard, pack, ws, vram_bytes);
     let mut vaspace_buf = match HeapBuf::alloc(acr_unload::PMU_VASPACE_BYTES) {
         Some(buf) => buf,
         None => {
@@ -2310,13 +2576,6 @@ pub(crate) fn gp10x_acr_load(
             return Err(-12);
         }
     };
-    // Framebuffer instance location for the PMU vaspace tables: the
-    // first page-aligned range past the 256 KiB VGA reservation,
-    // sized from `0x100ce0` (`_nv041679rm`, Pascal usable bytes).
-    // The reservation itself is architecturally fixed, so an
-    // unprogrammed (zero) or unreadable `0x100ce0` means the sizing
-    // read is unknown, not that the framebuffer is too small: only
-    // a nonzero encoding that decodes below the threshold refuses.
     const VASPACE_FB: u64 = 0x40000;
     let fb_bytes = guard
         .read(0x100_ce0)
@@ -2343,26 +2602,25 @@ pub(crate) fn gp10x_acr_load(
         vaspace_fb: Some(VASPACE_FB),
         pci,
     };
-    let status: Result<u32, u32> =
-        match acr_unload::prepare_gp10x(&mut io, pack, ws, scratch.as_mut_slice()) {
-            Ok(Ok((mut image, rest))) => acr_unload::load_gp10x_type0(
-                &mut io,
-                pack,
-                ws,
-                &mut image,
-                rest,
-                &mut falcon,
-                &mut pmu_state,
-                &inputs,
-                Some(vaspace_buf.as_mut_slice()),
-                Some(VASPACE_FB),
-                wpr,
-            )
-            .map(|status| status.0)
-            .map_err(|_| 0x8000_00ff),
-            Ok(Err(status)) => Ok(status.0),
-            Err(_) => Err(0x8000_00ff),
-        };
+    let status: Result<u32, u32> = match acr_unload::prepare_gp10x(&mut io, pack, ws, scratch) {
+        Ok(Ok((mut image, rest))) => acr_unload::load_gp10x_type0(
+            &mut io,
+            pack,
+            ws,
+            &mut image,
+            rest,
+            &mut falcon,
+            &mut pmu_state,
+            &inputs,
+            Some(vaspace_buf.as_mut_slice()),
+            Some(VASPACE_FB),
+            None,
+        )
+        .map(|status| status.0)
+        .map_err(|_| 0x8000_00ff),
+        Ok(Err(status)) => Ok(status.0),
+        Err(_) => Err(0x8000_00ff),
+    };
     let code = match status {
         Ok(code) => code,
         Err(code) => code,
@@ -2370,8 +2628,6 @@ pub(crate) fn gp10x_acr_load(
     unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, code) };
     let dma = io.dma.take();
     drop(io);
-    // Diagnostic: PMU CPUCTL (halted bit 0x10) and MAILBOX0 after the
-    // load, to tell a halted HS from one hung on a DMA wait.
     if let Ok(cpuctl) = guard.read(0x10_a100) {
         unsafe { nv_rs_bringup_note(pci, 0x4449_0010, cpuctl) };
     }
@@ -2393,10 +2649,83 @@ pub(crate) fn gp10x_acr_load(
     if let Some(dma) = dma {
         let _ = dma.close();
     }
-    if code == 0 && wpr.is_some() {
+    Ok(())
+}
+
+/// GP102..GP108 ACR **Load** (`_nv016931rm` → `_nv016741rm`, image
+/// type 0): prepare the bundle `0x1143150` HS image and launch it
+/// through SEC2 (`_nv028470rm`) when `gp104-runtime.fw` WPR records are
+/// present, or fall back to the PMU launcher. Returns `0` on success.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn gp10x_acr_load(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    vram_bytes: u64,
+) -> Result<(), i32> {
+    let pci = guard.pci_token();
+    if !acr_unload::records_present_gp10x(pack) {
+        unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0001) };
+        return Ok(());
+    }
+    let scratch_len = match acr_unload::scratch_bytes_gp10x(pack) {
+        Ok(len) => len,
+        Err(_) => {
+            unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0002) };
+            return Err(-22);
+        }
+    };
+    let dma = match unsafe { LinuxDma::from_owned_pci(pci, 32) } {
+        Ok(dma) => dma,
+        Err(_) => {
+            unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0003) };
+            return Err(-5);
+        }
+    };
+    let mut scratch = match HeapBuf::alloc(scratch_len) {
+        Some(scratch) => scratch,
+        None => {
+            let _ = dma.close();
+            unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0004) };
+            return Err(-12);
+        }
+    };
+    let ws_buf = match HeapBuf::alloc(mem::size_of::<Workspace>()) {
+        Some(ws_buf) => ws_buf,
+        None => {
+            let _ = dma.close();
+            unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0005) };
+            return Err(-12);
+        }
+    };
+    let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
+    // Ensure PGRAPH (0x200 bit 0x1000) is out of reset before ACR Load
+    // when staging WPR1 graphics Falcons.
+    if let Ok(pmc) = guard.read(0x200) {
+        if pmc & 0x1000 == 0 {
+            let _ = guard.write(0x200, pmc | 0x1000);
+            let _ = guard.read(0x200);
+        }
+    }
+    let wpr = stage_gp104_wpr_shadow(guard, pack, ws, vram_bytes);
+    if let Some(region) = wpr {
+        if nv_rs_core::gpu::gp106_acr::records_present(pack)
+            && pack.tagged(acr_load::BUNDLE_BOOT_LOADER, 0x23).is_some()
+        {
+            if let Ok(code) = run_gp104_sec2_acr(guard, pack, ws, region, pci) {
+                let _ = dma.close();
+                if code == 0 {
+                    start_gp104_fecs_gpccs(guard, pci);
+                }
+                return Ok(());
+            }
+        }
+    }
+    let result = run_gp10x_pmu_fallback(guard, pack, ws, scratch.as_mut_slice(), dma, pci);
+    if result.is_ok() && wpr.is_some() {
         start_gp104_fecs_gpccs(guard, pci);
     }
-    Ok(())
+    result
 }
 
 pub(crate) fn gp104_runtime_vram(
