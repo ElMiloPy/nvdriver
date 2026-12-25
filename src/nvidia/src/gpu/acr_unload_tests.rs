@@ -287,6 +287,7 @@ fn gp10x_type0_load_refuses_sec2_direct_gate() {
             &mut falcon,
             &mut pmu,
             &inputs,
+            None,
             None
         ),
         Err(Error::Unsupported(Unsupported::SecondImage))
@@ -981,7 +982,7 @@ fn gp104_devinit_launch_matches_original() {
 #[test]
 fn pmu_vaspace_maps_image_at_first_va_page() {
     let mut storage = [0u8; PMU_VASPACE_BYTES];
-    build_pmu_vaspace(0x1_0000_0000, 0x4520, 0x1_0000_6000, &mut storage).unwrap();
+    build_pmu_vaspace(0x1_0000_0000, 0x4520, 0x1_0000_6000, crate::mmu::ramin::Aperture::SystemCoherent, &mut storage).unwrap();
     // VA limit word in the instance page.
     assert_eq!(crate::le::u64(&storage, 0x208), PMU_VASPACE_LIMIT);
     // PDB low: SystemCoherent aperture (2), version 2 (0x400), 64 KiB
@@ -1025,5 +1026,5 @@ fn pmu_vaspace_maps_image_at_first_va_page() {
     assert_ne!(crate::le::u64(&storage, 5 * 0x1000 + 4 * 8), 0);
     assert_eq!(crate::le::u64(&storage, 5 * 0x1000 + 6 * 8), 0);
     let mut bad = [0u8; PMU_VASPACE_BYTES];
-    assert!(build_pmu_vaspace(0x1_0000_0001, 0x1000, 0x1_0000_6000, &mut bad).is_err());
+    assert!(build_pmu_vaspace(0x1_0000_0001, 0x1000, 0x1_0000_6000, crate::mmu::ramin::Aperture::SystemCoherent, &mut bad).is_err());
 }

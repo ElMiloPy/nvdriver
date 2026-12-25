@@ -238,6 +238,14 @@ pub trait Services: flcn::Io {
     fn copy_buffer(&mut self, bytes: u64) -> Result<bool, NvStatus>;
     /// The KernelBus function at +4c8.
     fn bus_flush(&mut self) -> Result<(), NvStatus>;
+    /// Write the GP10x type-0 PMU vaspace tables (built by the caller
+    /// with `build_pmu_vaspace`) to the framebuffer instance location
+    /// the caller selected. Falcon vaspace roots live in video memory
+    /// in stock; implementations without a framebuffer window keep
+    /// the default refusal.
+    fn write_vaspace_tables(&mut self, _tables: &[u8]) -> Result<(), NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
     /// _nv060601rm(…, 0x90f1, 0, gpu mask, start, limit, 0, 0, 0, flags, …).
     fn address_space_create(
         &mut self,

@@ -169,6 +169,9 @@ pub(crate) struct DevinitIo<'a, R = LockedGpuRegisters> {
     /// System-memory allocation for the GP10x ACR image (`_nv016972rm`).
     dma: Option<LinuxDma>,
     image: Option<(Backing, DeviceMapping)>,
+    /// Framebuffer instance location for the GP10x type-0 PMU
+    /// vaspace tables, written through the PRAMIN window.
+    vaspace_fb: Option<u64>,
 }
 
 impl<R: RegisterIo> DevinitIo<'_, R> {
@@ -298,6 +301,19 @@ impl<R: RegisterIo> acr_wpr_region::Services for DevinitIo<'_, R> {
     }
 }
 
+/// PRAMIN window access over the Devinit register handle.
+struct PraminRegisters<'a, R> {
+    guard: &'a mut R,
+}
+impl<R: RegisterIo> nv_rs_core::mmu::pramin::Registers for PraminRegisters<'_, R> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        RegisterIo::read32(&mut *self.guard, offset)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        RegisterIo::write32(&mut *self.guard, offset, value)
+    }
+}
+
 impl<R: RegisterIo> acr_load::Services for DevinitIo<'_, R> {
     type Descriptor = usize;
     fn descriptor_create(
@@ -362,6 +378,18 @@ impl<R: RegisterIo> acr_load::Services for DevinitIo<'_, R> {
     }
     fn copy_from(&mut self, _: usize, _: u64, _: &mut [u8]) -> Result<(), NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)
+    }
+    fn write_vaspace_tables(&mut self, tables: &[u8]) -> Result<(), NvStatus> {
+        let Some(address) = self.vaspace_fb else {
+            return Err(NvStatus::NOT_SUPPORTED);
+        };
+        let mut window = nv_rs_core::mmu::pramin::Window::new();
+        let mut io = PraminRegisters {
+            guard: &mut *self.guard,
+        };
+        window
+            .write(&mut io, address, tables)
+            .map_err(|_| NvStatus(0xffff))
     }
     fn fill(&mut self, _: usize, _: u8) -> Result<NvStatus, NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)
@@ -722,6 +750,7 @@ pub(crate) fn cold_post_if_needed(
         monotonic_timeout: false,
         dma: None,
         image: None,
+        vaspace_fb: None,
     };
     let res = acr_unload::gv100_devinit_on_pmu(
         &mut io,
@@ -897,6 +926,7 @@ fn run_gp104_devinit(
         monotonic_timeout: true,
         dma: None,
         image: None,
+        vaspace_fb: None,
     };
     io.guard
         .devinit_progress()
@@ -2082,6 +2112,19 @@ pub(crate) fn gp10x_acr_load(
             return Err(-12);
         }
     };
+    // Framebuffer instance location for the PMU vaspace tables: the
+    // first page-aligned range past the 256 KiB VGA reservation,
+    // sized from `0x100ce0` (`_nv041679rm`, Pascal usable bytes).
+    const VASPACE_FB: u64 = 0x40000;
+    let fb_bytes = guard
+        .read(0x100_ce0)
+        .map(|raw| nv_rs_core::mmu::vram::usable_bytes(raw))
+        .unwrap_or(0);
+    if fb_bytes < VASPACE_FB + acr_unload::PMU_VASPACE_BYTES as u64 {
+        let _ = dma.close();
+        unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0007) };
+        return Err(-22);
+    }
     let mut inputs = gp104_devinit_inputs();
     inputs.acr = acr_unload::AcrBytes::GP10X;
     let mut falcon = acr_unload::PmuFalcon::default();
@@ -2091,6 +2134,7 @@ pub(crate) fn gp10x_acr_load(
         monotonic_timeout: false,
         dma: Some(dma),
         image: None,
+        vaspace_fb: Some(VASPACE_FB),
     };
     let status: Result<u32, u32> =
         match acr_unload::prepare_gp10x(&mut io, pack, ws, scratch.as_mut_slice()) {
@@ -2104,6 +2148,7 @@ pub(crate) fn gp10x_acr_load(
                 &mut pmu_state,
                 &inputs,
                 Some(vaspace_buf.as_mut_slice()),
+                Some(VASPACE_FB),
             )
             .map(|status| status.0)
             .map_err(|_| 0x8000_00ff),
@@ -2278,6 +2323,7 @@ mod tests {
             monotonic_timeout: false,
             dma: None,
             image: None,
+            vaspace_fb: None,
         };
 
         let word = acr_load::Services::vbios_slot_238(&mut io, 1).unwrap();
@@ -2295,6 +2341,7 @@ mod tests {
             monotonic_timeout: false,
             dma: None,
             image: None,
+            vaspace_fb: None,
         };
         let mut clock = crate::clock::LinuxClock;
         let started = clock.monotonic_ns();
