@@ -572,6 +572,7 @@ struct Build<'a, R> {
     region: R,
     inputs: &'a Inputs,
     records: &'static Records,
+    eager_graphics: bool,
 }
 
 fn record<'a>(pack: &Pack<'a>, descriptor: u32) -> Result<Record<'a>, Error> {
@@ -743,6 +744,27 @@ impl Firmware {
             region: |_| Ok(inputs.region_base),
             inputs,
             records: self.records(inputs.nvdec_select_word)?,
+            eager_graphics: false,
+        };
+        compose_selected(pack, &mut build, workspace, scratch, output, composed)
+    }
+
+    /// Build the WPR image with `bLazyBootstrap = 0` for FECS and GPCCS so the
+    /// ACR HS binary bootstraps graphics directly during ACR Load.
+    pub fn compose_eager_graphics_into(
+        self,
+        pack: &Pack<'_>,
+        inputs: &Inputs,
+        workspace: &mut Workspace,
+        scratch: &mut [u8],
+        output: &mut [u8],
+        composed: &mut Composed,
+    ) -> Result<(), Error> {
+        let mut build = Build {
+            region: |_| Ok(inputs.region_base),
+            inputs,
+            records: self.records(inputs.nvdec_select_word)?,
+            eager_graphics: true,
         };
         compose_selected(pack, &mut build, workspace, scratch, output, composed)
     }
@@ -834,6 +856,7 @@ pub fn stage_gp104<'heap, const N: usize>(
     let mut build = Build {
         inputs,
         records: Firmware::Gp104.records(inputs.nvdec_select_word)?,
+        eager_graphics: false,
         region: |request: AllocationRequest| {
             let request = placement::Request {
                 size: u64::from(request.allocation_bytes),
@@ -951,15 +974,19 @@ fn compose_clients(
     } else {
         None
     };
+    let graphics_policy = Policy {
+        falcon_3a2: !build.eager_graphics,
+        ..LAZY_BOOTSTRAP
+    };
     let mut gpccs = Client {
-        entry: Entry::from_plan(parts.gpccs, LAZY_BOOTSTRAP),
+        entry: Entry::from_plan(parts.gpccs, graphics_policy),
         image: Image::Assembled(parts.gpccs),
         dma_context: 0,
         arguments: None,
         required: false,
     };
     let mut fecs = Client {
-        entry: Entry::from_plan(parts.fecs, LAZY_BOOTSTRAP),
+        entry: Entry::from_plan(parts.fecs, graphics_policy),
         image: Image::Assembled(parts.fecs),
         dma_context: 0,
         arguments: None,
@@ -998,6 +1025,7 @@ fn compose_last<'a>(
         inputs,
         records,
         region,
+        ..
     } = build;
     let pmu_image = record(pack, records.pmu.image)?;
     let sec2_records = records.sec2.as_ref().ok_or(Error::Clients)?;

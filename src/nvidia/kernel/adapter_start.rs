@@ -3340,7 +3340,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 #[cfg(not(nv_rs_edu_guest))]
                                 {
                                     let result = crate::devinit_bringup::gp10x_acr_load(
-                                        &mut guard, &pack,
+                                        &mut guard, &pack, vram_bytes,
                                     );
                                     acr = Some(result);
                                 }

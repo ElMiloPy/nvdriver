@@ -322,6 +322,130 @@ impl<R: RegisterIo> nv_rs_core::mmu::pramin::Registers for PraminRegisters<'_, R
     }
 }
 
+/// Write `bytes` to framebuffer `address` through PRAMIN and flush
+/// `NV_PBUS_FB_FLUSH` (`0x70000`) so the data is visible in VRAM before
+/// any Falcon reads it.
+#[inline(never)]
+fn pramin_write_and_flush<R: RegisterIo>(
+    guard: &mut R,
+    address: u64,
+    bytes: &[u8],
+) -> Result<(), NvStatus> {
+    use nv_rs_core::mmu::pramin::Registers as _;
+    let mut window = nv_rs_core::mmu::pramin::Window::new();
+    let mut io = PraminRegisters { guard };
+    window
+        .write(&mut io, address, bytes)
+        .map_err(|_| NvStatus(0xffff))?;
+    io.write32(nv_rs_core::mmu::bar2_setup::FLUSH, 1)?;
+    for _ in 0..10_000u32 {
+        let v = io.read32(nv_rs_core::mmu::bar2_setup::FLUSH)?;
+        if v != u32::MAX && (v & 3) == 0 {
+            return Ok(());
+        }
+    }
+    Err(NvStatus(0x65))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn stage_gp104_wpr_shadow(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    ws: &mut Workspace,
+    vram_bytes: u64,
+) -> Option<nv_rs_core::gpu::gp106_acr::WprRegion> {
+    use nv_rs_core::gpu::wpr_blob;
+    const WPR_BYTES: u32 = 0xa_0000;
+    if vram_bytes < 64 * 1024 * 1024 {
+        return None;
+    }
+    let scratch_len = wpr_blob::Firmware::Gp104.scratch_bytes(pack, None).ok()?;
+    let primary = vram_bytes.saturating_sub(2 * 1024 * 1024) & !0x1_ffff;
+    let shadow = primary.checked_sub(u64::from(WPR_BYTES))?;
+    let mut wpr_scratch = HeapBuf::alloc(scratch_len)?;
+    let mut wpr_blob_buf = HeapBuf::alloc(WPR_BYTES as usize)?;
+    let inputs = wpr_blob::Inputs {
+        region_base: primary,
+        pmu_debug_word: guard.read(0x10_ac08).ok()?,
+        pmu_hwcfg: guard.read(0x10_a108).ok()?,
+        sec2_hwcfg: guard.read(0x8_7108).ok()?,
+        nvdec_select_word: None,
+    };
+    let mut composed_buf = HeapBuf::alloc(mem::size_of::<wpr_blob::Composed>())?;
+    if (composed_buf.ptr.as_ptr() as usize) % mem::align_of::<wpr_blob::Composed>() != 0 {
+        return None;
+    }
+    let composed = unsafe {
+        let composed = composed_buf.ptr.as_ptr().cast::<wpr_blob::Composed>();
+        (&raw mut (*composed).total_bytes).write(0);
+        (&raw mut (*composed).count).write(0);
+        (&raw mut (*composed).request.logical_bytes).write(0);
+        (&raw mut (*composed).request.allocation_bytes).write(0);
+        (&raw mut (*composed).request.alignment).write(0);
+        (&raw mut (*composed).request.attributes).write([0, 0]);
+        for index in 0..wpr_blob::MAX_CLIENTS {
+            (&raw mut (*composed).clients[index]).write(None);
+        }
+        &mut *composed
+    };
+    if wpr_blob::Firmware::Gp104
+        .compose_eager_graphics_into(
+            pack,
+            &inputs,
+            ws,
+            wpr_scratch.as_mut_slice(),
+            wpr_blob_buf.as_mut_slice(),
+            composed,
+        )
+        .is_err()
+    {
+        return None;
+    }
+    let len = composed.total_bytes as usize;
+    let region_bytes = composed.request.allocation_bytes;
+    if len == 0 || len > WPR_BYTES as usize || region_bytes == 0 || region_bytes > WPR_BYTES {
+        return None;
+    }
+    if pramin_write_and_flush(guard, shadow, &wpr_blob_buf.as_mut_slice()[..len]).is_err() {
+        return None;
+    }
+    Some(nv_rs_core::gpu::gp106_acr::WprRegion {
+        primary,
+        shadow,
+        bytes: region_bytes,
+        attributes: [0xc, 0xc],
+    })
+}
+
+/// Start eager-bootstrapped FECS and GPCCS LS Falcons after GP104 ACR Load
+/// (`_nv027343rm` + `_nv028391rm` non-lazy path) and report mailbox notes.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn start_gp104_fecs_gpccs(guard: &mut LockedGpuRegisters, pci: *mut c_void) {
+    let _ = guard.write(0x40_9840, 0);
+    let _ = guard.write(0x40_9800, 0);
+    if let Ok(v) = guard.read(0x40_910c) {
+        let _ = guard.write(0x40_910c, v & !1);
+    }
+    let _ = guard.write(0x40_9a20, 0x8000_0002);
+    let _ = guard.write(0x40_9130, 2);
+    let _ = guard.write(0x41_a130, 2);
+    let mut mb0 = guard.read(0x40_9800).unwrap_or(0);
+    for _ in 0..1000u32 {
+        if mb0 == 1 {
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(100) };
+        mb0 = guard.read(0x40_9800).unwrap_or(0);
+    }
+    let mb6 = guard.read(0x40_9818).unwrap_or(0);
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4449_0020, mb0);
+        nv_rs_bringup_note(pci, 0x4449_0021, mb6);
+    }
+}
+
 impl<R: RegisterIo> acr_load::Services for DevinitIo<'_, R> {
     type Descriptor = usize;
     fn descriptor_create(
@@ -391,28 +515,11 @@ impl<R: RegisterIo> acr_load::Services for DevinitIo<'_, R> {
         let Some(address) = self.vaspace_fb else {
             return Err(NvStatus::NOT_SUPPORTED);
         };
+        pramin_write_and_flush(&mut *self.guard, address, tables)?;
         let mut window = nv_rs_core::mmu::pramin::Window::new();
         let mut io = PraminRegisters {
             guard: &mut *self.guard,
         };
-        window
-            .write(&mut io, address, tables)
-            .map_err(|_| NvStatus(0xffff))?;
-        // Flush NV_PBUS_FB_FLUSH (0x70000) so all PRAMIN-written vaspace pages
-        // are visible in VRAM before PMU launches.
-        use nv_rs_core::mmu::pramin::Registers as _;
-        io.write32(nv_rs_core::mmu::bar2_setup::FLUSH, 1)?;
-        let mut flushed = false;
-        for _ in 0..10_000u32 {
-            let v = io.read32(nv_rs_core::mmu::bar2_setup::FLUSH)?;
-            if v != u32::MAX && (v & 3) == 0 {
-                flushed = true;
-                break;
-            }
-        }
-        if !flushed {
-            return Err(NvStatus(0x65));
-        }
         // Diagnostic: read back the PDB low word (offset 512) and the
         // first directory entry (page 1, offset 0) so a guest log can
         // tell whether the tables landed where the DMA base points.
@@ -2126,6 +2233,7 @@ mod rom_capture_tests {
 pub(crate) fn gp10x_acr_load(
     guard: &mut LockedGpuRegisters,
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    vram_bytes: u64,
 ) -> Result<(), i32> {
     let pci = guard.pci_token();
     if !acr_unload::records_present_gp10x(pack) {
@@ -2163,6 +2271,15 @@ pub(crate) fn gp10x_acr_load(
         }
     };
     let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
+    // Ensure PGRAPH (0x200 bit 0x1000) is out of reset before ACR Load
+    // when staging WPR1 graphics Falcons.
+    if let Ok(pmc) = guard.read(0x200) {
+        if pmc & 0x1000 == 0 {
+            let _ = guard.write(0x200, pmc | 0x1000);
+            let _ = guard.read(0x200);
+        }
+    }
+    let wpr = stage_gp104_wpr_shadow(guard, pack, ws, vram_bytes);
     let mut vaspace_buf = match HeapBuf::alloc(acr_unload::PMU_VASPACE_BYTES) {
         Some(buf) => buf,
         None => {
@@ -2217,6 +2334,7 @@ pub(crate) fn gp10x_acr_load(
                 &inputs,
                 Some(vaspace_buf.as_mut_slice()),
                 Some(VASPACE_FB),
+                wpr,
             )
             .map(|status| status.0)
             .map_err(|_| 0x8000_00ff),
@@ -2252,6 +2370,9 @@ pub(crate) fn gp10x_acr_load(
     }
     if let Some(dma) = dma {
         let _ = dma.close();
+    }
+    if code == 0 && wpr.is_some() {
+        start_gp104_fecs_gpccs(guard, pci);
     }
     Ok(())
 }

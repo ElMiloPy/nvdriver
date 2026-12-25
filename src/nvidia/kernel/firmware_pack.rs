@@ -135,7 +135,14 @@ impl LoadedPack {
             ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107 => return Err(Error::Request(-95)),
             ChipId::Gm107 | ChipId::Gm108 | ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206 => GM20X,
             ChipId::Gp100 => GP100,
-            ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107 | ChipId::Gp108 => GP10X,
+            ChipId::Gp104 => {
+                match unsafe { Self::request_named(pci, GP104_RUNTIME) } {
+                    Ok(pack) => return Ok(pack),
+                    Err(Error::Request(-2)) => GP10X,
+                    Err(err) => return Err(err),
+                }
+            }
+            ChipId::Gp102 | ChipId::Gp106 | ChipId::Gp107 | ChipId::Gp108 => GP10X,
         };
         unsafe { Self::request_named(pci, path) }
     }
