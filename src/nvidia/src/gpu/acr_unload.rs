@@ -1063,11 +1063,11 @@ fn launch<S: Services>(
     for (index, value) in [4, 0, 4, 5, 6].into_iter().enumerate() {
         io.write32(DMA_WORDS + index as u32 * 4, value)?;
     }
-    let value = flcn::rd(io, &falcon, flcn::DMACTL)?;
-    flcn::wr(io, &falcon, flcn::DMACTL, value & !1)?;
-    // `_nv052272rm`, after the resets above: the DMA base is the
-    // vaspace instance page built by `build_pmu_vaspace`. The 0x48/0x90
-    // enables are gated on Falcon+3af, as in the original.
+    // `_nv052043rm`: when a virtual DMA vaspace is bound (`param_7 != 0`),
+    // it runs `_nv052272rm` and jumps straight to `LAB_06b8ad30`, skipping
+    // `LAB_06b8acf0` (`DMACTL &= !1` and `_nv052291rm` `0x10ae24 |= 0x80`).
+    // Clearing `DMACTL.REQUIRE_CTX` on virtual launches keeps Falcon from
+    // binding `NXTCTX` (`0x10a054`) into `CURCTX` for `TRANSCFG[1] = 0`.
     if let Some(instance) = dma_instance {
         if !state.byte_3af {
             let value = flcn::rd(io, &falcon, 0x48)?;
@@ -1091,10 +1091,13 @@ fn launch<S: Services>(
             0x54,
             (((instance >> 12) & 0x0fff_ffff) | u64::from(cache_bits) | 0x4000_0000) as u32,
         )?;
+    } else {
+        let value = flcn::rd(io, &falcon, flcn::DMACTL)?;
+        flcn::wr(io, &falcon, flcn::DMACTL, value & !1)?;
+        // _nv052291rm.
+        let value = io.read32(REG_10AE24)?;
+        io.write32(REG_10AE24, value | 0x80)?;
     }
-    // _nv052291rm.
-    let value = io.read32(REG_10AE24)?;
-    io.write32(REG_10AE24, value | 0x80)?;
     // Set first: a transfer that fails part-way may have sent an address.
     pmu_state.dma_addresses_published = true;
     // The status of the descriptor transfer is only logged.
