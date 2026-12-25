@@ -219,6 +219,12 @@ pub struct Inputs {
     /// GPU+914 and GPU+252c: the cache argument of the allocation.
     pub gpu_914: bool,
     pub gpu_252c: u32,
+    /// GPU+429: `_nv052273rm` forces the PMU C20 value to 0 when set.
+    pub gpu_429: bool,
+    /// GPU+916 and GPU+998: the PMU InitLocked override (`_nv052295rm`
+    /// with mode 0) fires when +916 is clear and +998 is set.
+    pub gpu_916: bool,
+    pub gpu_998: bool,
     pub gpu_97c: bool,
     pub gpu_4de4: bool,
     /// The word at GPU+e00.
@@ -975,6 +981,39 @@ pub fn gv100_start_preos<S: Services>(
 /// `scratch` holds the boot loader code and one small record. Without `wait_for_halt`
 /// (argument 8, a1b5bb) it returns after the start and leaves IRQSCLR alone.
 #[allow(clippy::too_many_arguments)]
+/// The cache bits `_nv052272rm` ORs into the `0x10a054` DMA base, for
+/// the PMU C20 instance-block descriptor. `_nv052273rm` selects the
+/// C20 value (`+0x84`): 0 when GPU+429 is set, 3 when GPU+914 is clear
+/// or GPU+252c is nonzero, else 2. The PMU InitLocked `_nv052295rm`
+/// with mode 0 overrides it to 0 when GPU+916 is clear and GPU+998
+/// is set. `_nv052270rm` stores 0x100000002, 1 or 0x100000001 in the
+/// descriptor `+0x60` for values 0, 2 and 3, and `_nv052272rm` maps
+/// those to cache bits 0, `0x20000000` and `0x30000000` (its first
+/// compare is on the low dword, so `0x100000002` takes the 2 branch).
+/// Executed against the original code by
+/// `tools/check_gpu_pmu_c20_binary.py`.
+pub const fn pmu_c20_cache_bits(
+    gpu_429: bool,
+    gpu_914: bool,
+    gpu_252c: u32,
+    gpu_916: bool,
+    gpu_998: bool,
+) -> u32 {
+    let c20_84 = if gpu_429 {
+        0
+    } else if !gpu_914 || gpu_252c != 0 {
+        3
+    } else {
+        2
+    };
+    let c20_84 = if !gpu_916 && gpu_998 { 0 } else { c20_84 };
+    match c20_84 {
+        2 => 0x2000_0000,
+        3 => 0x3000_0000,
+        _ => 0,
+    }
+}
+
 fn launch<S: Services>(
     io: &mut S,
     pack: &Pack<'_>,
@@ -1036,12 +1075,16 @@ fn launch<S: Services>(
             let value = flcn::rd(io, &falcon, 0x90)?;
             flcn::wr(io, &falcon, 0x90, value | 0x10000)?;
         }
-        let cache = if inputs.gpu_914 { inputs.gpu_252c } else { 1 };
-        let cache_bits: u32 = match cache {
-            2 => 0,
-            1 => 0x2000_0000,
-            _ => 0x3000_0000,
-        };
+        // `_nv052272rm` takes the cache field from the PMU memdesc
+        // `+0x60` (`_nv052270rm`), selected by the C20 value
+        // (`_nv052273rm`, with the InitLocked `_nv052295rm` override).
+        let cache_bits = pmu_c20_cache_bits(
+            inputs.gpu_429,
+            inputs.gpu_914,
+            inputs.gpu_252c,
+            inputs.gpu_916,
+            inputs.gpu_998,
+        );
         flcn::wr(
             io,
             &falcon,
@@ -1387,11 +1430,7 @@ fn run_image<S: Services>(
             pmu_state,
             inputs,
             &descriptor,
-            if vaspace {
-                vaspace_tables
-            } else {
-                None
-            },
+            if vaspace { vaspace_tables } else { None },
             image_type,
             true,
         )?;
