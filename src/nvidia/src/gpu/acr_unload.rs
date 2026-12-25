@@ -725,6 +725,7 @@ fn build_pmu_vaspace(
     image_bus: u64,
     image_bytes: u32,
     tables_bus: u64,
+    tables_aperture: crate::mmu::ramin::Aperture,
     storage: &mut [u8],
 ) -> Result<(), Error> {
     let pages = u64::from(image_bytes).div_ceil(0x1000);
@@ -744,7 +745,7 @@ fn build_pmu_vaspace(
     let pdb = crate::mmu::ramin::encode_pdb(
         Some(crate::mmu::ramin::RootDescriptor {
             dma_address: address(1),
-            aperture: crate::mmu::ramin::Aperture::SystemCoherent,
+            aperture: tables_aperture,
             volatile: false,
         }),
         crate::mmu::ramin::Target::Base,
@@ -1136,7 +1137,7 @@ fn unlock<S: Services>(
     }
     run_image(
         io, pack, workspace, image, scratch, falcon, pmu_state, inputs, IMAGE_TYPE, DMA_INDEX,
-        TAG_IMAGE, true, 0, None,
+        TAG_IMAGE, true, 0, None, None,
     )
 }
 
@@ -1169,7 +1170,7 @@ pub fn load_gp10x<S: Services>(
     // `+0x38b` set, which is refused above.
     run_image(
         io, pack, workspace, image, scratch, falcon, pmu_state, inputs, IMAGE_TYPE, DMA_INDEX,
-        TAG_IMAGE, true, 0, None,
+        TAG_IMAGE, true, 0, None, None,
     )
 }
 
@@ -1183,10 +1184,10 @@ pub fn load_gp10x<S: Services>(
 /// and the `acrExecuteHsBin_IMPL` region-copy loop are skipped.
 /// Instead of passing the allocation handle as `param_10` to
 /// `_nv052341rm`/`_nv026096rm`, `run_image` builds the unpublished
-/// PMU vaspace of `build_pmu_vaspace` in the same allocation and
-/// carries VAs in the descriptor. The region-1 gate is skipped:
-/// Devinit already POSTed and programmed WPR region 1 before this
-/// call.
+/// PMU vaspace of `build_pmu_vaspace` and writes it to the
+/// framebuffer instance location `vaspace_tables`, carrying VAs in
+/// the descriptor. The region-1 gate is skipped: Devinit already
+/// POSTed and programmed WPR region 1 before this call.
 #[allow(clippy::too_many_arguments)]
 pub fn load_gp10x_type0<S: Services>(
     io: &mut S,
@@ -1198,6 +1199,7 @@ pub fn load_gp10x_type0<S: Services>(
     pmu_state: &mut PmuState,
     inputs: &Inputs,
     vaspace_storage: Option<&mut [u8]>,
+    vaspace_tables: Option<u64>,
 ) -> Result<NvStatus, Error> {
     if inputs.acr.byte_391 || inputs.acr.byte_38b || inputs.acr.byte_38a || inputs.acr.byte_380 {
         return Err(Error::Unsupported(Unsupported::SecondImage));
@@ -1220,6 +1222,7 @@ pub fn load_gp10x_type0<S: Services>(
         false,
         2,
         vaspace_storage,
+        vaspace_tables,
     )
 }
 
@@ -1246,8 +1249,9 @@ fn run_image<S: Services>(
     check_region: bool,
     flags: u32,
     mut vaspace_storage: Option<&mut [u8]>,
+    vaspace_tables: Option<u64>,
 ) -> Result<NvStatus, Error> {
-    if image_type == 0 && vaspace_storage.is_none() {
+    if image_type == 0 && (vaspace_storage.is_none() || vaspace_tables.is_none()) {
         return Err(Error::Buffer);
     }
     let acr = inputs.acr;
@@ -1285,19 +1289,11 @@ fn run_image<S: Services>(
         return Err(Error::Unsupported(Unsupported::SecondImage));
     }
     let bytes = image.bytes.wrapping_add(0xff) & !0xff;
-    // Type 0 needs the PMU vaspace `_nv052341rm` builds; append its six
-    // pages to the same allocation, after the image, page-aligned.
+    // Type 0 needs the PMU vaspace `_nv052341rm` builds; its six
+    // pages go to the framebuffer instance location `vaspace_tables`
+    // (Falcon vaspace roots live in video memory), not into the
+    // system allocation holding the image.
     let vaspace = image_type == 0;
-    let tables_offset: u64 = if vaspace {
-        (u64::from(bytes) + 0xfff) & !0xfff
-    } else {
-        0
-    };
-    let total = if vaspace {
-        tables_offset + PMU_VASPACE_BYTES as u64
-    } else {
-        u64::from(bytes)
-    };
     let source = image
         .prepared
         .image
@@ -1305,7 +1301,7 @@ fn run_image<S: Services>(
         .ok_or(Error::Layout)?;
     let layout = image.prepared.layout.0;
     let allocation = match io.descriptor_create(DescriptorRequest {
-        bytes: total,
+        bytes: u64::from(bytes),
         alignment: 0x100,
         contiguous: true,
         space: acr_load::SPACE_SYSTEM,
@@ -1328,8 +1324,17 @@ fn run_image<S: Services>(
                 let Some(storage) = vaspace_storage.take() else {
                     break 'run acr_load::NO_MEMORY;
                 };
-                build_pmu_vaspace(address, image.bytes, address + tables_offset, storage)?;
-                io.store_words(allocation, tables_offset, storage)?;
+                let Some(tables) = vaspace_tables else {
+                    break 'run acr_load::NO_MEMORY;
+                };
+                build_pmu_vaspace(
+                    address,
+                    image.bytes,
+                    tables,
+                    crate::mmu::ramin::Aperture::Video,
+                    storage,
+                )?;
+                io.write_vaspace_tables(storage)?;
             }
             io.unmap(allocation, 0)?;
         }
@@ -1383,7 +1388,7 @@ fn run_image<S: Services>(
             inputs,
             &descriptor,
             if vaspace {
-                Some(address + tables_offset)
+                vaspace_tables
             } else {
                 None
             },
