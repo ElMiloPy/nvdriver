@@ -2125,12 +2125,16 @@ pub(crate) fn gp10x_acr_load(
     // Framebuffer instance location for the PMU vaspace tables: the
     // first page-aligned range past the 256 KiB VGA reservation,
     // sized from `0x100ce0` (`_nv041679rm`, Pascal usable bytes).
+    // The reservation itself is architecturally fixed, so an
+    // unprogrammed (zero) or unreadable `0x100ce0` means the sizing
+    // read is unknown, not that the framebuffer is too small: only
+    // a nonzero encoding that decodes below the threshold refuses.
     const VASPACE_FB: u64 = 0x40000;
     let fb_bytes = guard
         .read(0x100_ce0)
         .map(|raw| nv_rs_core::mmu::vram::usable_bytes(raw))
         .unwrap_or(0);
-    if fb_bytes < VASPACE_FB + acr_unload::PMU_VASPACE_BYTES as u64 {
+    if fb_bytes != 0 && fb_bytes < VASPACE_FB + acr_unload::PMU_VASPACE_BYTES as u64 {
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0007) };
         return Err(-22);
