@@ -397,6 +397,10 @@ const NOTE_MC_RESET_ENABLE: u32 = 0x4d43_0004;
 const NOTE_CE_PREBOND: u32 = 0x5343_0002;
 const NOTE_RESET_DIAGNOSTIC: u32 = 0x4d43_00d0;
 const NOTE_MC_LOAD: u32 = 0x4d43_0001;
+/// Pre-init cold-POST gate inputs (scratch 0 at 0x1580, 0x2240c word),
+/// recorded as `0x8000_00xx` when a read failed.
+const NOTE_PREINIT_SCRATCH0: u32 = 0x4d43_0010;
+const NOTE_PREINIT_POST_REG: u32 = 0x4d43_0011;
 /// The PMC enable word or the bus interrupt mask could not be written back
 /// at the end of first-open teardown (or the registers could not be locked
 /// for it): the value that PMC enable should have.
@@ -1447,6 +1451,26 @@ impl<'a> StageOwner<'a> {
             // cold card.
             let scratch0 = guard.read(nv_rs_core::gpu::acr_inputs::SCRATCH_BASE);
             let pre_devinit = guard.read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED);
+            // Diagnostic: the cold-POST gate inputs, so a guest log can
+            // tell a posted GPU from a PRI-error read suppressing POST.
+            unsafe {
+                nv_rs_bringup_note(
+                    self.pci_token,
+                    NOTE_PREINIT_SCRATCH0,
+                    match scratch0 {
+                        Ok(word) => word,
+                        Err(code) => 0x8000_0000 | (code as u32 & 0xffff),
+                    },
+                );
+                nv_rs_bringup_note(
+                    self.pci_token,
+                    NOTE_PREINIT_POST_REG,
+                    match pre_devinit {
+                        Ok(word) => word,
+                        Err(code) => 0x8000_0000 | (code as u32 & 0xffff),
+                    },
+                );
+            }
             let verified_cold_reset =
                 matches!(pre_devinit, Ok(w) if crate::gpu::is_verified_cold_reset_word(w));
             let needs_cold_post = crate::devinit_bringup::cold_post_required(
