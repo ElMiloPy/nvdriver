@@ -3120,6 +3120,17 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         crate::gp100_devinit::post_if_cold(&mut guard)?;
     }
 
+    // Cold POST before any PRAMIN/MC use: this legacy path is entered
+    // on PMC_BOOT values that can survive a VFIO bind without the MC
+    // being usable, and the GP10x ACR load writes its vaspace through
+    // the PRAMIN window. `cold_post_if_needed` returns at once when
+    // the 0x2240c posted bit is set, and POSTs otherwise, as the
+    // first-open stages path does.
+    if let Err(error) = crate::devinit_bringup::cold_post_if_needed(&mut guard, Some(&legacy_fw))
+    {
+        return Err(error);
+    }
+
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
