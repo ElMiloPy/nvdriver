@@ -52,6 +52,11 @@ const NOTE_ROM_SOURCE: u32 = 0x4449_0005;
 /// GP10x ACR load (`_nv016972rm`) executed status, or `0x8000_00xx`
 /// with the error code when preparation or the load refused.
 const NOTE_ACR_GP10X: u32 = 0x4449_0006;
+/// Vaspace table write readback: PDB low word, first directory entry,
+/// and a failure code (0x8000_00xx) when the readback itself fails.
+const NOTE_VASPACE_PDB: u32 = 0x4449_0016;
+const NOTE_VASPACE_DIR: u32 = 0x4449_0017;
+const NOTE_VASPACE_READBACK: u32 = 0x4449_0018;
 
 const DMA_BUF_BYTES: usize = 0x8000;
 
@@ -389,7 +394,29 @@ impl<R: RegisterIo> acr_load::Services for DevinitIo<'_, R> {
         };
         window
             .write(&mut io, address, tables)
-            .map_err(|_| NvStatus(0xffff))
+            .map_err(|_| NvStatus(0xffff))?;
+        // Diagnostic: read back the PDB low word (offset 512) and the
+        // first directory entry (page 1, offset 0) so a guest log can
+        // tell whether the tables landed where the DMA base points.
+        let pci = self.guard.pci_token();
+        let mut probe = [0u8; 4];
+        let readback = (|| -> Result<(), ()> {
+            window
+                .read(&mut io, address + 512, &mut probe)
+                .map_err(|_| ())?;
+            let pdb_low = u32::from_le_bytes(probe);
+            unsafe { nv_rs_bringup_note(pci, NOTE_VASPACE_PDB, pdb_low) };
+            window
+                .read(&mut io, address + 0x1000, &mut probe)
+                .map_err(|_| ())?;
+            let dir_entry = u32::from_le_bytes(probe);
+            unsafe { nv_rs_bringup_note(pci, NOTE_VASPACE_DIR, dir_entry) };
+            Ok(())
+        })();
+        if readback.is_err() {
+            unsafe { nv_rs_bringup_note(pci, NOTE_VASPACE_READBACK, 0x8000_0001) };
+        }
+        Ok(())
     }
     fn fill(&mut self, _: usize, _: u8) -> Result<NvStatus, NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)
