@@ -971,6 +971,7 @@ pub fn gv100_start_preos<S: Services>(
         pmu_state,
         inputs,
         descriptor,
+        None,
         super::vbios_devinit::PMU_IMAGE_TYPE_PREOS,
         false,
     )

@@ -530,7 +530,20 @@ fn gv100_preos_image_starts_like_devinit_but_is_left_running() {
         let status = if preos {
             gv100_start_preos(io, &pack, w, s, &mut falcon, pmu, &inputs, &desc)
         } else {
-            launch(io, &pack, w, s, &mut falcon, pmu, &inputs, &desc, 0xb, true).map(Some)
+            launch(
+                io,
+                &pack,
+                w,
+                s,
+                &mut falcon,
+                pmu,
+                &inputs,
+                &desc,
+                None,
+                0xb,
+                true,
+            )
+            .map(Some)
         };
         assert_eq!(falcon, before);
         status
