@@ -21644,6 +21644,7 @@ mod tests {
                 nonstall: false,
                 gpu_id,
                 host_trigger_pending: false,
+                action: 0,
             });
         }
         let _ = (take_posted_files(), take_posted_event_data());
@@ -21717,6 +21718,7 @@ mod tests {
             nonstall: false,
             gpu_id: gpu,
             host_trigger_pending: false,
+            action: 0,
         });
         let post = |index: u32, list: bool, data: &[u32]| {
             let mut p = std::vec![0u8; 0x1d];
@@ -22419,6 +22421,7 @@ mod tests {
                 nonstall: false,
                 gpu_id: gpu,
                 host_trigger_pending: false,
+                action: 0,
             });
         }
         // A and B are REPEAT, C is SINGLE; C's file queue refuses the first occurrence, B's the second
@@ -22516,6 +22519,7 @@ mod tests {
             nonstall: true,
             gpu_id: gpu,
             host_trigger_pending: false,
+            action: 0,
         });
         node.classes.events.events.insert(Event {
             client: 1,
@@ -22529,6 +22533,7 @@ mod tests {
             nonstall: true,
             gpu_id: gpu,
             host_trigger_pending: false,
+            action: 0,
         });
         node.classes.events.events.insert(Event {
             client: 2,
@@ -22542,6 +22547,7 @@ mod tests {
             nonstall: true,
             gpu_id: gpu,
             host_trigger_pending: false,
+            action: 0,
         });
 
         // Also register an active MemMapper so `has_async_waiters(&node) == true` (live desktop).
@@ -34263,6 +34269,7 @@ mod tests {
                 nonstall,
                 gpu_id,
                 host_trigger_pending: false,
+                action: 0,
             });
         }
 
@@ -34337,6 +34344,7 @@ mod tests {
             nonstall: true,
             gpu_id: gpu,
             host_trigger_pending: false,
+            action: 0,
         });
 
         // More triggers than the queue has slots leave one pending callback.
@@ -34396,6 +34404,7 @@ mod tests {
             nonstall: true,
             gpu_id: gpu,
             host_trigger_pending: false,
+            action: 0,
         });
     }
 
@@ -34700,6 +34709,7 @@ mod tests {
             nonstall: true,
             gpu_id,
             host_trigger_pending: false,
+            action: 0,
         });
         let _ = take_posted_event_data();
 

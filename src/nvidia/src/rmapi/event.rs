@@ -90,6 +90,8 @@ pub struct Event {
     /// A HOST engine trigger could not queue this event's kernel callback (`SEMSURF_KCB` full):
     /// the deferred event pass queues it later. One mark per listener, so repeated triggers coalesce.
     pub host_trigger_pending: bool,
+    /// `NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_*` (`0` = DISABLE, `1` = SINGLE, `2` = REPEAT).
+    pub action: u8,
 }
 
 pub struct Table<A: RmAlloc = DefaultAlloc> {
@@ -427,7 +429,58 @@ impl<A: RmAlloc> Table<A> {
             nonstall,
             gpu_id,
             host_trigger_pending: false,
+            action: 0,
         });
+        self.generation = self.generation.wrapping_add(1);
+        status::OK
+    }
+
+    /// `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION` (`0x2080_0301`, `_nv057625rm`):
+    /// validates the notification list and event index, then updates `action`
+    /// (`0` = DISABLE, `1` = SINGLE, `2` = REPEAT).
+    pub fn set_notification(
+        &mut self,
+        client: u32,
+        source: u32,
+        event: u32,
+        action: u32,
+    ) -> NvStatus {
+        if !self
+            .events
+            .iter()
+            .flatten()
+            .any(|e| e.client == client && e.source == source)
+        {
+            return status::INVALID_STATE;
+        }
+        if event == 0xb || event > 0xc5 {
+            return status::INVALID_ARGUMENT;
+        }
+        match action {
+            0 => {
+                for e in self.events.iter_mut().flatten() {
+                    if e.client == client && e.source == source && e.notify_index == event {
+                        e.action = 0;
+                    }
+                }
+            }
+            1 | 2 => {
+                if self.events.iter().flatten().any(|e| {
+                    e.client == client
+                        && e.source == source
+                        && e.notify_index == event
+                        && e.action != 0
+                }) {
+                    return status::INVALID_STATE;
+                }
+                for e in self.events.iter_mut().flatten() {
+                    if e.client == client && e.source == source && e.notify_index == event {
+                        e.action = action as u8;
+                    }
+                }
+            }
+            _ => return status::INVALID_ARGUMENT,
+        }
         self.generation = self.generation.wrapping_add(1);
         status::OK
     }
@@ -525,6 +578,7 @@ mod tests {
                 nonstall: false,
                 gpu_id: 0,
                 host_trigger_pending: false,
+                action: 0,
             });
         }
         let mut release = |from| {
@@ -598,6 +652,7 @@ mod tests {
             nonstall,
             gpu_id,
             host_trigger_pending: false,
+            action: 0,
         };
         let nonstall_fifo = FLAG_NONSTALL_INTR | FIFO_EVENT_MTHD;
         let a = listener(
@@ -776,5 +831,49 @@ mod tests {
                 assert_eq!(crate::le::idx::u64(&params, 16), data, "case {i}");
             }
         }
+    }
+
+    #[test]
+    fn set_notification_matches_stock_state_machine() {
+        let mut table = Table::<DefaultAlloc>::new();
+        assert_eq!(
+            table.set_notification(1, 0x50, 0x23, 2),
+            status::INVALID_STATE
+        );
+
+        *table.events.ensure_slot().unwrap() = Some(Event {
+            client: 1,
+            handle: 0xe0,
+            class: CLASS_OS_EVENT,
+            source: 0x50,
+            notify_index: 0x23,
+            record: 1,
+            callback_fn: 0,
+            callback_arg: 0,
+            nonstall: false,
+            gpu_id: 1,
+            host_trigger_pending: false,
+            action: 0,
+        });
+
+        assert_eq!(
+            table.set_notification(1, 0x50, 0xb, 1),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            table.set_notification(1, 0x50, 0xc6, 1),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            table.set_notification(1, 0x50, 0x23, 3),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(table.set_notification(1, 0x50, 0x23, 2), status::OK);
+        assert_eq!(
+            table.set_notification(1, 0x50, 0x23, 2),
+            status::INVALID_STATE
+        );
+        assert_eq!(table.set_notification(1, 0x50, 0x23, 0), status::OK);
+        assert_eq!(table.set_notification(1, 0x50, 0x23, 1), status::OK);
     }
 }

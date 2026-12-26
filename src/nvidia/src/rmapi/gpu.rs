@@ -21376,6 +21376,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ctrl_ext6::CMD_GR_120F if matches!(gpu.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) => {
                 gr_sm_to_gpc_tpc(gpu, params)
             }
+            // `0x20800301` (`_nv057625rm`, `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION`):
+            // validate notification list, event index, and action transition on pre-GSP GPUs.
+            ctrl_ext7::CMD_SUBDEV_0301 if !gpu.uses_gsp_rm() => {
+                if params.len() < 20 {
+                    status::INVALID_PARAM_STRUCT
+                } else {
+                    self.classes.events.set_notification(
+                        object.client,
+                        object.handle,
+                        get(params, 0),
+                        get(params, 4),
+                    )
+                }
+            }
             // `0x20801208` (`_nv058155rm` -> `_nv057917rm` -> `_nv031771rm`,
             // `NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND`): validate parameters on pre-GSP GPUs
             // without programming the separate ZCULL ctxsw buffer pointer (stock divergence SD-279).
