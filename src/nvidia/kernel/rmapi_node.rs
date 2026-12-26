@@ -8011,6 +8011,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let has_pascal_userd_bar1 = (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
             .is_some_and(|engine| engine.has_pascal_userd_bar1());
+        let dynamic_bar1 = bar1_dynamic_active_in(&*ptr::addr_of!(LIVE_ENGINES), gpu_id);
         if retired_pages.is_ok()
             && let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id)
         {
@@ -8032,6 +8033,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 error: err,
                 retirement: deactivate_runtime(pci),
             });
+        }
+        if dynamic_bar1 {
+            mark_dyn_bar1_ready(gpu_id, 0);
         }
         publish_bios_version(node_ptr, gpu_id, bios);
         publish_vbios_thermal_device(

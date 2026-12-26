@@ -1588,6 +1588,7 @@ pub struct Bar2MethodBuf {
 struct Gv100Bar1Io<'a> {
     pci: *mut c_void,
     live: bool,
+    arch_mode: EngineArchMode,
     vram_floor: u64,
     vram_cursor: &'a mut u64,
     retired_pages: &'a RetiredPages,
@@ -1634,7 +1635,11 @@ impl DynBar1Io for Gv100Bar1Io<'_> {
     }
 
     fn invalidate_bar1(&self, pde3: u64) -> Result<(), NvStatus> {
-        invalidate_gv100_bar1_pci(self.pci, pde3)
+        if self.arch_mode.is_pascal() {
+            invalidate_pascal_bar1_pci(self.pci, pde3, self.arch_mode.is_pascal_with_hshub())
+        } else {
+            invalidate_gv100_bar1_pci(self.pci, pde3)
+        }
     }
 }
 
@@ -1715,6 +1720,39 @@ fn wait_gv100_mmu_pci(pci: *mut c_void, mask: u32) -> Result<(), NvStatus> {
         }
     }
     Err(status::TIMEOUT)
+}
+
+#[inline(never)]
+fn invalidate_pascal_bar1_pci(pci: *mut c_void, pdb: u64, hshub: bool) -> Result<(), NvStatus> {
+    if pci.is_null() || pdb == 0 {
+        return Err(status::INVALID_STATE);
+    }
+    wait_gv100_mmu_pci(pci, mmu_v2_pascal::MMU_CTRL_PRI_FIFO_SPACE)?;
+    let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
+        pdb_phys: pdb,
+        pdb_is_sysmem: false,
+        all_va: true,
+        all_pdb: false,
+        replay_mode: 0,
+        sys_membar: true,
+        ack_type: 1,
+        cache_level: 0,
+    });
+    for op in &ops[..3] {
+        let MmioOp::Write32 { reg, mut val } = *op else {
+            return Err(status::INVALID_ARGUMENT);
+        };
+        if reg == mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE {
+            val |= 1 << 2; // HUB_ONLY (BAR address space)
+        }
+        pci_write32_checked(pci, u64::from(reg), val)?;
+    }
+    wait_gv100_mmu_pci(pci, mmu_v2_pascal::MMU_CTRL_PRI_FIFO_EMPTY)?;
+    uflush_checked_pci(pci, BUS_FLUSH_REG, 3)?;
+    if hshub {
+        uflush_checked_pci(pci, BUS_FLUSH_REG, 3)?;
+    }
+    Ok(())
 }
 
 #[inline(never)]
@@ -6853,6 +6891,7 @@ impl LiveEngine {
             let io = Gv100Bar1Io {
                 pci: self.pci,
                 live: self.active && !self.pci.is_null(),
+                arch_mode: self.arch_mode,
                 vram_floor: self.vram_floor,
                 vram_cursor: &mut self.vram_cursor,
                 retired_pages: &self.retired_pages,
@@ -6880,6 +6919,7 @@ impl LiveEngine {
         let mut io = Gv100Bar1Io {
             pci: self.pci,
             live: self.active && !self.pci.is_null(),
+            arch_mode: self.arch_mode,
             vram_floor: self.vram_floor,
             vram_cursor: &mut self.vram_cursor,
             retired_pages: &self.retired_pages,
@@ -6902,6 +6942,7 @@ impl LiveEngine {
         let mut io = Gv100Bar1Io {
             pci: self.pci,
             live: self.active && !self.pci.is_null(),
+            arch_mode: self.arch_mode,
             vram_floor: self.vram_floor,
             vram_cursor: &mut self.vram_cursor,
             retired_pages: &self.retired_pages,
@@ -6919,6 +6960,7 @@ impl LiveEngine {
         let io = Gv100Bar1Io {
             pci: self.pci,
             live: self.active && !self.pci.is_null(),
+            arch_mode: self.arch_mode,
             vram_floor: self.vram_floor,
             vram_cursor: &mut self.vram_cursor,
             retired_pages: &self.retired_pages,
@@ -6934,6 +6976,7 @@ impl LiveEngine {
         let io = Gv100Bar1Io {
             pci: self.pci,
             live: !self.pci.is_null(),
+            arch_mode: self.arch_mode,
             vram_floor: self.vram_floor,
             vram_cursor: &mut self.vram_cursor,
             retired_pages: &self.retired_pages,
@@ -8649,6 +8692,13 @@ impl LiveEngine {
     fn restore_pascal_userd_bar1(&mut self) -> Result<(), i32> {
         use nv_rs_core::{fifo::load::BAR1_USERD_BASE, mmu::bar1_setup::BAR1_BLOCK};
 
+        if self.pascal_userd_bar1.is_none() {
+            return Ok(());
+        }
+        if self.dyn_bar1.is_active() {
+            let _ = self.restore_dynamic_bar1();
+            self.dyn_bar1.clear_and_free();
+        }
         let Some(binding) = self.pascal_userd_bar1.as_mut() else {
             return Ok(());
         };
@@ -8843,7 +8893,7 @@ impl LiveEngine {
         }
         self.pramin_write32(instance + u64::from(pdb.low.offset), pdb.low.value);
         self.pramin_write32(instance + u64::from(pdb.high.offset), pdb.high.value);
-        let limit = Span::VA + bytes - 1;
+        let limit = aperture - 1;
         self.pramin_write64(instance + 0x208, limit);
         let samples = [(0x400, 0x73c1_0001), (bytes - 4, 0x73c1_0002)];
         for (off, value) in samples {
@@ -8934,6 +8984,16 @@ impl LiveEngine {
         }
         if let Some(binding) = &mut self.pascal_userd_bar1 {
             binding.ready = true;
+        }
+        self.dyn_bar1.clear_and_free();
+        let dyn_start = Span::VA + bytes;
+        if aperture > dyn_start {
+            let pde3 = table;
+            let pde1 = table + 2 * Span::PAGE;
+            let force_64k = force_64k_for_aperture(aperture);
+            let _ = self
+                .dyn_bar1
+                .init_range(pde3, pde1, dyn_start, aperture, force_64k);
         }
         unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0075, userd) };
         Ok(())
@@ -27852,7 +27912,7 @@ mod tests {
             e.vram_cursor = top;
             let (pci, vram_cursor, retired_pages) = (e.pci, &mut e.vram_cursor, &e.retired_pages);
             let mut io =
-                Gv100Bar1Io { pci, live: true, vram_floor: floor, vram_cursor, retired_pages, last_alloc: None };
+                Gv100Bar1Io { pci, live: true, arch_mode: EngineArchMode::VoltaGv100, vram_floor: floor, vram_cursor, retired_pages, last_alloc: None };
             assert_eq!(io.alloc_pt_page(), expected);
             io.free_pt_page(page - 0x1000);
             assert_eq!(e.vram_cursor, top);
