@@ -2951,49 +2951,39 @@ fn boot_gp104_pmu_and_bootstrap_gr(
         return;
     }
 
-    // Program PMU TRANSCFG DMA apertures and bind the virtual surface instance block.
+    // Program PMU TRANSCFG DMA apertures and bind the virtual surface instance block
+    // via NV_PPWR_PMU_NEW_INSTBLK (0x10a480, _nv052277rm / pmu_ls_start::bind).
     for (index, word) in [4u32, 0, 4, 5, 6].into_iter().enumerate() {
         let _ = guard.write(0x10_ae00 + (index as u32) * 4, word);
     }
-    if let Ok(v) = guard.read(0x10_a048) {
-        let _ = guard.write(0x10_a048, v | 1);
+    if let Ok(v) = guard.read(pmu_ls_start::ITFEN) {
+        let _ = guard.write(pmu_ls_start::ITFEN, v | 1);
     }
-    if let Ok(v) = guard.read(0x10_a090) {
-        let _ = guard.write(0x10_a090, v | 0x1_0000);
+    if let Ok(v) = guard.read(pmu_ls_start::DEBUG1) {
+        let _ = guard.write(pmu_ls_start::DEBUG1, v | 0x1_0000);
     }
     let _ = guard.write(
-        0x10_a054,
+        pmu_ls_start::INSTANCE,
         ((pmu_vaspace_fb >> 12) as u32 & 0x0fff_ffff) | 0x4000_0000,
     );
-    if let Ok(v) = guard.read(0x10_a0a4) {
-        let _ = guard.write(0x10_a0a4, v | 8);
-    }
-    let mut ctx_req = false;
     for _ in 0..10_000u32 {
-        if let Ok(dc) = guard.read(0x10_a0dc) {
-            if (dc >> 12) & 7 == 5 {
-                ctx_req = true;
+        if let Ok(dc) = guard.read(pmu_ls_start::BIND_STATE) {
+            match (dc >> 12) & 7 {
+                2 => {
+                    let _ = guard.write(pmu_ls_start::CTXACK, 1);
+                }
+                5 => {
+                    let _ = guard.write(pmu_ls_start::CTXACK, 2);
+                }
+                _ => {}
+            }
+            if dc & 2 != 0 {
                 break;
             }
         }
         unsafe { nv_rs_os_busy_us(1) };
     }
-    if ctx_req {
-        if let Ok(v) = guard.read(0x10_a004) {
-            let _ = guard.write(0x10_a004, v | 8);
-        }
-        if let Ok(v) = guard.read(0x10_a058) {
-            let _ = guard.write(0x10_a058, v | 2);
-        }
-        for _ in 0..10_000u32 {
-            if let Ok(dc) = guard.read(0x10_a0dc) {
-                if dc & 0x7000 == 0 {
-                    break;
-                }
-            }
-            unsafe { nv_rs_os_busy_us(1) };
-        }
-    }
+    let _ = guard.write(pmu_ls_start::IRQSCLR, pmu_ls_start::IRQ_CONTEXT_SWITCH);
 
     let hwcfg = guard.read(0x10_a108).unwrap_or(0);
     let dmem_bytes = wpr_blob::dmem_bytes(hwcfg);
@@ -3038,6 +3028,9 @@ fn boot_gp104_pmu_and_bootstrap_gr(
             nv_rs_bringup_note(pci, 0x4449_0033, guard.read(0x10_a040).unwrap_or(0));
             nv_rs_bringup_note(pci, 0x4449_0034, guard.read(0x10_a4c8).unwrap_or(0));
             nv_rs_bringup_note(pci, 0x4449_0035, guard.read(0x10_a4cc).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_0039, guard.read(0x10_a044).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_003a, guard.read(0x10_a0dc).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_003b, guard.read(0x10_a0d0).unwrap_or(0));
         }
         return;
     }
