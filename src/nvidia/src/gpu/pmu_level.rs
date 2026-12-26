@@ -594,14 +594,14 @@ pub fn boot_words(record: &[u8]) -> Option<BootWords> {
     })
 }
 
-/// The boot words of the GV100 PMU image: the descriptor record
-/// `wpr_blob::gv100::PMU_LOADER`, decoded into `scratch`.
-pub fn pmu_boot_words(
+/// The boot words of a PMU image descriptor record, decoded into `scratch`.
+pub fn pmu_boot_words_for(
     pack: &Pack<'_>,
+    descriptor: u32,
     scratch: &mut [u8],
     workspace: &mut Workspace,
 ) -> Option<BootWords> {
-    let record = pack.descriptor(wpr_blob::gv100::PMU_LOADER)?;
+    let record = pack.descriptor(descriptor)?;
     let bytes = record.header.decoded_size as usize;
     let output = scratch.get_mut(..bytes)?;
     firmware_unpack::unpack(
@@ -617,6 +617,16 @@ pub fn pmu_boot_words(
     )
     .ok()?;
     boot_words(output)
+}
+
+/// The boot words of the GV100 PMU image: the descriptor record
+/// `wpr_blob::gv100::PMU_LOADER`, decoded into `scratch`.
+pub fn pmu_boot_words(
+    pack: &Pack<'_>,
+    scratch: &mut [u8],
+    workspace: &mut Workspace,
+) -> Option<BootWords> {
+    pmu_boot_words_for(pack, wpr_blob::gv100::PMU_LOADER, scratch, workspace)
 }
 
 #[cfg(test)]

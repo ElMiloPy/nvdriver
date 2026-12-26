@@ -2822,17 +2822,37 @@ fn send_gp104_acr_rpcs(
 #[inline(never)]
 fn boot_gp104_pmu_and_bootstrap_gr(
     guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    ws: &mut Workspace,
     region: nv_rs_core::gpu::gp106_acr::WprRegion,
     pci: *mut c_void,
 ) {
-    use nv_rs_core::gpu::{pmu_dmem, pmu_init, pmu_ls_start, pmu_surface_size, wpr_blob};
-    use nv_rs_core::mmu::gp106_sec2;
+    use nv_rs_core::gpu::{
+        gp106_wpr, pmu_dmem, pmu_init, pmu_level, pmu_ls_start, pmu_surface_size, wpr_blob,
+    };
+    use nv_rs_core::mmu::{self, gp106_sec2, Aperture, Architecture, Protection, Pte, K4};
+
+    let Some(loader_rec) = pack.descriptor(gp106_wpr::PMU_LOADER) else {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0008) };
+        return;
+    };
+    let Some(mut loader_buf) = HeapBuf::alloc(loader_rec.header.decoded_size as usize) else {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0009) };
+        return;
+    };
+    let Some(boot) =
+        pmu_level::pmu_boot_words_for(pack, gp106_wpr::PMU_LOADER, loader_buf.as_mut_slice(), ws)
+    else {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_000a) };
+        return;
+    };
+    unsafe { nv_rs_bringup_note(pci, 0x4449_0038, boot.boot_vector) };
 
     let hs_image_fb = region.shadow.saturating_sub(0x4_0000) & !0xfff;
     let sec2_vaspace_fb = hs_image_fb.saturating_sub(0x1_0000) & !0xfff;
-    let pmu_surface_fb = sec2_vaspace_fb.saturating_sub(0x8_0000) & !0xfff;
+    let pmu_surface_fb = sec2_vaspace_fb.saturating_sub(0x21_0000) & !0xfff;
     let pmu_vaspace_fb = pmu_surface_fb.saturating_sub(0x1_0000) & !0xfff;
-    let pmu_surface_bytes = pmu_surface_size::super_surface(0x1a, || false).bytes as u32;
+    let pmu_surface_bytes = pmu_surface_size::super_surface(0x1f, || false).bytes as u32;
 
     let Some(mut zero_page) = HeapBuf::alloc(0x1000) else {
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0001) };
@@ -2855,10 +2875,34 @@ fn boot_gp104_pmu_and_bootstrap_gr(
         off = off.wrapping_add(0x1000);
     }
 
-    let Some(mut vaspace_buf) = HeapBuf::alloc(gp106_sec2::STORAGE_BYTES) else {
+    let surf_addr_bytes = [
+        pmu_surface_fb as u8,
+        (pmu_surface_fb >> 8) as u8,
+        (pmu_surface_fb >> 16) as u8,
+        (pmu_surface_fb >> 24) as u8,
+        (pmu_surface_fb >> 32) as u8,
+        (pmu_surface_fb >> 40) as u8,
+        (pmu_surface_fb >> 48) as u8,
+        (pmu_surface_fb >> 56) as u8,
+    ];
+    if pramin_write_and_flush(
+        guard,
+        pmu_surface_fb.wrapping_add(pmu_ls_start::SURFACE_ADDRESS_OFFSET),
+        &surf_addr_bytes,
+    )
+    .is_err()
+    {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_000b) };
+        return;
+    }
+
+    const PMU_VASPACE_PAGES: usize = 7;
+    const PMU_VASPACE_BYTES: usize = PMU_VASPACE_PAGES * K4 as usize;
+    let Some(mut vaspace_buf) = HeapBuf::alloc(PMU_VASPACE_BYTES) else {
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0003) };
         return;
     };
+    nv_rs_core::le::idx::zero(vaspace_buf.as_mut_slice());
     let pages = [
         pmu_vaspace_fb,
         pmu_vaspace_fb + 0x1000,
@@ -2867,13 +2911,42 @@ fn boot_gp104_pmu_and_bootstrap_gr(
         pmu_vaspace_fb + 0x4000,
         pmu_vaspace_fb + 0x5000,
     ];
-    let Ok(mapping) = gp106_sec2::Mapping::new(pages, pmu_surface_fb, pmu_surface_bytes) else {
+    let pt1_phys = pmu_vaspace_fb + 0x6000;
+    let Ok(mapping) = gp106_sec2::Mapping::new(pages, pmu_surface_fb, 0x1f_f000) else {
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0004) };
         return;
     };
-    if mapping.prepare(vaspace_buf.as_mut_slice()).is_err()
-        || pramin_write_and_flush(guard, pmu_vaspace_fb, vaspace_buf.as_slice()).is_err()
-    {
+    let table = vaspace_buf.as_mut_slice();
+    if mapping.prepare(&mut table[..gp106_sec2::STORAGE_BYTES]).is_err() {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0005) };
+        return;
+    }
+    let put_u64 = |buf: &mut [u8], pos: usize, val: u64| {
+        for i in 0..8usize {
+            buf[pos + i] = (val >> (i * 8)) as u8;
+        }
+    };
+    // PD0[1] (dual small-table entry at page 4, offset 16 + 8 = 24) points to PT1.
+    put_u64(table, 4 * K4 as usize + 24, ((pt1_phys >> 12) << 8) | 2);
+    let total_pages = u64::from(pmu_surface_bytes).div_ceil(K4);
+    for page in 511..total_pages {
+        let Ok(entry) = mmu::encode_pte(
+            Architecture::Pascal,
+            Pte {
+                address: pmu_surface_fb + page * K4,
+                aperture: Aperture::Video,
+                protection: Protection::ReadWriteAtomic,
+                cached: true,
+                access_counters_disabled: false,
+            },
+            K4,
+        ) else {
+            unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_000c) };
+            return;
+        };
+        put_u64(table, 6 * K4 as usize + ((page - 511) * 8) as usize, entry);
+    }
+    if pramin_write_and_flush(guard, pmu_vaspace_fb, table).is_err() {
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0005) };
         return;
     }
@@ -2940,8 +3013,15 @@ fn boot_gp104_pmu_and_bootstrap_gr(
     let _ = guard.write(0x10_a014, 0xffff);
     let _ = guard.write(0x10_a01c, 0xff81_ff52);
     let _ = guard.write(0x10_a010, 0xf3);
-    let _ = guard.write(0x10_a130, 2);
-    let _ = guard.write(0x10_a080, 0x0249_8436);
+    // Exact _nv052256rm start sequence: BOOTVEC, CPUCTL |= 2, CPUCTL_ALIAS |= 2, OS.
+    let _ = guard.write(0x10_a104, boot.boot_vector);
+    if let Ok(v) = guard.read(0x10_a100) {
+        let _ = guard.write(0x10_a100, v | 2);
+    }
+    if let Ok(v) = guard.read(0x10_a130) {
+        let _ = guard.write(0x10_a130, v | 2);
+    }
+    let _ = guard.write(0x10_a080, boot.os_version);
 
     let mut msg_ready = false;
     for _ in 0..500u32 {
@@ -2957,6 +3037,17 @@ fn boot_gp104_pmu_and_bootstrap_gr(
             nv_rs_bringup_note(pci, 0x4449_0032, guard.read(0x10_a100).unwrap_or(0));
             nv_rs_bringup_note(pci, 0x4449_0033, guard.read(0x10_a040).unwrap_or(0));
             nv_rs_bringup_note(pci, 0x4449_0034, guard.read(0x10_a4c8).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_0035, guard.read(0x10_a4cc).unwrap_or(0));
+        }
+        return;
+    }
+    let msg_head = guard.read(0x10_a4c8).unwrap_or(0);
+    if msg_head < 0x100 {
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4449_0030, 0x7000_0000 | msg_head);
+            nv_rs_bringup_note(pci, 0x4449_0032, guard.read(0x10_a100).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_0033, guard.read(0x10_a040).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_0034, msg_head);
             nv_rs_bringup_note(pci, 0x4449_0035, guard.read(0x10_a4cc).unwrap_or(0));
         }
         return;
@@ -3068,7 +3159,7 @@ pub(crate) fn gp10x_acr_load(
             if let Ok(code) = run_gp104_sec2_acr(guard, pack, ws, region, pci) {
                 let _ = dma.close();
                 if code == 0 {
-                    boot_gp104_pmu_and_bootstrap_gr(guard, region, pci);
+                    boot_gp104_pmu_and_bootstrap_gr(guard, pack, ws, region, pci);
                     start_gp104_fecs_gpccs(guard, pci);
                 }
                 return Ok(());
