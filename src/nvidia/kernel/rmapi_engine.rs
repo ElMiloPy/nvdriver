@@ -9153,6 +9153,12 @@ impl LiveEngine {
                             nv_rs_bringup_note(pci, NOTE_GOLDEN_STEP, out.step);
                             nv_rs_bringup_note(pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
                             nv_rs_bringup_note(pci, NOTE_GOLDEN_STAT, out.gr_status);
+                            if out.status != NvStatus::OK {
+                                nv_rs_bringup_note(pci, 0x474f_0005, self.rd32(0x40_0100));
+                                nv_rs_bringup_note(pci, 0x474f_0006, self.rd32(0x40_0108));
+                                nv_rs_bringup_note(pci, 0x474f_0007, self.rd32(0x10_0c90));
+                                nv_rs_bringup_note(pci, 0x474f_0008, self.rd32(0x41_8880));
+                            }
                         }
                         if out.status == NvStatus::OK {
                             self.arm_pgraph_irq();

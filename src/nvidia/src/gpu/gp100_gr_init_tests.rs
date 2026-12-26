@@ -181,3 +181,60 @@ fn a_failed_init_restores_fifo_access() {
     assert_eq!(gr.writes[0], (FIFO_ACCESS, 0x0100_0100));
     assert_eq!(gr.last(FIFO_ACCESS), Some(0x0101_0101));
 }
+
+#[test]
+fn init_pascal_supports_gp104_three_ppcs_per_gpc() {
+    // GP104 (GTX 1080 Mobile): 4 GPCs, 5 TPCs/GPC, 3 PPCs/GPC = 20 TPCs, 8 ROPs.
+    let mut registers = BTreeMap::from([
+        (GR_CONFIG, 4),
+        (ROP_COUNT, 8),
+        (0x2_2430, 4),
+        (0x2_2434, 5),
+        (FIFO_ACCESS, 0),
+        (0x10_0c80, 0xf123_4567),
+        (0x10_0cc8, 0x11),
+        (0x10_0ccc, 0x22),
+        (0x10_0cc4, 0x33),
+        (0x10_0800, 0x08),
+        (0x10_0804, 0x04),
+        (0x40_8850, 0x0000_1234),
+        (0x40_8958, 0x0000_5678),
+    ]);
+    for gpc in 0..4u32 {
+        let base = 0x50_0000 + gpc * 0x8000;
+        registers.insert(base + 0x2608, 5);
+        registers.insert(base + 0xc30, 0x03); // 2 TPCs
+        registers.insert(base + 0xc34, 0x0c); // 2 TPCs
+        registers.insert(base + 0xc38, 0x10); // 1 TPC
+    }
+    let mut gr = Gr {
+        writes: Vec::new(),
+        registers,
+    };
+    let topology = init_pascal(&mut gr, &sw_nonctx(&[0x40_80a0, 7]), 3).unwrap();
+    assert_eq!(
+        (topology.gpc_count, topology.tpc_count, topology.rop_count),
+        (4, 20, 8)
+    );
+    assert_eq!(topology.tpcs, [5, 5, 5, 5, 0, 0]);
+    assert_eq!((topology.pascal.gpc_max, topology.pascal.tpc_max), (4, 5));
+    assert_eq!(
+        (
+            topology.pascal.min_tpc_per_ppc,
+            topology.pascal.max_tpc_per_ppc
+        ),
+        (1, 2)
+    );
+    assert_eq!(topology.pascal.ppc_masks, [7, 7, 7, 7, 0, 0]);
+    assert_eq!(topology.pascal.ppc_tpc_counts[0], [2, 2, 1]);
+    assert_eq!(gr.last(0x41_8880), Some(0xf000_0567));
+    assert_eq!(gr.last(FIFO_ACCESS), Some(0x0001_0001));
+    // Third PPC exception enable on GPC 3 (ppc 2 = +0x3400 + 0x38).
+    assert_eq!(gr.last(0x51_b438), Some(0xc000_0000));
+    // Validate that the produced topology satisfies gr_golden::validate_pascal_topology.
+    let regions = topology.regions();
+    assert_eq!(
+        super::super::gr_golden::validate_pascal_topology(&regions, &topology.pascal),
+        Ok(())
+    );
+}

@@ -77,11 +77,27 @@ fn set_bits<I: Io>(io: &mut I, register: u32, bits: u32) -> Result<(), NvStatus>
 /// a GP100's: 1..=6 GPCs, 1..=5 TPCs each, every TPC in one of two PPCs, 1..=16 ROP units.
 #[inline(never)]
 pub fn read_topology<I: Io>(io: &mut I) -> Result<Topology, NvStatus> {
+    read_topology_pascal(io, PPCS_PER_GPC)
+}
+
+/// Pascal generalization of [`read_topology`], scanning `ppcs_per_gpc.min(3)` PPCs per GPC.
+/// When `ppcs_per_gpc != PPCS_PER_GPC`, also reads `gpc_max`/`tpc_max` from `0x2_2430`/`0x2_2434`
+/// (ensuring `gpc_max >= gpcs` and `tpc_max >= max_tpcs_in_any_gpc`).
+#[inline(never)]
+pub fn read_topology_pascal<I: Io>(io: &mut I, ppcs_per_gpc: usize) -> Result<Topology, NvStatus> {
+    let ppcs = ppcs_per_gpc.min(3);
     let gpcs = read(io, GR_CONFIG)? & 0x1f;
     let rops = read(io, ROP_COUNT)? & 0xff;
     if !(1..=MAX_GPCS as u32).contains(&gpcs) || !(1..=MAX_ROPS).contains(&rops) {
         return Err(GENERIC);
     }
+    let (mut gpc_max, mut tpc_max) = if ppcs != PPCS_PER_GPC {
+        let gm = (read(io, 0x2_2430)? & 0x1f).min(MAX_GPCS as u32) as u8;
+        let tm = (read(io, 0x2_2434)? & 0x1f).min(MAX_TPCS_PER_GPC) as u8;
+        (gm.max(gpcs as u8), tm)
+    } else {
+        (MAX_GPCS as u8, MAX_TPCS_PER_GPC as u8)
+    };
     let mut topology = Topology {
         pascal: PascalTopology {
             ppc_tpc_counts: [[0; 3]; 6],
@@ -89,8 +105,8 @@ pub fn read_topology<I: Io>(io: &mut I) -> Result<Topology, NvStatus> {
             ppc_masks: [0; 6],
             max_tpc_per_ppc: 0,
             min_tpc_per_ppc: u8::MAX,
-            gpc_max: MAX_GPCS as u8,
-            tpc_max: MAX_TPCS_PER_GPC as u8,
+            gpc_max,
+            tpc_max,
         },
         tpcs: [0; MAX_GPCS],
         gpc_count: gpcs as u8,
@@ -103,8 +119,11 @@ pub fn read_topology<I: Io>(io: &mut I) -> Result<Topology, NvStatus> {
         if !(1..=MAX_TPCS_PER_GPC).contains(&tpcs) {
             return Err(GENERIC);
         }
+        if ppcs != PPCS_PER_GPC && (tpcs as u8) > tpc_max {
+            tpc_max = tpcs as u8;
+        }
         let mut seen = 0u8;
-        for ppc in 0..PPCS_PER_GPC {
+        for ppc in 0..ppcs {
             let mask = read(io, gpc_register(gpc, 0xc30 + ppc as u32 * 4))? as u8;
             let count = mask.count_ones() as u8;
             if mask == 0 {
@@ -126,6 +145,11 @@ pub fn read_topology<I: Io>(io: &mut I) -> Result<Topology, NvStatus> {
         }
         topology.tpcs[index] = tpcs as u8;
         topology.tpc_count += tpcs as u8;
+    }
+    if ppcs != PPCS_PER_GPC {
+        gpc_max = gpc_max.max(gpcs as u8);
+        topology.pascal.gpc_max = gpc_max;
+        topology.pascal.tpc_max = tpc_max;
     }
     Ok(topology)
 }
@@ -190,7 +214,11 @@ fn init_raster<I: Io>(io: &mut I, topology: &Topology) -> Result<(), NvStatus> {
 
 /// Clears and enables the PGRAPH exceptions of every active unit.
 #[inline(never)]
-fn init_exceptions<I: Io>(io: &mut I, topology: &Topology) -> Result<(), NvStatus> {
+fn init_exceptions<I: Io>(
+    io: &mut I,
+    topology: &Topology,
+    ppcs_per_gpc: usize,
+) -> Result<(), NvStatus> {
     for (register, value) in [
         (0x40_0100, u32::MAX),
         (0x40_013c, u32::MAX),
@@ -223,8 +251,9 @@ fn init_exceptions<I: Io>(io: &mut I, topology: &Topology) -> Result<(), NvStatu
     // `gp100_gr_init_419c9c`.
     set_bits(io, 0x41_9c9c, 0x0001_0000)?;
     set_bits(io, 0x41_9c9c, 0x0002_0000)?;
+    let ppcs = ppcs_per_gpc.min(3) as u32;
     for (gpc, _) in topology.gpcs() {
-        for ppc in 0..PPCS_PER_GPC as u32 {
+        for ppc in 0..ppcs {
             if topology.pascal.ppc_masks[gpc as usize] >> ppc & 1 != 0 {
                 let register = gpc_register(gpc, PPC_IN_GPC_BASE + ppc * PPC_STRIDE + 0x38);
                 io.write32(register, 0xc000_0000);
@@ -282,18 +311,22 @@ pub fn sw_nonctx_ok(list: &[u8]) -> bool {
         })
 }
 
-/// The steps of [`init`]. FIFO access is off up to the raster setup and goes on before the
+/// The steps of [`init_pascal`]. FIFO access is off up to the raster setup and goes on before the
 /// exception enables, the order Nouveau's `gf100_gr_init` has.
-fn init_steps<I: Io>(io: &mut I, sw_nonctx: &[u8]) -> Result<Topology, NvStatus> {
+fn init_steps<I: Io>(
+    io: &mut I,
+    sw_nonctx: &[u8],
+    ppcs_per_gpc: usize,
+) -> Result<Topology, NvStatus> {
     init_gpc_mmu(io)?;
     for record in sw_nonctx.as_chunks::<8>().0 {
         io.write32(idx::u32(record, 0), idx::u32(record, 4));
     }
     wait_quiet(io)?;
-    let topology = read_topology(io)?;
+    let topology = read_topology_pascal(io, ppcs_per_gpc)?;
     init_raster(io, &topology)?;
     io.write32(FIFO_ACCESS, FIFO_ACCESS_ENABLE);
-    init_exceptions(io, &topology)?;
+    init_exceptions(io, &topology, ppcs_per_gpc)?;
     Ok(topology)
 }
 
@@ -301,12 +334,21 @@ fn init_steps<I: Io>(io: &mut I, sw_nonctx: &[u8]) -> Result<Topology, NvStatus>
 /// enabled at the end. On an error the FIFO access word is as it was found; the caller resets GR
 /// again before anything else uses it. The caller keeps channels off GR for the whole setup.
 pub fn init<I: Io>(io: &mut I, sw_nonctx: &[u8]) -> Result<Topology, NvStatus> {
+    init_pascal(io, sw_nonctx, PPCS_PER_GPC)
+}
+
+/// Pascal generalization of [`init`], scanning `ppcs_per_gpc.min(3)` PPCs per GPC.
+pub fn init_pascal<I: Io>(
+    io: &mut I,
+    sw_nonctx: &[u8],
+    ppcs_per_gpc: usize,
+) -> Result<Topology, NvStatus> {
     if !sw_nonctx_ok(sw_nonctx) {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let fifo_access = read(io, FIFO_ACCESS)?;
     io.write32(FIFO_ACCESS, fifo_access & !FIFO_ACCESS_ENABLE);
-    let result = init_steps(io, sw_nonctx);
+    let result = init_steps(io, sw_nonctx, ppcs_per_gpc);
     if result.is_err() {
         io.write32(FIFO_ACCESS, fifo_access);
     }

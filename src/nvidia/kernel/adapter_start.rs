@@ -3394,21 +3394,35 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
         // 4. GM107 non-secure FECS/GPCCS netlist boot (`0x1147e08` in `gm20x.fw`, `_nv032796rm`)
         //    or FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
-        //    If netlist boot fails and cleanup confirms a quiescent GR state, fall through
-        //    to the legacy discovery path below so init is no worse than master.
+        //    On GP104 after SEC2 ACR Load, run `prepare_gp104_golden` first (PGRAPH init,
+        //    FECS_CTXSW_CONTROL bit 31 clear, and watchdog), then query via CTXSW_MAILBOX(0)
+        //    (`0x40_9800`) instead of `FALCON_MAILBOX0` (`0x40_9040`).
         let netlist_ctx_size = if let Some(netlist) = gm107_netlist.as_ref() {
             boot_gm107_netlist_fecs(pci, &mut guard, netlist)?
         } else {
             None
         };
+        #[cfg(not(nv_rs_edu_guest))]
+        let gp104_golden = if runtime && profile.id == ChipId::Gp104 && gp10x_acr_ran {
+            legacy_fw
+                .as_ref()
+                .ok()
+                .and_then(|loaded| loaded.pack().ok())
+                .and_then(|pack| {
+                    crate::devinit_bringup::prepare_gp104_golden(&mut guard, &pack, pci)
+                })
+        } else {
+            None
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let gp104_golden: Option<()> = None;
         let main_ctx_size = if let Some(sz) = netlist_ctx_size {
             sz
         } else if profile.id == ChipId::Gp104 && gp10x_acr_ran {
-            let fecs_ops = pre_gsp_boot::fecs_method_push_mmio(
-                pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE,
-                0,
-            );
-            let mut fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
+            let _ = guard.write(0x40_9800, 0);
+            let _ = guard.write(0x40_9500, 0);
+            let _ = guard.write(0x40_9504, pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE);
+            let mut fecs_size = guard.read(0x40_9800).unwrap_or(0);
             if fecs_size == 0 {
                 for _ in 0..1000u32 {
                     unsafe { nv_rs_os_busy_us(10) };
@@ -3434,20 +3448,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
         }
-        #[cfg(not(nv_rs_edu_guest))]
-        let gp104_golden = if runtime && profile.id == ChipId::Gp104 && gp10x_acr_ran {
-            legacy_fw
-                .as_ref()
-                .ok()
-                .and_then(|loaded| loaded.pack().ok())
-                .and_then(|pack| {
-                    crate::devinit_bringup::prepare_gp104_golden(&mut guard, &pack, pci)
-                })
-        } else {
-            None
-        };
-        #[cfg(nv_rs_edu_guest)]
-        let gp104_golden: Option<()> = None;
         Ok((main_ctx_size, netlist_ctx_size.is_some(), gp104_golden))
     })();
     let (main_ctx_size, gm107_netlist_booted, gp104_golden) = match init_res {
