@@ -382,13 +382,16 @@ fn stage_gp104_wpr_shadow(
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
     ws: &mut Workspace,
     vram_bytes: u64,
-) -> Option<nv_rs_core::gpu::gp106_acr::WprRegion> {
+) -> Option<(nv_rs_core::gpu::gp106_acr::WprRegion, Option<u64>)> {
     use nv_rs_core::gpu::wpr_blob;
-    const WPR_BYTES: u32 = 0xa_0000;
+    const WPR_BYTES: u32 = 0x10_0000;
     if vram_bytes < 64 * 1024 * 1024 {
         return None;
     }
-    let scratch_len = wpr_blob::Firmware::Gp104.scratch_bytes(pack, None).ok()?;
+    let nvdec_select_word = guard.read(0x2_1644).ok();
+    let scratch_len = wpr_blob::Firmware::Gp104
+        .scratch_bytes(pack, nvdec_select_word)
+        .ok()?;
     let primary = vram_bytes.saturating_sub(2 * 1024 * 1024) & !0x1_ffff;
     let shadow = primary.checked_sub(u64::from(WPR_BYTES))?;
     let mut wpr_scratch = HeapBuf::alloc(scratch_len)?;
@@ -398,7 +401,7 @@ fn stage_gp104_wpr_shadow(
         pmu_debug_word: guard.read(0x10_ac08).ok()?,
         pmu_hwcfg: guard.read(0x10_a108).ok()?,
         sec2_hwcfg: guard.read(0x8_7108).ok()?,
-        nvdec_select_word: None,
+        nvdec_select_word,
     };
     let mut composed_buf = HeapBuf::alloc(mem::size_of::<wpr_blob::Composed>())?;
     if (composed_buf.ptr.as_ptr() as usize) % mem::align_of::<wpr_blob::Composed>() != 0 {
@@ -441,12 +444,21 @@ fn stage_gp104_wpr_shadow(
     if pramin_write_and_flush(guard, shadow, &wpr_blob_buf.as_mut_slice()[..len]).is_err() {
         return None;
     }
-    Some(nv_rs_core::gpu::gp106_acr::WprRegion {
-        primary,
-        shadow,
-        bytes: region_bytes,
-        attributes: [0xc, 0xc],
-    })
+    let nvdec_wpr_addr = composed
+        .clients
+        .iter()
+        .flatten()
+        .find(|c| c.falcon_id == wpr_blob::FALCON_NVDEC)
+        .map(|c| primary + u64::from(c.placement.image_offset));
+    Some((
+        nv_rs_core::gpu::gp106_acr::WprRegion {
+            primary,
+            shadow,
+            bytes: region_bytes,
+            attributes: [0xc, 0xc],
+        },
+        nvdec_wpr_addr,
+    ))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3019,9 +3031,12 @@ impl nv_rs_core::gpu::pmu_fbq::Io for Gp104FbqIo<'_> {
     }
 
     fn falcon_lookup(&mut self, falcon: u32) -> Result<Option<bool>, NvStatus> {
-        use nv_rs_core::gpu::pmu_fbq;
+        use nv_rs_core::gpu::{pmu_fbq, wpr_blob};
         Ok(match falcon {
-            pmu_fbq::FALCON_FECS | pmu_fbq::FALCON_GPCCS | pmu_fbq::FALCON_SEC2 => Some(false),
+            pmu_fbq::FALCON_FECS
+            | pmu_fbq::FALCON_GPCCS
+            | pmu_fbq::FALCON_SEC2
+            | wpr_blob::FALCON_NVDEC => Some(false),
             _ => None,
         })
     }
@@ -3044,9 +3059,10 @@ impl nv_rs_core::gpu::pmu_fbq::Io for Gp104FbqIo<'_> {
 fn run_gp104_pmu_fbq_bootstrap(
     guard: &mut LockedGpuRegisters,
     pmu_surface_fb: u64,
+    nvdec_wpr_addr: Option<u64>,
     pci: *mut c_void,
 ) {
-    use nv_rs_core::gpu::pmu_fbq;
+    use nv_rs_core::gpu::{pmu_fbq, wpr_blob};
     let Some(mut cmd_buf) = HeapBuf::alloc(pmu_fbq::COMMAND_ELEMENT as usize) else {
         unsafe { nv_rs_bringup_note(pci, 0x4449_0060, 0x8000_0051) };
         return;
@@ -3094,6 +3110,19 @@ fn run_gp104_pmu_fbq_bootstrap(
         Err(s) => 0x8000_0000 | s.0,
     };
     unsafe { nv_rs_bringup_note(pci, 0x4449_0062, gpccs_code) };
+    if let Some(nvdec_addr) = nvdec_wpr_addr {
+        crate::pmu_bringup::nvdec_reset_for_lsfm(io.guard);
+        let nvdec_res = transport.falcon_request(&mut io, wpr_blob::FALCON_NVDEC, 0, (1, 0));
+        let nvdec_code = match nvdec_res {
+            Ok(s) => s.0,
+            Err(s) => 0x8000_0000 | s.0,
+        };
+        unsafe { nv_rs_bringup_note(pci, 0x5649_0001, nvdec_code) };
+        if nvdec_res == Ok(NvStatus::OK) {
+            let after = crate::pmu_bringup::nvdec_start_after_lsfm(io.guard, nvdec_addr);
+            unsafe { nv_rs_bringup_note(pci, 0x5649_0002, after) };
+        }
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3103,6 +3132,8 @@ fn boot_gp104_pmu_and_bootstrap_gr(
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
     ws: &mut Workspace,
     region: nv_rs_core::gpu::gp106_acr::WprRegion,
+    nvdec_wpr_addr: Option<u64>,
+    vram_bytes: u64,
     pci: *mut c_void,
 ) {
     use nv_rs_core::gpu::{
@@ -3455,7 +3486,17 @@ fn boot_gp104_pmu_and_bootstrap_gr(
             nv_rs_bringup_note(pci, 0x4449_0034, msg_head);
             nv_rs_bringup_note(pci, 0x4449_0035, guard.read(0x10_a4cc).unwrap_or(0));
         }
-        run_gp104_pmu_fbq_bootstrap(guard, pmu_surface_fb, pci);
+        run_gp104_pmu_fbq_bootstrap(guard, pmu_surface_fb, nvdec_wpr_addr, pci);
+        if pack.descriptor(0x114_aca0).is_some() {
+            crate::pmu_bringup::runtime_nvenc_boot_with_descs(
+                guard,
+                pack,
+                vram_bytes,
+                [true, true, false],
+                0x114_add8,
+                0x114_aca0,
+            );
+        }
         return;
     }
 
@@ -3748,14 +3789,22 @@ pub(crate) fn gp10x_acr_load(
     let _ = guard.write(0x40_9614, 0x770);
     let _ = guard.read(0x40_9614);
     let wpr = stage_gp104_wpr_shadow(guard, pack, ws, vram_bytes);
-    if let Some(region) = wpr {
+    if let Some((region, nvdec_wpr_addr)) = wpr {
         if nv_rs_core::gpu::gp106_acr::records_present(pack)
             && pack.tagged(acr_load::BUNDLE_BOOT_LOADER, 0x23).is_some()
         {
             if let Ok(code) = run_gp104_sec2_acr(guard, pack, ws, region, pci) {
                 let _ = dma.close();
                 if code == 0 {
-                    boot_gp104_pmu_and_bootstrap_gr(guard, pack, ws, region, pci);
+                    boot_gp104_pmu_and_bootstrap_gr(
+                        guard,
+                        pack,
+                        ws,
+                        region,
+                        nvdec_wpr_addr,
+                        vram_bytes,
+                        pci,
+                    );
                     start_gp104_fecs_gpccs(guard, pci);
                 }
                 return Ok(());

@@ -6618,8 +6618,17 @@ fn pascal_video_classes_are_reported_but_allocation_is_unsupported() {
             (channel::CLASS_NVENC, 0),
         ] {
             for instance in 0..3 {
+                let is_gp104_video = matches!(
+                    class,
+                    channel::CLASS_NVDEC_GP104 | channel::CLASS_NVENC_GP104
+                );
                 let expected = if instance < instances {
-                    status::NOT_SUPPORTED
+                    if is_gp104_video {
+                        // Past the class admission gate: `World::bare()` has no video runlist.
+                        status::INVALID_ARGUMENT
+                    } else {
+                        status::NOT_SUPPORTED
+                    }
                 } else {
                     status::INVALID_CLASS
                 };

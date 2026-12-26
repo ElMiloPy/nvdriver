@@ -12774,16 +12774,26 @@ impl LiveEngine {
             let _ = nv_rs_core::fifo::init::initialize_bif_fifo_shadow(self);
             let _ = nv_rs_core::fifo::init::initialize_interrupts(
                 self,
-                nv_rs_core::fifo::init::interrupt_masks(false, false),
+                nv_rs_core::fifo::init::interrupt_masks(true, false),
             );
             let pbdma_count = (self.rd32(u64::from(nv_rs_core::fifo::init::PBDMA_COUNT_REG)) & 0xff)
                 .min(nv_rs_core::fifo::init::MAX_PBDMAS) as u8;
             if pbdma_count != 0 {
                 let _ = nv_rs_core::fifo::init::initialize_pbdma_interrupts(self, pbdma_count);
             }
+            // GP102/GP104/GP106 OBJFIFO + 0x1d0 (_nv027976rm): BAR0 0x2258 = 0x30.
+            self.wr32(0x2258, 0x30);
+            // GP104 OBJFIFO + 0x540 (_nv027980rm): runlist timeslices 0..7 = 0x1000_0010.
+            for rl in 0..7u64 {
+                self.wr32(0x2350 + rl * 4, 0x1000_0010);
+            }
+            if pbdma_count != 0 {
+                let _ = nv_rs_core::fifo::init::initialize_timeouts(self, pbdma_count, 0, false);
+            }
+            // GP104 OBJFIFO + 0x500 (_nv027656rm) ORs 0x7fff_ffff into 0x2a0c with bit 31 set.
             self.wr32(
                 u64::from(nv_rs_core::fifo::load::CONTEXT_SWITCH_TIMEOUT),
-                nv_rs_core::fifo::load::DEFAULT_CONTEXT_SWITCH_TIMEOUT,
+                u32::MAX,
             );
             self.wr32(SCHED_DISABLE_REG, 0);
             self.flush_bus();
@@ -15481,8 +15491,17 @@ impl Engine for LiveEngine {
 
     fn runlist_group(&mut self, _gpu: u32, header: [u32; 4]) -> NvStatus {
         let tsg_id = header[2] & 0xfff;
+        let tsg_len = (header[1] & 0xff) as u8;
+        if self.arch_mode.is_legacy_8b_runlist()
+            && matches!(self.runlist_active, 1 | 2 | 3 | 4)
+            && tsg_len == 1
+        {
+            // Stock GP104 schedules single-channel video runlists 1..=4 (NVDEC0=1, NVENC0=2,
+            // SEC2=3, NVENC1=4) as bare channels (ID_TYPE=0) without a TSG header.
+            self.record_tsg(tsg_id, self.runlist_active as u8);
+            return status::OK;
+        }
         let st = if self.arch_mode.is_legacy_8b_runlist() {
-            let tsg_len = (header[1] & 0xff) as u8;
             let ts_scale = ((header[0] >> 16) & 0xf) as u8;
             let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
             let Some(words) = legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout) else {
@@ -15807,7 +15826,7 @@ impl Engine for LiveEngine {
         channel: u32,
         runlist: u32,
         instance: Instance,
-        _class: u32,
+        class: u32,
     ) -> NvStatus {
         if !self.active || self.pci.is_null() {
             return status::OK;
@@ -15852,8 +15871,25 @@ impl Engine for LiveEngine {
         };
         self.pramin_write32(instance.address + 0x210, wfi_lo);
         self.pramin_write32(instance.address + 0x214, wfi_hi);
-        let ramfc_ac = self.pramin_read32(instance.address + 0xac);
-        self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
+        if self.arch_mode.is_legacy_8b_runlist() {
+            // GP104 OBJFIFO + 0x338 (_nv027695rm) places NVDEC0 at +0x270/+0x274 and
+            // NVENC0 (0xe97b6c00, runlist 2) at +0x290/+0x294; OBJFIFO + 0x5a0
+            // (_nv028289rm) is a no-op, so RAMFC + 0xac is left untouched.
+            match class {
+                nv_rs_core::rmapi::channel::CLASS_NVDEC_GP104 => {
+                    self.pramin_write32(instance.address + 0x270, wfi_lo);
+                    self.pramin_write32(instance.address + 0x274, wfi_hi);
+                }
+                nv_rs_core::rmapi::channel::CLASS_NVENC_GP104 => {
+                    self.pramin_write32(instance.address + 0x290, wfi_lo);
+                    self.pramin_write32(instance.address + 0x294, wfi_hi);
+                }
+                _ => {}
+            }
+        } else {
+            let ramfc_ac = self.pramin_read32(instance.address + 0xac);
+            self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
+        }
         self.flush_bus();
         self.reenable_runlist(runlist, sched);
         status::OK
@@ -42066,5 +42102,104 @@ mod tests {
             assert_eq!(Engine::mmu_v1_chip(&engine, 0), want_chip, "{mode:?}");
             assert_eq!(Engine::max_subcontexts(&engine, 0), want_limit, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn gp104_video_object_alloc_uses_pascal_engine_ctx_offsets() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.gpu_id = 0x100;
+        eng.vram_floor = 0x10_0000;
+        eng.vram_cursor = 0x80_0000;
+        eng.vram_cursor_init = 0x80_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let inst_nvdec = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let inst_nvenc0 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let inst_nvenc1 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let inst_volta = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let inst = |address| Instance {
+            address,
+            aperture: nv_rs_core::mmu::ramin::Aperture::Video,
+        };
+
+        mock.with(|m| {
+            m.plain_regs.insert(SCHED_DISABLE_REG, 0);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+            m.plain_regs.insert(BUS_FLUSH_REG, 0);
+            m.plain_regs.insert(MMU_INVALIDATE_REG, 0);
+            for addr in [inst_nvdec, inst_nvenc0, inst_nvenc1, inst_volta] {
+                m.write64(addr + 0x200, (pde3 | 0xc00) as u64);
+                m.write64(addr + 0x210, 0);
+                m.write64(addr + 0x270, 0);
+                m.write64(addr + 0x290, 0);
+                m.vram.insert(addr + 0xac, 0x0000_0001);
+            }
+        });
+
+        // GP104 NVDEC0 (0xc2b0): writes 0x210/0x214 and 0x270/0x274, leaves 0xac unchanged.
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+        assert_eq!(
+            eng.video_object_alloc(
+                0x100,
+                0x10,
+                1,
+                inst(inst_nvdec),
+                nv_rs_core::rmapi::channel::CLASS_NVDEC_GP104,
+            ),
+            status::OK
+        );
+        let nvdec_wfi = mock.with(|m| m.read64(inst_nvdec + 0x210));
+        assert_ne!(nvdec_wfi, 0);
+        assert_eq!(mock.with(|m| m.read64(inst_nvdec + 0x270)), nvdec_wfi);
+        assert_eq!(mock.with(|m| m.read64(inst_nvdec + 0x290)), 0);
+        assert_eq!(
+            mock.with(|m| *m.vram.get(&(inst_nvdec + 0xac)).unwrap_or(&0)),
+            0x0000_0001
+        );
+
+        // GP104 NVENC0/1 (0xc2b7, runlist 2/4): writes 0x210/0x214 and 0x290/0x294, leaves 0xac unchanged.
+        for (ch_id, rl, inst_addr) in [(0x11, 2, inst_nvenc0), (0x13, 4, inst_nvenc1)] {
+            assert_eq!(
+                eng.video_object_alloc(
+                    0x100,
+                    ch_id,
+                    rl,
+                    inst(inst_addr),
+                    nv_rs_core::rmapi::channel::CLASS_NVENC_GP104,
+                ),
+                status::OK
+            );
+            let nvenc_wfi = mock.with(|m| m.read64(inst_addr + 0x210));
+            assert_ne!(nvenc_wfi, 0);
+            assert_eq!(mock.with(|m| m.read64(inst_addr + 0x270)), 0);
+            assert_eq!(mock.with(|m| m.read64(inst_addr + 0x290)), nvenc_wfi);
+            assert_eq!(
+                mock.with(|m| *m.vram.get(&(inst_addr + 0xac)).unwrap_or(&0)),
+                0x0000_0001
+            );
+        }
+
+        // Volta GV100: writes 0x210/0x214 and sets 0xac bit 16.
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        assert_eq!(
+            eng.video_object_alloc(
+                0x100,
+                0x12,
+                1,
+                inst(inst_volta),
+                nv_rs_core::rmapi::channel::CLASS_NVDEC,
+            ),
+            status::OK
+        );
+        assert_ne!(mock.with(|m| m.read64(inst_volta + 0x210)), 0);
+        assert_eq!(mock.with(|m| m.read64(inst_volta + 0x270)), 0);
+        assert_eq!(mock.with(|m| m.read64(inst_volta + 0x290)), 0);
+        assert_eq!(
+            mock.with(|m| *m.vram.get(&(inst_volta + 0xac)).unwrap_or(&0)),
+            0x0001_0001
+        );
     }
 }

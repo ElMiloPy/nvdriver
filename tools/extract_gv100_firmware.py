@@ -115,6 +115,7 @@ GP104_WPR_DESCRIPTORS = (
     0x1147148, 0x1147118, 0x1147160, 0x1147130, 0x11475e0,  # Both NVDEC images and shared signature
     0x114f698, 0x114f680, 0x114b120,  # PMU image, layout, signature
     0x1153af0, 0x1153b08, 0x1153b20,  # SEC2
+    0x114aca0, 0x114add8,  # GP104/GP102 NVENC ucode image and segment header (_nv046336rm/_nv046326rm)
 )
 # GP104 OBJMSENC (NVENC0..1) non-LS Falcon firmware (OBJMSENC+0x218 / +0x230):
 #   0x114aca0  _nv046336rm: NVENC ucode image (110,336 B decoded / 59,606 B stored)

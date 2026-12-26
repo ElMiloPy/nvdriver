@@ -2547,29 +2547,21 @@ fn pramin_copy_bytes(regs: &mut LockedGpuRegisters, vram_phys: u64, src: &[u8]) 
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
-    // NVDEC is optional and has no required NOTE_STEPS bit.
-    if io.budget_spent() {
-        return;
-    }
-    let notes = Notes(io.registers.pci_token());
+pub(crate) fn nvdec_reset_for_lsfm(regs: &mut LockedGpuRegisters) {
     let base = flcn::NVDEC_BASE; // 0x84000
                                  // Ensure NVDEC0 PMC enable bit (bit 15) is set and reset Falcon (slot_128) before LSFM.
-    if let Ok(pmc) = RegisterIo::read32(io.registers, 0x200) {
+    if let Ok(pmc) = RegisterIo::read32(regs, 0x200) {
         if pmc & (1 << 15) == 0 {
-            let _ = RegisterIo::write32(io.registers, 0x200, pmc | (1 << 15));
+            let _ = RegisterIo::write32(regs, 0x200, pmc | (1 << 15));
             unsafe { nv_rs_os_busy_us(10) };
         }
     }
-    if let Ok(rst) = RegisterIo::read32(io.registers, base + ls::ENGINE_RESET) {
-        let _ = RegisterIo::write32(io.registers, base + ls::ENGINE_RESET, rst | 1);
-        let _ = RegisterIo::write32(io.registers, base + ls::ENGINE_RESET, rst & !1);
+    if let Ok(rst) = RegisterIo::read32(regs, base + ls::ENGINE_RESET) {
+        let _ = RegisterIo::write32(regs, base + ls::ENGINE_RESET, rst | 1);
+        let _ = RegisterIo::write32(regs, base + ls::ENGINE_RESET, rst & !1);
     }
     for _ in 0..10_000 {
-        if io.budget_spent() {
-            return;
-        }
-        let v = RegisterIo::read32(io.registers, base + flcn::DMACTL).unwrap_or(u32::MAX);
+        let v = RegisterIo::read32(regs, base + flcn::DMACTL).unwrap_or(u32::MAX);
         if v == u32::MAX {
             return;
         }
@@ -2578,6 +2570,58 @@ fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
         }
         unsafe { nv_rs_os_busy_us(1) };
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn nvdec_start_after_lsfm(regs: &mut LockedGpuRegisters, nvdec_wpr_addr: u64) -> u32 {
+    let base = flcn::NVDEC_BASE; // 0x84000
+    unsafe { nv_rs_os_busy_us(1) };
+    let _ = RegisterIo::write32(regs, base + ls::IRQMSET, 0xffd2);
+    let _ = RegisterIo::write32(regs, base + ls::IRQDEST, 0xfff2);
+    // `_nv028401rm` (LS segment-table start): wait DMATRFCMD not-full (bit 0 == 0),
+    // program DMATRFBASE/BASE1 with WPR image phys, DMATRFMOFFS=0, DMATRFFBOFFS=0, start CPU.
+    for _ in 0..10_000 {
+        let v = RegisterIo::read32(regs, base + 0x118).unwrap_or(u32::MAX);
+        if v == u32::MAX {
+            return u32::MAX;
+        }
+        if v & 1 == 0 {
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    let _ = RegisterIo::write32(regs, base + 0x110, (nvdec_wpr_addr >> 8) as u32);
+    let _ = RegisterIo::write32(
+        regs,
+        base + 0x128,
+        ((nvdec_wpr_addr >> 40) & 0x1ff) as u32,
+    );
+    let _ = RegisterIo::write32(regs, base + 0x114, 0);
+    let _ = RegisterIo::write32(regs, base + 0x11c, 0);
+    let cpuctl = RegisterIo::read32(regs, base + flcn::CPUCTL).unwrap_or(0);
+    let start_reg = if cpuctl & flcn::CPUCTL_ALIAS_EN != 0 {
+        flcn::CPUCTL_ALIAS
+    } else {
+        flcn::CPUCTL
+    };
+    let _ = RegisterIo::write32(regs, base + start_reg, flcn::CPUCTL_STARTCPU);
+    if let Ok(itfen) = RegisterIo::read32(regs, base + flcn::ITFEN) {
+        let _ = RegisterIo::write32(regs, base + flcn::ITFEN, itfen | 3);
+    }
+    unsafe { nv_rs_os_busy_us(50) };
+    RegisterIo::read32(regs, base + flcn::CPUCTL).unwrap_or(0)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
+    // NVDEC is optional and has no required NOTE_STEPS bit.
+    if io.budget_spent() {
+        return;
+    }
+    let notes = Notes(io.registers.pci_token());
+    nvdec_reset_for_lsfm(io.registers);
     // `_nv028391rm` -> `_nv043191rm`: PMU LSFM bootstrap request for FALCON_NVDEC (id = 4).
     if io.budget_spent() {
         return;
@@ -2587,43 +2631,7 @@ fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
     if lsfm_res != Ok(NvStatus::OK) {
         return;
     }
-    // Once bootstrapped, finish the existing start sequence without a new abort point.
-    // SAFETY: the busy delay takes only a bounded microsecond count.
-    unsafe { nv_rs_os_busy_us(1) };
-    let _ = RegisterIo::write32(io.registers, base + ls::IRQMSET, 0xffd2);
-    let _ = RegisterIo::write32(io.registers, base + ls::IRQDEST, 0xfff2);
-    // `_nv028401rm` (LS segment-table start): wait DMATRFCMD not-full (bit 0 == 0),
-    // program DMATRFBASE/BASE1 with WPR image phys, DMATRFMOFFS=0, DMATRFFBOFFS=0, start CPU.
-    for _ in 0..10_000 {
-        let v = RegisterIo::read32(io.registers, base + 0x118).unwrap_or(u32::MAX);
-        if v == u32::MAX {
-            return;
-        }
-        if v & 1 == 0 {
-            break;
-        }
-        unsafe { nv_rs_os_busy_us(1) };
-    }
-    let _ = RegisterIo::write32(io.registers, base + 0x110, (nvdec_wpr_addr >> 8) as u32);
-    let _ = RegisterIo::write32(
-        io.registers,
-        base + 0x128,
-        ((nvdec_wpr_addr >> 40) & 0x1ff) as u32,
-    );
-    let _ = RegisterIo::write32(io.registers, base + 0x114, 0);
-    let _ = RegisterIo::write32(io.registers, base + 0x11c, 0);
-    let cpuctl = RegisterIo::read32(io.registers, base + flcn::CPUCTL).unwrap_or(0);
-    let start_reg = if cpuctl & flcn::CPUCTL_ALIAS_EN != 0 {
-        flcn::CPUCTL_ALIAS
-    } else {
-        flcn::CPUCTL
-    };
-    let _ = RegisterIo::write32(io.registers, base + start_reg, flcn::CPUCTL_STARTCPU);
-    if let Ok(itfen) = RegisterIo::read32(io.registers, base + flcn::ITFEN) {
-        let _ = RegisterIo::write32(io.registers, base + flcn::ITFEN, itfen | 3);
-    }
-    unsafe { nv_rs_os_busy_us(50) };
-    let after = RegisterIo::read32(io.registers, base + flcn::CPUCTL).unwrap_or(0);
+    let after = nvdec_start_after_lsfm(io.registers, nvdec_wpr_addr);
     notes.note(0x5649_0002, after);
 }
 
@@ -2849,26 +2857,21 @@ fn idle_counted_video_engines(records: &[EngineRecord]) -> [bool; 4] {
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_nvenc_boot_all(
+pub(crate) fn runtime_nvenc_boot_with_descs(
     regs: &mut LockedGpuRegisters,
-    firmware: &LoadedPack,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
     vram_usable: u64,
-    records: &[EngineRecord],
+    present: [bool; 3],
+    seg_desc: u32,
+    ucode_desc: u32,
 ) {
-    let nvenc = nv_rs_core::rmapi::channel::ENGDESC_NVENC;
-    let present = core::array::from_fn::<_, 3, _>(|index| {
-        video_engine_present(records, nvenc | index as u32)
-    });
     if !present.contains(&true) {
         return;
     }
     let notes = Notes(regs.pci_token());
-    let Ok(pack) = firmware.pack() else {
-        return;
-    };
     let (Some(seg_rec), Some(img_rec)) = (
-        pack.descriptor(NVENC_SEGMENTS_DESC),
-        pack.descriptor(NVENC_UCODE_DESC),
+        pack.descriptor(seg_desc),
+        pack.descriptor(ucode_desc),
     ) else {
         notes.note(0x5649_000f, 1);
         return;
@@ -2958,6 +2961,34 @@ fn runtime_nvenc_boot_all(
         );
         notes.note(0x5649_0010 + idx as u32, cpuctl);
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_nvenc_boot_all(
+    regs: &mut LockedGpuRegisters,
+    firmware: &LoadedPack,
+    vram_usable: u64,
+    records: &[EngineRecord],
+) {
+    let nvenc = nv_rs_core::rmapi::channel::ENGDESC_NVENC;
+    let present = core::array::from_fn::<_, 3, _>(|index| {
+        video_engine_present(records, nvenc | index as u32)
+    });
+    if !present.contains(&true) {
+        return;
+    }
+    let Ok(pack) = firmware.pack() else {
+        return;
+    };
+    runtime_nvenc_boot_with_descs(
+        regs,
+        &pack,
+        vram_usable,
+        present,
+        NVENC_SEGMENTS_DESC,
+        NVENC_UCODE_DESC,
+    );
 }
 
 #[cfg(not(nv_rs_edu_guest))]
