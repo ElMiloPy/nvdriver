@@ -7992,6 +7992,20 @@ impl LiveEngine {
                     nv_rs_bringup_note(self.pci, 0x4c47_00e8, self.rd32(0x40_9b00));
                     nv_rs_bringup_note(self.pci, 0x4c47_00e9, self.rd32(0x10_0e60));
                     nv_rs_bringup_note(self.pci, 0x4c47_00ea, self.rd32(0x12d0));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00eb, self.rd32(0x4_0048));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00ec, self.rd32(0x4_004c));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00ed, self.rd32(0x4_0050));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00ee, self.rd32(0x4_0054));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00ef, self.rd32(0x4_0058));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00f0, self.rd32(0x4_005c));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00f1, self.rd32(0x4_0060));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00f2, self.rd32(0x4_0084));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00f3, self.rd32(0x4_0088));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00f4, self.rd32(0x4_00c0));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00f5, self.rd32(0x4_00c4));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00f6, self.rd32(0x4_0148));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00f7, self.rd32(0x4_2108));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00f8, self.rd32(0x4_4108));
                 }
             }
             // Exact `_nv028267rm` teardown order (0x20 -> 0x10 -> 0x08/0x04 -> 0x01):
