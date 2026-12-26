@@ -534,6 +534,251 @@ fn gp104_device_gr_info_1104_returns_pascal_entries() {
 }
 
 #[test]
+fn vaspace_alloc_requests_page_dir_only_when_rm_managed() {
+    struct MockVasEngine {
+        calls: u32,
+        next_addr: u64,
+    }
+    impl super::channel::Engine for MockVasEngine {
+        fn present(&self, _: u32) -> bool {
+            false
+        }
+        fn kernel_ids(&mut self, _: u32) -> crate::rmapi::channel::KernelIds {
+            crate::rmapi::channel::KernelIds {
+                channel_blocks: 0,
+                groups: 0,
+                channels: 0,
+            }
+        }
+        fn engine_runlist(&mut self, _: u32, _: u32) -> Option<u32> {
+            None
+        }
+        fn ramfc_policy(&mut self, _: u32) -> crate::rmapi::channel::RamfcPolicy {
+            crate::rmapi::channel::RamfcPolicy {
+                flag_3f9: false,
+                engine_mode_84c: None,
+                subdevice: 0,
+            }
+        }
+        fn timestamp(&mut self, _: u32) -> [u32; 2] {
+            [0, 0]
+        }
+        fn dummy_page(&mut self, _: u32) -> Option<u64> {
+            None
+        }
+        fn method_buffers_alloc(
+            &mut self,
+            _: u32,
+            _: u32,
+        ) -> Result<[u64; crate::rmapi::channel::RUNQUEUES], nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn method_buffers_free(&mut self, _: u32, _: u32) {}
+        fn instance_alloc(
+            &mut self,
+            _: u32,
+            _: u32,
+        ) -> Result<crate::rmapi::channel::Instance, nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn instance_free(&mut self, _: u32, _: u32, _: crate::rmapi::channel::Instance) {}
+        fn instance_begin(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: crate::rmapi::channel::Phase,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_end(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: crate::rmapi::channel::Phase,
+        ) {
+        }
+        fn instance_zero(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: u32,
+            _: u32,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_write(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: &[(u32, u32)],
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_write64(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: u32,
+            _: u64,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_flush(&mut self, _: u32, _: crate::rmapi::channel::Instance) {}
+        fn instance_modify(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: u32,
+            _: u32,
+            _: u32,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn userd_clear(&mut self, _: u32, _: u64, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn bind(&mut self, _: u32, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn enable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn disable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn channel_idle(&mut self, _: u32, _: u32) {}
+        fn unbind(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn channel_status(&mut self, _: u32, _: u32) -> u32 {
+            0
+        }
+        fn bus_flush(&mut self, _: u32) {}
+        fn runlist_flush(&mut self, _: u32) {}
+        fn runlist_begin(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn runlist_group(&mut self, _: u32, _: [u32; 4]) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn runlist_channel(&mut self, _: u32, _: [u32; 4]) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn runlist_submit(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn timeslice_fields(&mut self, _: u32, _: u64) -> Result<(u8, u8), nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn set_timeslice(&mut self, _: u32, _: Option<u32>, _: u32, _: u64) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn preempt_group(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: bool,
+            _: Option<u32>,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn gr_object_alloc(
+            &mut self,
+            _: u32,
+            _: &crate::rmapi::channel::GrObject,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn gr_object_free(&mut self, _: u32, _: &crate::rmapi::channel::GrObject) {}
+        fn gr_context_buffers(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: &mut [crate::rmapi::channel::ContextBuffer; crate::rmapi::channel::CONTEXT_BUFFERS],
+        ) -> Result<usize, nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn alloc_vas_page_dir(
+            &mut self,
+            _gpu: u32,
+        ) -> Option<Result<super::channel::PageDir, nv_rs_abi::NvStatus>> {
+            self.calls += 1;
+            let address = self.next_addr;
+            self.next_addr += 0x1000;
+            Some(Ok(super::channel::PageDir {
+                address,
+                entries: 512,
+                sysmem: false,
+            }))
+        }
+    }
+
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.card.pci_info.device_id = 0x1be0;
+    gpu.facts = Some(GpuFacts::new(0x1340_00a1, 0x1be0_10de, 0x11d8_10de, 0xa1));
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+    assert_eq!(rc, 0);
+
+    let mut engine = MockVasEngine {
+        calls: 0,
+        next_addr: 0x0040_0000,
+    };
+    let call = Call {
+        caller: who,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let alloc_vas = |node: &mut Node, engine: &mut MockVasEngine, flags: u32| -> (u32, u32) {
+        let mut request = [0u8; 0x30];
+        request[0..4].copy_from_slice(&owner.to_le_bytes());
+        request[4..8].copy_from_slice(&device.to_le_bytes());
+        request[12..16].copy_from_slice(&super::vaspace::CLASS_VASPACE.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut params = [0u8; super::vaspace::PARAMS_BYTES];
+        params[4..8].copy_from_slice(&flags.to_le_bytes());
+        assert_eq!(
+            node.execute_full(
+                &mut super::memory::NoOs,
+                engine,
+                &call,
+                &mut request,
+                &mut params,
+                &mut [],
+                &mut UserWrites::default(),
+            ),
+            0
+        );
+        (word(&request, 40), word(&request, 8))
+    };
+
+    let (st_rm, vas_rm) = alloc_vas(&mut node, &mut engine, 0);
+    assert_eq!(st_rm, status::OK.0);
+    assert_eq!(engine.calls, 1);
+    assert_eq!(
+        node.classes.space_directory(owner, vas_rm),
+        Some(super::channel::PageDir {
+            address: 0x0040_0000,
+            entries: 512,
+            sysmem: false,
+        })
+    );
+
+    let (st_ext, vas_ext) = alloc_vas(
+        &mut node,
+        &mut engine,
+        super::vaspace::FLAG_EXTERNALLY_OWNED,
+    );
+    assert_eq!(st_ext, status::OK.0);
+    assert_eq!(engine.calls, 1);
+    assert_eq!(node.classes.space_directory(owner, vas_ext), None);
+}
+
+#[test]
 fn gv100_graphics_caps_use_the_loaded_engine_for_all_three_layouts() {
     // Stock 580.178.04: reports/native-hello-original-580/rea-ioctl-nested-single-gpu.json.
     let captured = hex("b02e000000000001000000100108001010008000048000");

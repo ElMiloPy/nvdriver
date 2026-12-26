@@ -964,6 +964,14 @@ pub trait Engine {
         self.dummy_page(gpu)
     }
 
+    /// Allocates a zeroed VRAM root page directory for a newly constructed RM-managed
+    /// `0x90f1` VA space (`!externally_owned`). Returns `None` on offline/stub engines
+    /// (preserving `directory: None` in offline tests), or `Some(Ok(PageDir))` /
+    /// `Some(Err(NvStatus))` on a live legacy GPU engine.
+    fn alloc_vas_page_dir(&mut self, _gpu: u32) -> Option<Result<PageDir, NvStatus>> {
+        None
+    }
+
     /// Maps a `0x3e` system-memory allocation (`os_token`, `page_count` 4 KiB pages) at GPU
     /// virtual address `va` in the GPU's RM-managed default VA space and flushes the MMU TLB.
     /// `read_only`: the PTEs get READ_ONLY (MMU v2 bit 6).

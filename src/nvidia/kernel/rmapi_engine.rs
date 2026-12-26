@@ -3264,25 +3264,33 @@ impl LiveEngine {
     /// - Maxwell (`GM107`–`GM206`): 16 KiB MMU v1 2-level PDE table (`mmu_v1`).
     /// - Pascal+ (`GP100`+ / `GV100`): 4 KiB MMU v2 `PDE3` root table.
     #[inline(never)]
+    fn alloc_zeroed_pdb(&mut self) -> Option<u64> {
+        if !self.active || self.pci.is_null() {
+            return None;
+        }
+        let root_bytes = if self.arch_mode.is_maxwell() {
+            0x4000
+        } else {
+            0x1000
+        };
+        let saved_cursor = self.vram_cursor;
+        let root = self.alloc_vram(root_bytes, 0x1000)?;
+        if self.pramin_zero_checked(root, root_bytes).is_err()
+            || self.flush_bus_checked().is_err()
+        {
+            self.vram_cursor = saved_cursor;
+            return None;
+        }
+        Some(root)
+    }
+
+    #[inline(never)]
     pub fn ensure_rm_default_pdb(&mut self) -> Option<u64> {
         if !self.active || self.pci.is_null() {
             return None;
         }
         if self.rm_default_pdb == 0 {
-            let root_bytes = if self.arch_mode.is_maxwell() {
-                0x4000
-            } else {
-                0x1000
-            };
-            let saved_cursor = self.vram_cursor;
-            let root = self.alloc_vram(root_bytes, 0x1000)?;
-            if self.pramin_zero_checked(root, root_bytes).is_err()
-                || self.flush_bus_checked().is_err()
-            {
-                self.vram_cursor = saved_cursor;
-                return None;
-            }
-            self.rm_default_pdb = root;
+            self.rm_default_pdb = self.alloc_zeroed_pdb()?;
         }
         Some(self.rm_default_pdb)
     }
@@ -10553,6 +10561,28 @@ impl Engine for LiveEngine {
         self.ensure_rm_default_pdb()
     }
 
+    fn alloc_vas_page_dir(
+        &mut self,
+        _gpu: u32,
+    ) -> Option<Result<nv_rs_core::rmapi::channel::PageDir, NvStatus>> {
+        if !self.active || self.pci.is_null() {
+            return None;
+        }
+        let entries = if self.arch_mode.is_maxwell() {
+            0x4000 / 8
+        } else {
+            512
+        };
+        match self.alloc_zeroed_pdb() {
+            Some(address) => Some(Ok(nv_rs_core::rmapi::channel::PageDir {
+                address,
+                entries,
+                sysmem: false,
+            })),
+            None => Some(Err(status::NO_MEMORY)),
+        }
+    }
+
     fn map_default_sysmem(
         &mut self,
         _gpu: u32,
@@ -14538,6 +14568,13 @@ impl Engine for LiveEnginePool {
 
     fn default_page_dir(&mut self, gpu: u32) -> Option<u64> {
         self.by_gpu_mut(gpu).and_then(|e| e.default_page_dir(gpu))
+    }
+
+    fn alloc_vas_page_dir(
+        &mut self,
+        gpu: u32,
+    ) -> Option<Result<nv_rs_core::rmapi::channel::PageDir, NvStatus>> {
+        self.by_gpu_mut(gpu).and_then(|e| e.alloc_vas_page_dir(gpu))
     }
 
     fn map_default_sysmem(

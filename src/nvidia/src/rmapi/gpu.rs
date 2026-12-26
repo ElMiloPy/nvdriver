@@ -12310,12 +12310,22 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             self.classes.alloc_space_id()
         };
+        let directory = match space {
+            Constructed::New(vs) if !vs.externally_owned => {
+                match self.engine.alloc_vas_page_dir(device.gpu_id) {
+                    Some(Ok(dir)) => Some(dir),
+                    Some(Err(st)) => return st,
+                    None => None,
+                }
+            }
+            _ => None,
+        };
         if let Err(st) = self.classes.insert_space_entry(SpaceEntry {
             client: object.client,
             handle: object.handle,
             space_id,
             space,
-            directory: None,
+            directory,
         }) {
             return st;
         }
