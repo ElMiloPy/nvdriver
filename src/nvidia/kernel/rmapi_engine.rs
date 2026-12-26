@@ -14620,6 +14620,10 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn ramfc_formats_word(&mut self, _gpu: u32) -> Option<u32> {
+        self.arch_mode.is_legacy_8b_runlist().then_some(0x100)
+    }
+
     fn timestamp(&mut self, _gpu: u32) -> [u32; 2] {
         for _ in 0..8 {
             let hi1 = self.rd32(TIMER_HI_REG);
@@ -18740,6 +18744,10 @@ impl Engine for LiveEnginePool {
                 subdevice: 0,
             },
         }
+    }
+
+    fn ramfc_formats_word(&mut self, gpu: u32) -> Option<u32> {
+        self.by_gpu_mut(gpu)?.ramfc_formats_word(gpu)
     }
 
     fn timestamp(&mut self, gpu: u32) -> [u32; 2] {
