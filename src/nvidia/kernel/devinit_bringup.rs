@@ -2828,7 +2828,7 @@ fn boot_gp104_pmu_and_bootstrap_gr(
     pci: *mut c_void,
 ) {
     use nv_rs_core::gpu::{
-        gp106_wpr, pmu_bar2, pmu_dmem, pmu_init, pmu_level, pmu_ls_start, pmu_surface_size,
+        gp106_wpr, pmu_bar2, pmu_dmem, pmu_fbq, pmu_init, pmu_level, pmu_ls_start, pmu_surface_size,
         wpr_blob,
     };
     use nv_rs_core::mmu::{self, ramin, Aperture, Architecture, Protection, Pte, K4};
@@ -3032,8 +3032,14 @@ fn boot_gp104_pmu_and_bootstrap_gr(
 
     let hwcfg = guard.read(0x10_a108).unwrap_or(0);
     let dmem_bytes = wpr_blob::dmem_bytes(hwcfg);
+    let clock_khz = match pmu_level::clock_domain_13_khz(guard, false, false) {
+        Ok(Ok(khz)) if khz != 0 => khz,
+        _ => 405_000,
+    };
+    let cpu_frequency_hz = clock_khz.wrapping_mul(1000);
+    unsafe { nv_rs_bringup_note(pci, 0x4449_0045, cpu_frequency_hz) };
     let args = pmu_ls_start::Arguments {
-        cpu_frequency_hz: 405_000_000,
+        cpu_frequency_hz,
         surface_address: pmu_bar2::VA_START,
         surface_params: (pmu_ls_start::DMA_INDEX_VIRTUAL << 29) | pmu_surface_bytes,
         flags: 0,
@@ -3045,6 +3051,12 @@ fn boot_gp104_pmu_and_bootstrap_gr(
         return;
     }
 
+    // Apply stock pmu_ls_start::gating writes and clear stale interrupt status before start.
+    let _ = guard.write(0x10_a134, 0x2_0008);
+    let _ = guard.write(0x10_aa74, 0);
+    let _ = guard.write(0x10_ae74, 0);
+    let _ = guard.write(0x10_aa70, 0x45);
+    let _ = guard.write(0x10_a004, 0xffff);
     let _ = guard.write(0x10_a014, 0xffff);
     let _ = guard.write(0x10_a01c, 0xff81_ff52);
     let _ = guard.write(0x10_a010, 0xf3);
@@ -3082,12 +3094,40 @@ fn boot_gp104_pmu_and_bootstrap_gr(
             nv_rs_bringup_note(pci, 0x4449_003d, guard.read(0x10_a14c).unwrap_or(0));
             let _ = guard.write(0x10_a148, 1);
             nv_rs_bringup_note(pci, 0x4449_0044, guard.read(0x10_a14c).unwrap_or(0));
+            let cur = (trace_idx >> 8) & 0x1f;
+            for k in 1..=4u32 {
+                let _ = guard.write(0x10_a148, cur.wrapping_sub(k) & 0x1f);
+                nv_rs_bringup_note(pci, 0x4449_0045 + k, guard.read(0x10_a14c).unwrap_or(0));
+            }
             nv_rs_bringup_note(pci, 0x4449_003e, guard.read(0x10_a104).unwrap_or(0));
             nv_rs_bringup_note(pci, 0x4449_003f, guard.read(0x10_a10c).unwrap_or(0));
             nv_rs_bringup_note(pci, 0x4449_0040, guard.read(0x10_a008).unwrap_or(0));
             nv_rs_bringup_note(pci, 0x4449_0041, guard.read(0x10_a054).unwrap_or(0));
             nv_rs_bringup_note(pci, 0x4449_0042, guard.read(0x10_a480).unwrap_or(0));
             nv_rs_bringup_note(pci, 0x4449_0043, guard.read(0x10_ac0c).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_004a, hwcfg);
+            nv_rs_bringup_note(pci, 0x4449_004b, guard.read(0x10_a268).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_004c, guard.read(0x100_c90).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_004d, guard.read(0x100_c94).unwrap_or(0));
+        }
+        let mut msgq_probe = [0u8; 4];
+        let mut window = nv_rs_core::mmu::pramin::Window::new();
+        let mut io = PraminRegisters {
+            guard: &mut *guard,
+        };
+        if window
+            .read(
+                &mut io,
+                pmu_surface_fb.wrapping_add(u64::from(pmu_fbq::MSGQ_OFFSET)),
+                &mut msgq_probe,
+            )
+            .is_ok()
+        {
+            let word = u32::from(msgq_probe[0])
+                | (u32::from(msgq_probe[1]) << 8)
+                | (u32::from(msgq_probe[2]) << 16)
+                | (u32::from(msgq_probe[3]) << 24);
+            unsafe { nv_rs_bringup_note(pci, 0x4449_004e, word) };
         }
         return;
     }
