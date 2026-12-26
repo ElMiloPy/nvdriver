@@ -17193,6 +17193,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     None => status::NOT_SUPPORTED,
                 }
             }
+            ctrl_ext7::CMD_DEV_1104 if gpu.maxwell_pascal_chip().is_some() => match &gpu.gr_fs {
+                Some(fs) => gr_info_for_arch(gpu.arch(), fs, params, self.nested),
+                None => status::NOT_SUPPORTED,
+            },
             CMD_GR_INFO => match &gpu.gr_fs {
                 Some(fs) => gr_info_for_arch(gpu.arch(), fs, params, self.nested),
                 None => status::NOT_SUPPORTED,

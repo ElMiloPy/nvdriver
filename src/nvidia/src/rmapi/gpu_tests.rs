@@ -490,6 +490,50 @@ fn gv100_legacy_gr_info_returns_the_requested_entries_after_engine_load() {
 }
 
 #[test]
+fn gp104_device_gr_info_1104_returns_pascal_entries() {
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.card.pci_info.device_id = 0x1be0;
+    gpu.facts = Some(GpuFacts::new(0x1340_00a1, 0x1be0_10de, 0x11d8_10de, 0xa1));
+    gpu.facts.as_mut().unwrap().gr_fs = Some(GrFloorsweeping {
+        gpc_mask: 0b1111,
+        tpc_masks: [0b11111, 0b11111, 0b11111, 0b11111, 0, 0, 0, 0],
+    });
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+
+    let mut params = [0u8; 16];
+    params[..4].copy_from_slice(&3u32.to_le_bytes());
+    params[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+    let mut entries = [0u8; 24];
+    entries[0..4].copy_from_slice(&0x14u32.to_le_bytes()); // LITTER_NUM_GPCS -> 6
+    entries[8..12].copy_from_slice(&0x20u32.to_le_bytes()); // LITTER_NUM_SM_PER_TPC -> 1
+    entries[16..20].copy_from_slice(&0x23u32.to_le_bytes()); // TENSOR_CORE_COUNT -> 0
+    let rc = capability_control(
+        &mut node,
+        &mut super::channel::NoEngine,
+        &call,
+        [owner, device],
+        super::ctrl_ext7::CMD_DEV_1104,
+        &mut params,
+        &mut entries,
+    );
+    assert_eq!(rc, status::OK.0);
+    assert_eq!(word(&entries, 4), 6);
+    assert_eq!(word(&entries, 12), 1);
+    assert_eq!(word(&entries, 20), 0);
+}
+
+#[test]
 fn gv100_graphics_caps_use_the_loaded_engine_for_all_three_layouts() {
     // Stock 580.178.04: reports/native-hello-original-580/rea-ioctl-nested-single-gpu.json.
     let captured = hex("b02e000000000001000000100108001010008000048000");
