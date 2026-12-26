@@ -3110,6 +3110,10 @@ fn boot_gp104_pmu_and_bootstrap_gr(
             nv_rs_bringup_note(pci, 0x4449_003d, guard.read(0x10_a14c).unwrap_or(0));
             let _ = guard.write(0x10_a148, 1);
             nv_rs_bringup_note(pci, 0x4449_0044, guard.read(0x10_a14c).unwrap_or(0));
+            let _ = guard.write(0x10_a148, 2);
+            nv_rs_bringup_note(pci, 0x4449_0053, guard.read(0x10_a14c).unwrap_or(0));
+            let _ = guard.write(0x10_a148, 3);
+            nv_rs_bringup_note(pci, 0x4449_0054, guard.read(0x10_a14c).unwrap_or(0));
             let cur = (trace_idx >> 8) & 0x1f;
             for k in 1..=4u32 {
                 let _ = guard.write(0x10_a148, cur.wrapping_sub(k) & 0x1f);
@@ -3125,6 +3129,9 @@ fn boot_gp104_pmu_and_bootstrap_gr(
             nv_rs_bringup_note(pci, 0x4449_004b, guard.read(0x10_a268).unwrap_or(0));
             nv_rs_bringup_note(pci, 0x4449_004c, guard.read(0x100_c90).unwrap_or(0));
             nv_rs_bringup_note(pci, 0x4449_004d, guard.read(0x100_c94).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_0051, guard.read(0x9400).unwrap_or(0));
+            let _ = guard.write(0x10_a1c0, (args_off & 0xfffc) | (1 << 25));
+            nv_rs_bringup_note(pci, 0x4449_0052, guard.read(0x10_a1c4).unwrap_or(0));
         }
         let mut msgq_probe = [0u8; 4];
         let mut window = nv_rs_core::mmu::pramin::Window::new();
@@ -3239,16 +3246,15 @@ pub(crate) fn gp10x_acr_load(
         }
     };
     let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
-    // Ensure PGRAPH (0x200 bit 0x1000) and SEC2 are out of reset before
-    // reading SEC2 HWCFG for WPR1 staging and ACR Load.
+    // Enable all GPU engines in NV_PMC_ENABLE (matching stock OBJMC StateLoad
+    // `mc_load::load` / `_nv043573rm`) before reading SEC2 HWCFG and staging WPR1.
     if let Ok(pmc) = guard.read(0x200) {
-        let sec2_mask = nv_rs_core::gpu::gp106_sec2_inputs::read(guard)
-            .map(|sec2| sec2.enable_mask)
-            .unwrap_or(0);
-        let want = pmc | 0x1000 | sec2_mask;
-        if want != pmc {
-            let _ = guard.write(0x200, want);
-            let _ = guard.read(0x200);
+        unsafe { nv_rs_bringup_note(pci, 0x4449_004f, pmc) };
+        let want = pmc | 0xffff_fffe;
+        let _ = guard.write(0x200, want);
+        unsafe { nv_rs_os_busy_us(2) };
+        if let Ok(after) = guard.read(0x200) {
+            unsafe { nv_rs_bringup_note(pci, 0x4449_0050, after) };
         }
     }
     // Release FECS/GPCCS ctxsw reset (_nv033330rm) so eager LS bootstrap can
