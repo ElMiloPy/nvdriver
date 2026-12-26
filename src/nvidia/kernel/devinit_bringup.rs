@@ -2819,6 +2819,172 @@ fn send_gp104_acr_rpcs(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+struct Gp104FbqIo<'a> {
+    guard: &'a mut LockedGpuRegisters,
+    surface_fb: u64,
+    cmd_buf: &'a mut [u8],
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl nv_rs_core::gpu::pmu_fbq::Io for Gp104FbqIo<'_> {
+    type Timeout = u32;
+
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.guard.read(offset).map_err(|_| NvStatus(0xffff))
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.guard.write(offset, value).map_err(|_| NvStatus(0xffff))
+    }
+
+    fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        let mut window = nv_rs_core::mmu::pramin::Window::new();
+        let mut io = PraminRegisters { guard: self.guard };
+        window
+            .read(&mut io, self.surface_fb.wrapping_add(u64::from(offset)), out)
+            .map_err(|_| NvStatus(0xffff))
+    }
+
+    fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+        pramin_write_and_flush(
+            self.guard,
+            self.surface_fb.wrapping_add(u64::from(offset)),
+            bytes,
+        )
+        .map_err(|_| NvStatus(0xffff))
+    }
+
+    fn surface_write_command(
+        &mut self,
+        offset: u32,
+        header: &[u8; nv_rs_core::gpu::pmu_fbq::REQUEST_OFFSET as usize],
+        request: &[u8],
+    ) -> Result<(), NvStatus> {
+        let total = header.len().checked_add(request.len()).ok_or(NvStatus(0x40))?;
+        if total > self.cmd_buf.len() {
+            return Err(NvStatus(0x40));
+        }
+        nv_rs_core::le::idx::zero(self.cmd_buf);
+        nv_rs_core::le::idx::copy(&mut self.cmd_buf[..header.len()], header);
+        nv_rs_core::le::idx::copy(&mut self.cmd_buf[header.len()..total], request);
+        let addr = self.surface_fb.wrapping_add(u64::from(offset));
+        pramin_write_and_flush(self.guard, addr, self.cmd_buf).map_err(|_| NvStatus(0xffff))
+    }
+
+    fn bus_flush(&mut self) -> Result<(), NvStatus> {
+        let _ = self.guard.read(0x70_0000);
+        Ok(())
+    }
+
+    fn timeout_start(&mut self) -> Result<u32, NvStatus> {
+        Ok(0)
+    }
+
+    fn timeout_check(&mut self, timeout: &mut u32, _line: u32) -> Result<NvStatus, NvStatus> {
+        *timeout = timeout.wrapping_add(1);
+        unsafe { nv_rs_os_busy_us(100) };
+        Ok(if *timeout >= 5000 {
+            nv_rs_core::gpu::pmu_fbq::TIMEOUT
+        } else {
+            NvStatus::OK
+        })
+    }
+
+    fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+        let h = self
+            .guard
+            .read(nv_rs_core::gpu::pmu_fbq::MSGQ_HEAD)
+            .unwrap_or(0);
+        let t = self
+            .guard
+            .read(nv_rs_core::gpu::pmu_fbq::MSGQ_TAIL)
+            .unwrap_or(0);
+        Ok(h != t)
+    }
+
+    fn init_done(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+
+    fn gpu_section(&mut self, _begin: bool) -> Result<(), NvStatus> {
+        Ok(())
+    }
+
+    fn falcon_lookup(&mut self, falcon: u32) -> Result<Option<bool>, NvStatus> {
+        use nv_rs_core::gpu::pmu_fbq;
+        Ok(match falcon {
+            pmu_fbq::FALCON_FECS | pmu_fbq::FALCON_GPCCS | pmu_fbq::FALCON_SEC2 => Some(false),
+            _ => None,
+        })
+    }
+
+    fn event_time(&mut self) -> Result<u32, NvStatus> {
+        Ok(0)
+    }
+
+    fn event(
+        &mut self,
+        _handler: Option<&'static nv_rs_core::gpu::pmu_events::Handler>,
+        _message: &[u8; nv_rs_core::gpu::pmu_fbq::MESSAGE_ELEMENT as usize],
+    ) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus::OK)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn run_gp104_pmu_fbq_bootstrap(
+    guard: &mut LockedGpuRegisters,
+    pmu_surface_fb: u64,
+    pci: *mut c_void,
+) {
+    use nv_rs_core::gpu::pmu_fbq;
+    let Some(mut cmd_buf) = HeapBuf::alloc(pmu_fbq::COMMAND_ELEMENT as usize) else {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0060, 0x8000_0051) };
+        return;
+    };
+    let Some(transport_buf) = HeapBuf::alloc(mem::size_of::<pmu_fbq::Transport>()) else {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0060, 0x8000_0051) };
+        return;
+    };
+    if (transport_buf.ptr.as_ptr() as usize) % mem::align_of::<pmu_fbq::Transport>() != 0 {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0060, 0x8000_0040) };
+        return;
+    }
+    let transport = unsafe {
+        let p = transport_buf.ptr.as_ptr().cast::<pmu_fbq::Transport>();
+        p.write(pmu_fbq::Transport::default());
+        &mut *p
+    };
+    let mut io = Gp104FbqIo {
+        guard,
+        surface_fb: pmu_surface_fb,
+        cmd_buf: cmd_buf.as_mut_slice(),
+    };
+    let init_res = transport.receive_init(&mut io);
+    let init_code = match init_res {
+        Ok(s) => s.0,
+        Err(s) => 0x8000_0000 | s.0,
+    };
+    unsafe { nv_rs_bringup_note(pci, 0x4449_0060, init_code) };
+    if init_res != Ok(NvStatus::OK) {
+        return;
+    }
+    let fecs_res = transport.falcon_request(&mut io, pmu_fbq::FALCON_FECS, 0, (1, 0));
+    let fecs_code = match fecs_res {
+        Ok(s) => s.0,
+        Err(s) => 0x8000_0000 | s.0,
+    };
+    unsafe { nv_rs_bringup_note(pci, 0x4449_0061, fecs_code) };
+    let gpccs_res = transport.falcon_request(&mut io, pmu_fbq::FALCON_GPCCS, 0, (1, 0));
+    let gpccs_code = match gpccs_res {
+        Ok(s) => s.0,
+        Err(s) => 0x8000_0000 | s.0,
+    };
+    unsafe { nv_rs_bringup_note(pci, 0x4449_0062, gpccs_code) };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn boot_gp104_pmu_and_bootstrap_gr(
     guard: &mut LockedGpuRegisters,
@@ -3177,6 +3343,7 @@ fn boot_gp104_pmu_and_bootstrap_gr(
             nv_rs_bringup_note(pci, 0x4449_0034, msg_head);
             nv_rs_bringup_note(pci, 0x4449_0035, guard.read(0x10_a4cc).unwrap_or(0));
         }
+        run_gp104_pmu_fbq_bootstrap(guard, pmu_surface_fb, pci);
         return;
     }
 
