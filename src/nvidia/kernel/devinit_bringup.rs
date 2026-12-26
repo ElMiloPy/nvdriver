@@ -3046,9 +3046,25 @@ fn boot_gp104_pmu_and_bootstrap_gr(
         word_cb0: 0,
     }
     .to_bytes();
-    if pmu_dmem::write_dmem(guard, dmem_bytes.wrapping_sub(0x30), &args).is_err() {
+    // Exact GP104 _nv013372rm physical DMEM write: on GP104 DMVACTL (0x10a268) is 0,
+    // so setting DMEMC bit 28 (VA) via GV100 pmu_dmem::write_dmem drops the write.
+    let args_off = dmem_bytes.wrapping_sub(0x30);
+    if guard
+        .write(0x10_a1c0, (args_off & 0xfffc) | (1 << 24))
+        .is_err()
+    {
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0006) };
         return;
+    }
+    for word in args.chunks_exact(4) {
+        let w = u32::from(word[0])
+            | (u32::from(word[1]) << 8)
+            | (u32::from(word[2]) << 16)
+            | (u32::from(word[3]) << 24);
+        if guard.write(0x10_a1c4, w).is_err() {
+            unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0006) };
+            return;
+        }
     }
 
     // Apply stock pmu_ls_start::gating writes and clear stale interrupt status before start.
