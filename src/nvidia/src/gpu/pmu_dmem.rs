@@ -43,7 +43,7 @@ pub fn write_command(
     write_dmem(registers, offset, bytes)
 }
 
-pub(super) fn write_dmem(
+pub fn write_dmem(
     registers: &mut impl RegisterIo,
     offset: u32,
     bytes: &[u8],
