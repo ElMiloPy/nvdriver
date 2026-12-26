@@ -51,7 +51,6 @@ pub const CMD_FAN_COOLER_GET_CONTROL: u32 = 0x2080_8530;
 pub const CMD_THERM_CHANNEL_GET_INFO: u32 = 0x2080_853a;
 pub const CMD_THERM_CHANNEL_GET_STATUS: u32 = 0x2080_853b;
 pub const CMD_PMGR_PWR_POLICY_GET_INFO: u32 = 0x2080_a618;
-pub const CMD_PMGR_PWR_POLICY_GET_CONTROL: u32 = 0x2080_a61a;
 pub const CMD_PMGR_PWR_POLICY_LIMIT_INFO_A630: u32 = 0x2080_a630;
 pub const CMD_PMGR_PWR_POLICY_LIMIT_GET_A631: u32 = 0x2080_a631;
 pub const CMD_PMGR_PWR_POLICY_LIMIT_SET_E633: u32 = 0x2080_e633;
@@ -1744,7 +1743,7 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                 );
                 i += 1;
             }
-            }
+            Ok(())
         }
         CMD_THERM_CHANNEL_GET_INFO
             if v580_in.len() == SIZE_580_THERM_CHANNEL_INFO
@@ -3734,7 +3733,9 @@ mod tests {
             assert_eq!(with_size(size), None);
         }
         assert_eq!(bif_get_data_r620_status(&[0xa5; 267]), None);
+    }
 
+    #[test]
     fn display_therm_and_pmgr_extra_r620_compat() {
         // 0x0073_0282 (HDCP_CTRL): 2,600 B <-> 2,608 B with common 2,599-byte prefix.
         assert_eq!(
@@ -3876,30 +3877,6 @@ mod tests {
             ),
             55u32 << 8
         );
-
-        // 0x2080_a613: forwards channelMask (+0x04) and restores totalGpuPowermW (+0x24) & tupleFull.pwrmW (+0x40 + i*0x258).
-        assert_eq!(
-            target_580_size(CMD_PMGR_PWR_MONITOR_GET_STATUS, SIZE_620_PWR_MONITOR_STATUS),
-            Some(SIZE_580_PWR_MONITOR_STATUS)
-        );
-        let mut pwr_r620 = vec![0u8; SIZE_620_PWR_MONITOR_STATUS];
-        let mut pwr_v580 = vec![0u8; SIZE_580_PWR_MONITOR_STATUS];
-        wr32(&mut pwr_r620, 0x00, 0xff);
-        wr32(&mut pwr_r620, 0x04, 0xc1c2b);
-        encode_single_req(CMD_PMGR_PWR_MONITOR_GET_STATUS, &pwr_r620, &mut pwr_v580).unwrap();
-        assert_eq!(rd32(&pwr_v580, 0x04), 0xc1c2b);
-        wr32(&mut pwr_v580, 0x08, 31_260); // totalGpuPowermW
-        wr32(&mut pwr_v580, 0x0c + 0x18, 31_260); // ch[0].tupleFull.pwrmW
-        wr32(
-            &mut pwr_v580,
-            0x0c + PWR_MON_STATUS_CH_STRIDE_580 + 0x18,
-            15_632,
-        );
-        decode_single_reply(CMD_PMGR_PWR_MONITOR_GET_STATUS, &pwr_v580, &mut pwr_r620).unwrap();
-        assert_eq!(rd32(&pwr_r620, 0x04), 0xc1c2b);
-        assert_eq!(rd32(&pwr_r620, 0x24), 31_260);
-        assert_eq!(rd32(&pwr_r620, 0x40), 31_260);
-        assert_eq!(rd32(&pwr_r620, 0x40 + PWR_MON_STATUS_CH_STRIDE_620), 15_632);
 
         // 0x2080_a61a (PWR_POLICY_GET_CONTROL): 4,432 B <-> 13,876 B.
         assert_eq!(

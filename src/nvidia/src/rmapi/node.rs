@@ -10767,12 +10767,14 @@ mod version_negotiation_tests {
             owner_620,
             0,
             b"620.70.10",
+            false,
         ));
         assert!(ControlNode::<0, 0>::set_negotiated_version_in(
             &mut node.negotiated_versions,
             owner_580,
             0,
             b"580.178.04",
+            false,
         ));
         assert!(node.is_r620_owner(owner_620));
         assert!(!node.is_r620_owner(owner_580));

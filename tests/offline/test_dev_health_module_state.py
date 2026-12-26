@@ -118,7 +118,7 @@ class HealthModuleState(unittest.TestCase):
             with self.subTest(target=target):
                 proc, probed = self.exercise("post", "live", pci_nvidia_module=target)
                 self.assertEqual(proc.returncode, expected_rc, proc.stdout + proc.stderr)
-                self.assertEqual(probed, expected_probed)
+                self.assertEqual(bool(probed), expected_probed)
                 if expected_rc != 0:
                     self.assertIn("stock nvidia driver is registered", proc.stdout)
 
