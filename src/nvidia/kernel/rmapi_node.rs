@@ -7848,6 +7848,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
     main_ctx_size: u64,
     vram_bytes: u64,
     vram_probed: bool,
+    gp10x_golden: Option<(
+        &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
+        &nv_rs_core::gpu::gr_golden::PascalTopology,
+    )>,
 ) -> Result<(), LegacyActivationFailure> {
     if profile.id.is_kepler() {
         // The pre-GSP boot path refuses Kepler; keep this entry fail-closed too.
@@ -7877,6 +7881,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             main_ctx_size,
             total_vram,
             vram_probed,
+            gp10x_golden,
         ) {
             return Err(LegacyActivationFailure::from_engines(error, engines, gpu_id));
         }

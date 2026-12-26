@@ -3290,7 +3290,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // What ACR answered, or `None` when it did not run.
     let mut acr: Option<Result<u32, i32>> = None;
     let mut fault_intr_on = false;
-    let init_res: Result<(u64, bool), i32> = (|| {
+    let init_res: Result<_, i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
         // CE0 serves runlist 4 and CE2 shares runlist 0 with GR0 on the GTX 750 Ti, the Quadro
@@ -3403,6 +3403,30 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         };
         let main_ctx_size = if let Some(sz) = netlist_ctx_size {
             sz
+        } else if profile.id == ChipId::Gp104 && gp10x_acr_ran {
+            let fecs_ops = pre_gsp_boot::fecs_method_push_mmio(
+                pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE,
+                0,
+            );
+            let mut fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
+            if fecs_size == 0 {
+                for _ in 0..1000u32 {
+                    unsafe { nv_rs_os_busy_us(10) };
+                    let v = guard.read(0x40_9800).unwrap_or(0);
+                    if v != 0 {
+                        fecs_size = v;
+                        break;
+                    }
+                }
+            }
+            if fecs_size >= 0x1000
+                && fecs_size != u32::MAX
+                && (fecs_size & 0xffff_0000) != 0xbadf_0000
+            {
+                u64::from(fecs_size)
+            } else {
+                0x18_0000
+            }
         } else {
             pre_gsp_boot::discover_fecs_ctx_size(|ops| exec_legacy_mmio_ops(&mut guard, ops))?
         };
@@ -3410,10 +3434,24 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
         }
-        Ok((main_ctx_size, netlist_ctx_size.is_some()))
+        #[cfg(not(nv_rs_edu_guest))]
+        let gp104_golden = if runtime && profile.id == ChipId::Gp104 && gp10x_acr_ran {
+            legacy_fw
+                .as_ref()
+                .ok()
+                .and_then(|loaded| loaded.pack().ok())
+                .and_then(|pack| {
+                    crate::devinit_bringup::prepare_gp104_golden(&mut guard, &pack, pci)
+                })
+        } else {
+            None
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let gp104_golden: Option<()> = None;
+        Ok((main_ctx_size, netlist_ctx_size.is_some(), gp104_golden))
     })();
-    let (main_ctx_size, gm107_netlist_booted) = match init_res {
-        Ok(pair) => pair,
+    let (main_ctx_size, gm107_netlist_booted, gp104_golden) = match init_res {
+        Ok(val) => val,
         Err(err) => {
             restore_retained_memory_baselines(lease, pci, &mut guard);
             // A diagnostic start (`bringup=`) leaves the interrupt on however it ends.
@@ -3462,13 +3500,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
+            let gp104_regions = gp104_golden.as_ref().map(|g| g.regions());
+            let gp10x_arg = gp104_regions
+                .as_ref()
+                .zip(gp104_golden.as_ref().map(|g| g.pascal()));
             if let Err(failure) = crate::rmapi_node::activate_legacy_runtime(
                 pci,
                 profile,
                 main_ctx_size,
                 vram_bytes,
                 userd_eligible,
+                gp10x_arg,
             ) {
+                let _ = gp104_regions;
+                drop(gp104_golden);
                 // The runtime stop below never runs, so take back here what this start changed,
                 // in the same order.
                 if profile.id.is_pascal()
@@ -3487,6 +3532,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 );
                 return Err(failure.error);
             }
+            let _ = gp104_regions;
+            drop(gp104_golden);
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
             let mut pmu_i2c_err: Option<i32> = None;
             let mut pmu_i2c = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {

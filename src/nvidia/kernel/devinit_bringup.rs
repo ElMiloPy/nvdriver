@@ -3400,6 +3400,198 @@ fn boot_gp104_pmu_and_bootstrap_gr(
     send_gp104_acr_rpcs(guard, &mut init, scratch_arr, pci);
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+struct Gp104GoldenInner {
+    netlist_buf: HeapBuf,
+    bundle_range: (usize, usize),
+    ctx_range: (usize, usize),
+    method_range: (usize, usize),
+    veid_range: (usize, usize),
+    gpc_tpc_counts: [u8; 32],
+    gpc_count: u8,
+    tpc_count: u8,
+    pascal: nv_rs_core::gpu::gr_golden::PascalTopology,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct Gp104Golden {
+    meta: HeapBuf,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for Gp104Golden {
+    fn drop(&mut self) {
+        unsafe { core::ptr::drop_in_place(self.meta.ptr.as_ptr().cast::<Gp104GoldenInner>()) };
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Gp104Golden {
+    fn inner(&self) -> &Gp104GoldenInner {
+        unsafe { &*self.meta.ptr.as_ptr().cast::<Gp104GoldenInner>() }
+    }
+
+    pub(crate) fn pascal(&self) -> &nv_rs_core::gpu::gr_golden::PascalTopology {
+        &self.inner().pascal
+    }
+
+    pub(crate) fn regions(&self) -> nv_rs_core::gpu::gr_golden::GoldenRegions<'_> {
+        let inner = self.inner();
+        let bytes = inner.netlist_buf.as_slice();
+        let slice = |(off, len): (usize, usize)| bytes.get(off..off + len).unwrap_or(&[]);
+        nv_rs_core::gpu::gr_golden::GoldenRegions {
+            sw_bundle_init: slice(inner.bundle_range),
+            sw_ctx_load: slice(inner.ctx_range),
+            sw_method_init: slice(inner.method_range),
+            sw_veid_bundle_init: slice(inner.veid_range),
+            gpc_tpc_counts: inner.gpc_tpc_counts,
+            gpc_count: inner.gpc_count,
+            tpc_count: inner.tpc_count,
+        }
+    }
+}
+
+/// Decode GP104 netlist `0x11484f8`, replay region 6 (`sw_non_ctx_load`), and
+/// read live Pascal GPC/PPC/TPC topology from BAR0 for `create_golden_diag_gp10x`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn prepare_gp104_golden(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    pci: *mut c_void,
+) -> Option<Gp104Golden> {
+    use nv_rs_core::gpu::{firmware_unpack, gr_golden::PascalTopology, gr_netlist};
+
+    const GP104_NETLISTID: u32 = 0x114_84f8;
+    let rec = pack.descriptor(GP104_NETLISTID)?;
+    let decoded_len = rec.header.decoded_size as usize;
+    let mut netlist_buf = HeapBuf::alloc(decoded_len)?;
+    let ws_buf = HeapBuf::alloc(mem::size_of::<Workspace>())?;
+    let meta = HeapBuf::alloc(mem::size_of::<Gp104GoldenInner>())?;
+    if (meta.ptr.as_ptr() as usize) % mem::align_of::<Gp104GoldenInner>() != 0 {
+        return None;
+    }
+    let ws = unsafe { &mut *ws_buf.ptr.as_ptr().cast::<Workspace>() };
+    firmware_unpack::unpack(
+        rec.header,
+        rec.stored,
+        netlist_buf.as_mut_slice(),
+        ws,
+        firmware_unpack::Limits {
+            max_output: decoded_len,
+            max_blocks: 4096,
+            max_symbols: 1 << 24,
+        },
+    )
+    .ok()?;
+
+    let base_ptr = netlist_buf.as_slice().as_ptr() as usize;
+    let parsed = gr_netlist::Netlist::parse(
+        netlist_buf.as_slice(),
+        gr_netlist::Limits {
+            max_bytes: decoded_len,
+            max_regions: 4096,
+        },
+    )
+    .ok()?;
+    let range_of = |id: u32| -> (usize, usize) {
+        parsed
+            .get(id)
+            .map_or((0, 0), |r| (r.bytes.as_ptr() as usize - base_ptr, r.bytes.len()))
+    };
+    let bundle_range = range_of(4);
+    let ctx_range = range_of(5);
+    let method_range = range_of(7);
+    let veid_range = range_of(0x1c);
+
+    // Replay region 6 (`sw_non_ctx_load`: 8-byte little-endian (addr, value) pairs).
+    if let Some(non_ctx) = parsed.get(6) {
+        for pair in non_ctx.bytes.chunks_exact(8) {
+            let addr = u32::from(pair[0])
+                | (u32::from(pair[1]) << 8)
+                | (u32::from(pair[2]) << 16)
+                | (u32::from(pair[3]) << 24);
+            let val = u32::from(pair[4])
+                | (u32::from(pair[5]) << 8)
+                | (u32::from(pair[6]) << 16)
+                | (u32::from(pair[7]) << 24);
+            let _ = guard.write(addr, val);
+        }
+    }
+
+    let gpc_max = (guard.read(0x2_2430).ok()? & 0x1f).min(6) as u8;
+    let tpc_max = (guard.read(0x2_2434).ok()? & 0x1f).min(5) as u8;
+    let p = meta.ptr.as_ptr().cast::<Gp104GoldenInner>();
+    unsafe {
+        (&raw mut (*p).netlist_buf).write(netlist_buf);
+        (&raw mut (*p).bundle_range).write(bundle_range);
+        (&raw mut (*p).ctx_range).write(ctx_range);
+        (&raw mut (*p).method_range).write(method_range);
+        (&raw mut (*p).veid_range).write(veid_range);
+        (&raw mut (*p).gpc_tpc_counts).write([0u8; 32]);
+        (&raw mut (*p).gpc_count).write(gpc_max);
+        (&raw mut (*p).tpc_count).write(0);
+        (&raw mut (*p).pascal).write(PascalTopology {
+            ppc_tpc_counts: [[0u8; 3]; 6],
+            ppc_tpc_masks: [[0u8; 3]; 6],
+            ppc_masks: [0u8; 6],
+            max_tpc_per_ppc: 0,
+            min_tpc_per_ppc: 0,
+            gpc_max,
+            tpc_max,
+        });
+    }
+    let inner = unsafe { &mut *p };
+    let mut min_tpc_per_ppc = u8::MAX;
+    let mut max_tpc_per_ppc = 0u8;
+    let mut total_tpcs = 0u8;
+    for gpc in 0..usize::from(gpc_max) {
+        let gpc_base = 0x50_0000u32 + (gpc as u32) * 0x8000;
+        let Ok(ppc_raw) = guard.read(gpc_base + 0xc50) else {
+            unsafe { core::ptr::drop_in_place(p) };
+            return None;
+        };
+        let ppc_mask = (ppc_raw & 0x7) as u8;
+        inner.pascal.ppc_masks[gpc] = ppc_mask;
+        let mut gpc_tpcs = 0u8;
+        for ppc in 0..3usize {
+            if ppc_mask & (1u8 << ppc) != 0 {
+                let Ok(raw) = guard.read(gpc_base + 0xc30 + (ppc as u32) * 4) else {
+                    unsafe { core::ptr::drop_in_place(p) };
+                    return None;
+                };
+                let mask = (raw & ((1u32 << tpc_max) - 1)) as u8;
+                let cnt = mask.count_ones() as u8;
+                inner.pascal.ppc_tpc_masks[gpc][ppc] = mask;
+                inner.pascal.ppc_tpc_counts[gpc][ppc] = cnt;
+                if cnt != 0 {
+                    if cnt < min_tpc_per_ppc {
+                        min_tpc_per_ppc = cnt;
+                    }
+                    if cnt > max_tpc_per_ppc {
+                        max_tpc_per_ppc = cnt;
+                    }
+                }
+                gpc_tpcs = gpc_tpcs.wrapping_add(cnt);
+            }
+        }
+        inner.gpc_tpc_counts[gpc] = gpc_tpcs;
+        total_tpcs = total_tpcs.wrapping_add(gpc_tpcs);
+    }
+    if min_tpc_per_ppc == u8::MAX {
+        min_tpc_per_ppc = 0;
+    }
+    inner.tpc_count = total_tpcs;
+    inner.pascal.min_tpc_per_ppc = min_tpc_per_ppc;
+    inner.pascal.max_tpc_per_ppc = max_tpc_per_ppc;
+    let packed_topo = u32::from(gpc_max)
+        | (u32::from(total_tpcs) << 8)
+        | (u32::from(min_tpc_per_ppc) << 16)
+        | (u32::from(max_tpc_per_ppc) << 24);
+    unsafe { nv_rs_bringup_note(pci, 0x4449_0065, packed_topo) };
+    Some(Gp104Golden { meta })
+}
+
 /// GP102..GP108 ACR **Load** (`_nv016931rm` → `_nv016741rm`, image
 /// type 0): prepare the bundle `0x1143150` HS image and launch it
 /// through SEC2 (`_nv028470rm`) when `gp104-runtime.fw` WPR records are
