@@ -2421,7 +2421,6 @@ pub const BYTE_TABLE_ENTRIES: usize = 0x29;
 pub const MAX_SUBDEVICES: u32 = 8;
 pub const MAX_DEVICE_INSTANCE: u32 = 0x1f;
 
-const DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS: u32 = 0x4;
 const DEVICE_FLAG_VASPACE_SIZE: u32 = 0x8;
 const DEVICE_FLAG_RESTRICT_RANGE: u32 = 0x800;
 const DEVICE_FLAG_2000: u32 = 0x2000;
@@ -12184,7 +12183,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
         let no_bounds = va_size == 0 && va_start == 0 && va_limit == 0;
         let va_plain = flags == 0 && no_bounds;
-        let default_geometry = no_bounds && flags & !DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS == 0;
+        // Stock 580.178.04 `_nv022268rm` (`deviceCreateDefaultVASpace_IMPL`):
+        // - `share == 0`: uses the GPU's global default VA space regardless of flags/bounds.
+        // - `share == client`: creates a `0x90f1` space with `bigPageSize = 0` and
+        //   `start = VA_START_MIN` unless `flags & 0x100` (ALLOW_ZERO_ADDRESS); keep
+        //   `0x400` (128 KiB request) refused here as before.
+        // - `share != 0 && share != client`: shares the owner device's default VA space.
+        let default_geometry = flags & 0x500 == 0;
         let (default_space_id, default_pdb, default_va_geometry) =
             if share != 0 && share != object.client {
                 self.classes
@@ -12198,8 +12203,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     })
                     .unwrap_or_else(|| (self.classes.alloc_space_id(), None, va_plain))
             } else {
-                // hClientShare == 0 names the GPU's global space, not this device's own space.
-                let known_geometry = va_plain || (share == object.client && default_geometry);
+                let known_geometry = share == 0 || default_geometry;
                 (self.classes.alloc_space_id(), None, known_geometry)
             };
         self.classes.insert(Entry {

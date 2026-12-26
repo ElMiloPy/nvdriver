@@ -1138,20 +1138,20 @@ fn device_default_va_caps_with_pte_retry() {
         caps(&mut node, second, client, 0x404, 0).0,
         status::NOT_SUPPORTED.0
     );
-    // A null share refers to the GPU global space; an own-space reply is unavailable here.
-    assert_eq!(
-        caps(&mut node, client, 0, 0x4, 0).0,
-        status::NOT_SUPPORTED.0
-    );
-    // A requested 128 KiB page size or a configured VA size needs its own geometry.
+    // Stock 580.178.04 `_nv022268rm`: a null share uses the GPU's global default space
+    // regardless of flags/bounds, and a configured VA size still yields the same 192-byte caps.
+    assert_eq!(caps(&mut node, client, 0, 0x4, 0), expected);
+    // A requested 128 KiB page size (`0x400`) or ALLOW_ZERO_ADDRESS (`0x100`) still returns NOT_SUPPORTED.
     assert_eq!(
         caps(&mut node, client, client, 0x404, 0).0,
         status::NOT_SUPPORTED.0
     );
     assert_eq!(
-        caps(&mut node, client, client, 0x0c, 1 << 32).0,
+        caps(&mut node, client, client, 0x100, 0).0,
         status::NOT_SUPPORTED.0
     );
+    assert_eq!(caps(&mut node, client, client, 0x204, 0), expected);
+    assert_eq!(caps(&mut node, client, client, 0x0c, 1 << 32), expected);
     let mut invalid_size = [0; 56];
     invalid_size[4..8].copy_from_slice(&client.to_le_bytes());
     invalid_size[16] = 0x0c;
