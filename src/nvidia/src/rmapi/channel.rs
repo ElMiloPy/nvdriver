@@ -347,6 +347,12 @@ pub trait Engine {
     /// `_nv028020rm`). No hardware access.
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
 
+    /// Pre-Volta `OBJFIFO + 0x458` (`_nv028000rm`): value for `RAMFC + 0x9c`
+    /// (`NV_RAMFC_FORMATS`, `0x100` = `PB_FERMI1` on Maxwell/Pascal; `None` on Volta+).
+    fn ramfc_formats_word(&mut self, _gpu: u32) -> Option<u32> {
+        None
+    }
+
     /// `tmrGetCurrentTime` for a notification record: R 0x9410 (high word), R 0x9400 (low
     /// word), R 0x9410 again (the high word must not have changed). Returns the two words
     /// in the order the record stores them: `[high, low]`. Level 6 (the timer is running
@@ -3798,6 +3804,11 @@ impl<A: RmAlloc> Table<A> {
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
             result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+        }
+        if result == status::OK {
+            if let Some(formats) = engine.ramfc_formats_word(gpu) {
+                result = engine.instance_write(gpu, instance, &[(0x9c, formats)]);
+            }
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -9213,5 +9224,11 @@ mod unit_tests {
             table.channels.iter().flatten().any(|ch| ch.id == 6),
         ];
         assert_eq!(remaining, [true, false]);
+    }
+
+    #[test]
+    fn ramfc_formats_word_defaults_to_none() {
+        let mut eng = PromoteEngine;
+        assert_eq!(eng.ramfc_formats_word(0), None);
     }
 }
