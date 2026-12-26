@@ -2722,6 +2722,279 @@ fn run_gp10x_pmu_fallback(
     Ok(())
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn send_gp104_acr_rpcs(
+    guard: &mut LockedGpuRegisters,
+    init: &mut nv_rs_core::gpu::pmu_init::Init,
+    scratch: &mut [u8; nv_rs_core::gpu::pmu_init::MAX_FRAME],
+    pci: *mut c_void,
+) {
+    use nv_rs_core::gpu::{
+        pmu_command_memory::Allocation, pmu_dmem, pmu_fbq, pmu_queue, pmu_reply, wpr_blob,
+    };
+
+    let mut publisher = pmu_queue::Publisher::new(pmu_queue::GM200_QUEUES);
+    let mut reply_rx = pmu_reply::Receiver::default();
+
+    for step in 0u32..3 {
+        let step_tag = step << 8;
+        let seq = (step + 1) as u8;
+        let mut payload = match step {
+            0 => pmu_fbq::region_request(1, 0),
+            1 => pmu_fbq::bootstrap_request(wpr_blob::FALCON_FECS, true),
+            _ => pmu_fbq::bootstrap_request(wpr_blob::FALCON_GPCCS, true),
+        };
+        payload[4] = pmu_fbq::STATUS_PRESET;
+        let offset = match init.command_memory.allocate(payload.len() as u16) {
+            Allocation::Allocated { offset } => offset,
+            Allocation::Pending | Allocation::Rejected(_) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4449_0031, 0x8000_0010 | step_tag) };
+                return;
+            }
+        };
+        if pmu_dmem::write_command(guard, &init.command_memory, offset, &payload).is_err() {
+            unsafe { nv_rs_bringup_note(pci, 0x4449_0031, 0x8000_0011 | step_tag) };
+            return;
+        }
+        let frame = [
+            payload[1],
+            12,
+            1,
+            seq,
+            0,
+            payload[0],
+            0,
+            0,
+            offset as u8,
+            (offset >> 8) as u8,
+            (offset >> 16) as u8,
+            (offset >> 24) as u8,
+        ];
+        if publisher.publish(guard, init.queues[0], &frame).is_err() {
+            unsafe { nv_rs_bringup_note(pci, 0x4449_0031, 0x8000_0012 | step_tag) };
+            return;
+        }
+        let mut retired = false;
+        let mut logged_unknown = false;
+        for _ in 0..500u32 {
+            match reply_rx.receive(guard, init.queues[2], scratch) {
+                Ok(Some(reply)) => {
+                    let direct_acr =
+                        reply.len() >= 4 && reply[0] == pmu_fbq::UNIT_ACR && reply[3] == seq;
+                    let matched = match pmu_reply::classify(reply) {
+                        Ok(pmu_reply::Message::Command { sequence, .. }) => sequence == seq,
+                        _ => direct_acr,
+                    };
+                    if matched {
+                        let _ = init.command_memory.release(offset);
+                        retired = true;
+                        break;
+                    }
+                    if !logged_unknown {
+                        logged_unknown = true;
+                        let word = |off: usize| -> u32 {
+                            let b = |i: usize| u32::from(reply.get(off + i).copied().unwrap_or(0));
+                            b(0) | (b(1) << 8) | (b(2) << 16) | (b(3) << 24)
+                        };
+                        unsafe {
+                            nv_rs_bringup_note(pci, 0x4449_0036, word(0));
+                            nv_rs_bringup_note(pci, 0x4449_0037, word(4));
+                        }
+                    }
+                }
+                Ok(None) => unsafe { nv_rs_os_busy_us(1000) },
+                Err(_) => {
+                    unsafe { nv_rs_bringup_note(pci, 0x4449_0031, 0x8000_0013 | step_tag) };
+                    return;
+                }
+            }
+        }
+        if !retired {
+            unsafe { nv_rs_bringup_note(pci, 0x4449_0031, 0x8000_0065 | step_tag) };
+            return;
+        }
+    }
+    unsafe { nv_rs_bringup_note(pci, 0x4449_0031, 0) };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn boot_gp104_pmu_and_bootstrap_gr(
+    guard: &mut LockedGpuRegisters,
+    region: nv_rs_core::gpu::gp106_acr::WprRegion,
+    pci: *mut c_void,
+) {
+    use nv_rs_core::gpu::{pmu_dmem, pmu_init, pmu_ls_start, pmu_surface_size, wpr_blob};
+    use nv_rs_core::mmu::gp106_sec2;
+
+    let hs_image_fb = region.shadow.saturating_sub(0x4_0000) & !0xfff;
+    let sec2_vaspace_fb = hs_image_fb.saturating_sub(0x1_0000) & !0xfff;
+    let pmu_surface_fb = sec2_vaspace_fb.saturating_sub(0x8_0000) & !0xfff;
+    let pmu_vaspace_fb = pmu_surface_fb.saturating_sub(0x1_0000) & !0xfff;
+    let pmu_surface_bytes = pmu_surface_size::super_surface(0x1a, || false).bytes as u32;
+
+    let Some(mut zero_page) = HeapBuf::alloc(0x1000) else {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0001) };
+        return;
+    };
+    nv_rs_core::le::idx::zero(zero_page.as_mut_slice());
+    let mut off = 0u32;
+    while off < pmu_surface_bytes {
+        let chunk = (pmu_surface_bytes - off).min(0x1000) as usize;
+        if pramin_write_and_flush(
+            guard,
+            pmu_surface_fb.wrapping_add(u64::from(off)),
+            &zero_page.as_slice()[..chunk],
+        )
+        .is_err()
+        {
+            unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0002) };
+            return;
+        }
+        off = off.wrapping_add(0x1000);
+    }
+
+    let Some(mut vaspace_buf) = HeapBuf::alloc(gp106_sec2::STORAGE_BYTES) else {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0003) };
+        return;
+    };
+    let pages = [
+        pmu_vaspace_fb,
+        pmu_vaspace_fb + 0x1000,
+        pmu_vaspace_fb + 0x2000,
+        pmu_vaspace_fb + 0x3000,
+        pmu_vaspace_fb + 0x4000,
+        pmu_vaspace_fb + 0x5000,
+    ];
+    let Ok(mapping) = gp106_sec2::Mapping::new(pages, pmu_surface_fb, pmu_surface_bytes) else {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0004) };
+        return;
+    };
+    if mapping.prepare(vaspace_buf.as_mut_slice()).is_err()
+        || pramin_write_and_flush(guard, pmu_vaspace_fb, vaspace_buf.as_slice()).is_err()
+    {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0005) };
+        return;
+    }
+
+    // Program PMU TRANSCFG DMA apertures and bind the virtual surface instance block.
+    for (index, word) in [4u32, 0, 4, 5, 6].into_iter().enumerate() {
+        let _ = guard.write(0x10_ae00 + (index as u32) * 4, word);
+    }
+    if let Ok(v) = guard.read(0x10_a048) {
+        let _ = guard.write(0x10_a048, v | 1);
+    }
+    if let Ok(v) = guard.read(0x10_a090) {
+        let _ = guard.write(0x10_a090, v | 0x1_0000);
+    }
+    let _ = guard.write(
+        0x10_a054,
+        ((pmu_vaspace_fb >> 12) as u32 & 0x0fff_ffff) | 0x4000_0000,
+    );
+    if let Ok(v) = guard.read(0x10_a0a4) {
+        let _ = guard.write(0x10_a0a4, v | 8);
+    }
+    let mut ctx_req = false;
+    for _ in 0..10_000u32 {
+        if let Ok(dc) = guard.read(0x10_a0dc) {
+            if (dc >> 12) & 7 == 5 {
+                ctx_req = true;
+                break;
+            }
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    if ctx_req {
+        if let Ok(v) = guard.read(0x10_a004) {
+            let _ = guard.write(0x10_a004, v | 8);
+        }
+        if let Ok(v) = guard.read(0x10_a058) {
+            let _ = guard.write(0x10_a058, v | 2);
+        }
+        for _ in 0..10_000u32 {
+            if let Ok(dc) = guard.read(0x10_a0dc) {
+                if dc & 0x7000 == 0 {
+                    break;
+                }
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+    }
+
+    let hwcfg = guard.read(0x10_a108).unwrap_or(0);
+    let dmem_bytes = wpr_blob::dmem_bytes(hwcfg);
+    let args = pmu_ls_start::Arguments {
+        cpu_frequency_hz: 405_000_000,
+        surface_address: gp106_sec2::VA,
+        surface_params: (pmu_ls_start::DMA_INDEX_VIRTUAL << 29) | pmu_surface_bytes,
+        flags: 0,
+        word_cb0: 0,
+    }
+    .to_bytes();
+    if pmu_dmem::write_dmem(guard, dmem_bytes.wrapping_sub(0x30), &args).is_err() {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0006) };
+        return;
+    }
+
+    let _ = guard.write(0x10_a014, 0xffff);
+    let _ = guard.write(0x10_a01c, 0xff81_ff52);
+    let _ = guard.write(0x10_a010, 0xf3);
+    let _ = guard.write(0x10_a130, 2);
+    let _ = guard.write(0x10_a080, 0x0249_8436);
+
+    let mut msg_ready = false;
+    for _ in 0..500u32 {
+        if pmu_dmem::messages_queued(guard).unwrap_or(false) {
+            msg_ready = true;
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(1000) };
+    }
+    if !msg_ready {
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4449_0030, 0x65);
+            nv_rs_bringup_note(pci, 0x4449_0032, guard.read(0x10_a100).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_0033, guard.read(0x10_a040).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_0034, guard.read(0x10_a4c8).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_0035, guard.read(0x10_a4cc).unwrap_or(0));
+        }
+        return;
+    }
+
+    let Some(scratch_buf) = HeapBuf::alloc(pmu_init::MAX_FRAME) else {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0007) };
+        return;
+    };
+    let scratch_arr: &mut [u8; pmu_init::MAX_FRAME] =
+        unsafe { &mut *(scratch_buf.ptr.as_ptr() as *mut [u8; pmu_init::MAX_FRAME]) };
+    let mut init_rx = pmu_init::Receiver::default();
+    let mut init = match pmu_dmem::receive_init(&mut init_rx, guard, dmem_bytes, scratch_arr) {
+        Ok(init) => init,
+        Err(err) => {
+            let code = match err {
+                pmu_init::Error::Read(_) => 0x8000_0021,
+                pmu_init::Error::InvalidFrame => 0x8000_0022,
+                pmu_init::Error::Firmware(fw) => 0x8000_0100 | u32::from(fw),
+                pmu_init::Error::InvalidDmem => 0x8000_0023,
+                pmu_init::Error::CommandMemory(_) => 0x8000_0024,
+                pmu_init::Error::TailUncertain(_) => 0x8000_0025,
+                pmu_init::Error::AlreadyReceived => 0x8000_0026,
+            };
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4449_0030, code);
+                nv_rs_bringup_note(pci, 0x4449_0032, guard.read(0x10_a100).unwrap_or(0));
+                nv_rs_bringup_note(pci, 0x4449_0033, guard.read(0x10_a040).unwrap_or(0));
+                nv_rs_bringup_note(pci, 0x4449_0034, guard.read(0x10_a4c8).unwrap_or(0));
+                nv_rs_bringup_note(pci, 0x4449_0035, guard.read(0x10_a4cc).unwrap_or(0));
+            }
+            return;
+        }
+    };
+    unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0) };
+    send_gp104_acr_rpcs(guard, &mut init, scratch_arr, pci);
+}
+
 /// GP102..GP108 ACR **Load** (`_nv016931rm` → `_nv016741rm`, image
 /// type 0): prepare the bundle `0x1143150` HS image and launch it
 /// through SEC2 (`_nv028470rm`) when `gp104-runtime.fw` WPR records are
@@ -2795,6 +3068,7 @@ pub(crate) fn gp10x_acr_load(
             if let Ok(code) = run_gp104_sec2_acr(guard, pack, ws, region, pci) {
                 let _ = dma.close();
                 if code == 0 {
+                    boot_gp104_pmu_and_bootstrap_gr(guard, region, pci);
                     start_gp104_fecs_gpccs(guard, pci);
                 }
                 return Ok(());

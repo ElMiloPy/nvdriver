@@ -3315,6 +3315,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
         //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
         //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
+        let mut gp10x_acr_ran = false;
         match pre_gsp_boot::acr_bootstrap_plan(profile.id) {
             Ok(plan) => {
                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
@@ -3343,6 +3344,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                         &mut guard, &pack, vram_bytes,
                                     );
                                     acr = Some(result);
+                                    gp10x_acr_ran = true;
                                 }
                                 #[cfg(nv_rs_edu_guest)]
                                 let _ = &mut acr;
@@ -3372,7 +3374,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
 
         // 2. PMU PRI engine reset (`_nv052252rm` on GP102..GP108: `0x10a3c0` + 10 readbacks).
-        if profile.pmu_pri_reset {
+        // Skip when GP10x SEC2 ACR Load already ran and booted the LS PMU.
+        if profile.pmu_pri_reset && !gp10x_acr_ran {
             let mut pmu_ops = [MmioOp::Read32 { reg: 0 }; 11];
             if let Ok(n) = pre_gsp_boot::pmu_pri_reset_mmio(profile.id, false, &mut pmu_ops) {
                 let _ = exec_legacy_mmio_ops(&mut guard, &pmu_ops[..n])?;
