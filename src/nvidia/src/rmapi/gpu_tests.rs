@@ -50179,6 +50179,21 @@ fn thermal_policy_status_852b_matches_stock_layout_and_edge_cases() {
         assert_eq!(slot(&b, i), want);
     }
     assert!(w(&b, 0x19c) == u32::MAX && w(&b, 0x1a0) == u32::MAX && w(&b, 0x240) == u32::MAX);
+/// GP104 Vulkan bring-up control: `0x0080_1707` (`GRAPHICS_ZCULL` engineId 8) returns
+/// alignment `0x1000` and size `0x000a_0800`; `0x2080_1208` is covered in `channel_tests.rs`.
+#[test]
+fn gp104_vulkan_zcull_props() {
+    let mut sub = Gp100Subdevice::with_chip(0x1340_00a1, 0x1be0_10de);
+    let client = sub.client;
+    let subdevice = sub.subdevice;
+    let device = sub.node.classes.find(client, subdevice).unwrap().parent;
+
+    // 0x0080_1707: engineId = 8 (GRAPHICS_ZCULL) -> alignment 0x1000, size 0x000a_0800.
+    let mut p_1707 = std::vec![0u8; 12];
+    p_1707[0..4].copy_from_slice(&8u32.to_le_bytes());
+    assert_eq!(sub.control_on(device, 0x0080_1707, &mut p_1707), 0);
+    assert_eq!(word(&p_1707, 4), 0x1000);
+    assert_eq!(word(&p_1707, 8), 0x000a_0800);
 }
 
 #[test]

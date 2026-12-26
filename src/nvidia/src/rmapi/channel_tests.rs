@@ -7137,6 +7137,25 @@ fn gp102_allocates_pascal_dma_copy_a_under_grouped_and_direct_channels() {
             .0,
         0
     );
+
+    // 0x2080_1208 (SD-279): valid channel & mode -> OK, bad handle -> INVALID_OBJECT_HANDLE, bad mode -> INVALID_ARGUMENT.
+    let mut zcull_bind = vec![0u8; 24];
+    put(&mut zcull_bind, 0, client);
+    put(&mut zcull_bind, 4, direct_ch);
+    put(&mut zcull_bind, 16, 2);
+    assert_eq!(world.control(SUBDEVICE, 0x2080_1208, &zcull_bind).0, 0);
+    let mut bad_ch = zcull_bind.clone();
+    put(&mut bad_ch, 4, 0xdead_beef);
+    assert_eq!(
+        world.control(SUBDEVICE, 0x2080_1208, &bad_ch).0,
+        status::INVALID_OBJECT_HANDLE.0
+    );
+    let mut bad_mode = zcull_bind;
+    put(&mut bad_mode, 16, 3);
+    assert_eq!(
+        world.control(SUBDEVICE, 0x2080_1208, &bad_mode).0,
+        status::INVALID_ARGUMENT.0
+    );
     let ch = world
         .node
         .classes

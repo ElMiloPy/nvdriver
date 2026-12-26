@@ -6115,21 +6115,6 @@ Existing entries keep their original numbers.
 - **Suspect it when:** sustained prefill workloads on GP102 or GP104 Tesla P4 read ~1-2% slower than stock at the power cap, or before runtime wiring connects `gp10x_boost3_governor` to `gp107_pmu` / `gp104_pmu_i2c`.
 - **Code:** `src/nvidia/src/gpu/gp10x_boost3_governor.rs`.
 - **Status:** open (standalone core module; runtime wiring follows `#3845`).
-
----
-
-## Interrupts and MMU Faults
-
-### SD-2209 — GV100 services non-replayable MMU faults via PRI latch (`0x100e4c..0x100e60`) instead of hidden-BAR2 fault buffer 0
-
-- **Stock**: 580.178.04 `nv-kernel.o_binary` (`kgmmuFaultBufferLoad_GV100`, `kgmmuServiceNonReplayableFault_GV100`, `kgmmuServicePriFaults_GV100`, `analysis/closed-driver-580/memory.md:245-247` [T][D]). Stock maps non-replayable fault buffer queue 0 (`0x100e24..0x100e34`) at hidden BAR2 `0x2000000`, enables `0x100a2c` bits 31 (`OTHER_FAULT_NOTIFY`), 29 (`NONREPLAYABLE_FAULT_NOTIFY`), and 30 (`NONREPLAYABLE_OVERFLOW`), copies buffered packets into a shadow queue for UVM/RM handling (`kgmmuServiceNonReplayableFault_GV100`), and falls back to the PRI fault latch (`0x100e4c..0x100e60`, `kgmmuServicePriFaults_GV100` `bNonReplayBufDis` path) whenever buffer 0 is disabled (or for BAR1/BAR2/IFB/PRI faults).
-- **nvdriver**: Keeps GV100 non-replayable fault buffer queue 0 (`0x100e34` bit 31) disabled, enables `NV_PMC_INTR_0` `PMC_BIT_HUB` (`bit 9`) plus `NV_PFB_NISO_INTR_EN_SET` (`0x100a2c`) bits `31 | 29` (`GV100_HUB_NON_REPLAYABLE_INTR_MASK`, keeping replayable bit 27 masked for the UVM poller), and drains latched faults directly from `0x100e4c..0x100e60` into the per-GPU deferred Xid 31 RC worker (`FatalFaultBatch` -> `nv_rs_pgraph_rc_work_fn` -> `rc_recover_by_instance`).
-- **Why**: Matches stock's `kgmmuServicePriFaults_GV100` `bNonReplayBufDis` recovery contract without allocating and wiring the full hidden-BAR2 fault buffer 0 + RM shadow ring + UVM `nvUvmInterfaceGetNonReplayableFaults` bridge: while HUB notifications remain armed, a non-replayable fault wakes the threaded IRQ handler, which records the faulting instance pointer before W1C-clearing `VALID`, and the deferred RC worker resolves whether that channel instance is still live, runs Xid 31 RC recovery, and logs unattributable faults. (If a HUB latch stays stuck and the storm breaker masks `PMC_BIT_HUB`, or HUB is temporarily masked while the deferred RC ring has no capacity, later faults cannot wake the handler through that mask until HUB is restored.)
-- **Stock's likely reason**: Guess: stock uses fault buffer queue 0 so UVM can service recoverable non-replayable faults (such as CE copy-engine faults on managed memory) in batches without losing packets when multiple engines fault concurrently before RM reads the single-entry PRI latch.
-- **Suspect it when**: A GV100 workload triggers a burst of simultaneous non-replayable faults across multiple engines (only the PRI latch's active entry is preserved while `MMU_FAULT_STATUS.DROPPED_*` bits record overflows) or expects UVM to migrate/service recoverable CE non-replayable faults rather than RC-recovering the channel with Xid 31.
-- **Code**: `src/nvidia/src/gpu/gv100_irq_service.rs` (`GV100_HUB_NON_REPLAYABLE_INTR_MASK`, `StormGuardedServicer::thread_service_into_with_sink`), `src/nvidia/kernel/rmapi_engine.rs` (`queue_gv100_non_replayable_mmu_fault`, comment `stock divergence SD-2209`).
-- **Status**: Open.
-
 ### SD-239: Tesla P4 (GP104) subdevice non-stall events accept OS events only
 
 - **Stock:** 580.178.04 `eventConstruct_IMPL` accepts kernel-callback non-stall events (`0x78`/`0x7e`) and engine indices beyond the GP104 PF dispatch table.
@@ -6138,4 +6123,13 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** stock's unified `IntrService` table handles kernel callbacks and broader engine lists on every chip.
 - **Suspect it when:** a kernel client on Tesla P4 gets `NOT_SUPPORTED` when registering a `FLAG_NONSTALL_INTR` callback or an unrouted engine index.
 - **Code:** `src/nvidia/src/rmapi/event.rs` (`Source::SubdeviceOsNonstall`, `Table::construct`), `src/nvidia/src/rmapi/gpu.rs` (`event`).
+
+### SD-279: `0x20801208` (`NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND`) validates arguments and returns OK on pre-GSP GPUs without binding a separate ZCULL ctxsw buffer pointer
+
+- **Stock:** `_nv058155rm` forwards `0x20801208` to `0x20800a04` (`_nv057917rm` -> `_nv031771rm`), which resolves `(hClient, hChannel)`, checks the ZCULL bind mode (`1` or `2`), and binds the caller's ZCULL context-switch buffer virtual address in the graphics context image.
+- **nvdriver:** On pre-GSP GPUs, `0x20801208` validates `params.len() >= 24`, `hClient != 0` (else `NOT_SUPPORTED`), channel existence in `self.classes.channels` (else `INVALID_OBJECT_HANDLE`), and `zcull_mode` in `{1, 2}` (else `INVALID_ARGUMENT`), then returns `status::OK` without writing the separate ZCULL ctxsw buffer pointer into the GR context image.
+- **Why:** Vulkan `vkCreateDevice` calls `0x20801208` on Pascal after allocating its `0xc197` 3D object; full ZCULL ctxsw buffer binding into the GR context image is not yet implemented on pre-GSP GPUs.
+- **Stock's likely reason:** Allowing per-channel ZCULL state save/restore during graphics context switches.
+- **Suspect it when:** ZCULL-dependent Vulkan/OpenGL rendering corrupts across concurrent graphics context switches on pre-GSP GPUs.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`ctrl_ext6::CMD_GR_1208` arm, comment `stock divergence SD-279`).
 - **Status:** open.

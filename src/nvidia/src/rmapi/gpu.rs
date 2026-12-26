@@ -21376,6 +21376,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ctrl_ext6::CMD_GR_120F if matches!(gpu.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) => {
                 gr_sm_to_gpc_tpc(gpu, params)
             }
+            // `0x20801208` (`_nv058155rm` -> `_nv057917rm` -> `_nv031771rm`,
+            // `NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND`): validate parameters on pre-GSP GPUs
+            // without programming the separate ZCULL ctxsw buffer pointer (stock divergence SD-279).
+            ctrl_ext6::CMD_GR_1208 if !gpu.uses_gsp_rm() => {
+                if params.len() < 24 {
+                    status::INVALID_PARAM_STRUCT
+                } else {
+                    let h_client = get(params, 0);
+                    let h_channel = get(params, 4);
+                    let zcull_mode = get(params, 16);
+                    if h_client == 0 {
+                        status::NOT_SUPPORTED
+                    } else if self.classes.channels.channel(h_client, h_channel).is_none() {
+                        status::INVALID_OBJECT_HANDLE
+                    } else if zcull_mode != 1 && zcull_mode != 2 {
+                        status::INVALID_ARGUMENT
+                    } else {
+                        status::OK
+                    }
+                }
+            }
             // `_nv057670rm`: LTC mask and count, slice mask and count of partition `params[0]`.
             ctrl_ext6::CMD_FB_1328
                 if params.len() >= 20 && matches!(gpu.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) =>

@@ -678,7 +678,9 @@ fn gpu_016c(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x00801707` (`_nv022185rm`): `u32@0 == 0` -> `INVALID_ADDRESS`, `0xffffffff` -> `INVALID_ARGUMENT`,
+/// `0x00801707` (`_nv022185rm` -> `_nv022186rm`, `NV0080_CTRL_CMD_FIFO_GET_ENGINE_CONTEXT_PROPERTIES`):
+/// `u32@0 == 0` -> `INVALID_ADDRESS`, `0xffffffff` -> `INVALID_ARGUMENT`, engine 8 (`GRAPHICS_ZCULL`,
+/// `_nv032909rm` -> `_nv033155rm`) -> `alignment = 0x1000`, `size = 0x000a_0800` (Pascal GP104 stock capture),
 /// else `NOT_SUPPORTED`.
 #[inline(never)]
 fn dev_fifo_1707(params: &mut [u8]) -> NvStatus {
@@ -688,6 +690,11 @@ fn dev_fifo_1707(params: &mut [u8]) -> NvStatus {
     match get_u32(params, 0) {
         0 => status::INVALID_ADDRESS,
         0xffff_ffff => status::INVALID_ARGUMENT,
+        engine_id if (engine_id & 0x1f) == 8 => {
+            put_u32(params, 4, 0x1000);
+            put_u32(params, 8, 0x000a_0800);
+            status::OK
+        }
         _ => status::NOT_SUPPORTED,
     }
 }
