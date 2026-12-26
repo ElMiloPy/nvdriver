@@ -787,6 +787,18 @@ fn run_gp104_sec2_acr(
     if let Ok(wpr_end) = guard.write(0x100_cd4, 3).and_then(|()| guard.read(0x100_cd4)) {
         unsafe { nv_rs_bringup_note(pci, 0x4449_0023, wpr_end) };
     }
+    if let Ok(fecs_sctl) = guard.read(0x40_9240) {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0024, fecs_sctl) };
+    }
+    if let Ok(pmu_sctl) = guard.read(0x10_a240) {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0025, pmu_sctl) };
+    }
+    if let Ok(gpccs_sctl) = guard.read(0x41_a240) {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0027, gpccs_sctl) };
+    }
+    if let Ok(ctxsw_rst) = guard.read(0x40_9614) {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0028, ctxsw_rst) };
+    }
     Ok(code)
 }
 
@@ -2766,6 +2778,12 @@ pub(crate) fn gp10x_acr_load(
             let _ = guard.read(0x200);
         }
     }
+    // Release FECS/GPCCS ctxsw reset (_nv033330rm) so eager LS bootstrap can
+    // scrub and load FECS and GPCCS inside WPR1.
+    let _ = guard.write(0x40_9614, 0x70);
+    let _ = guard.read(0x40_9614);
+    let _ = guard.write(0x40_9614, 0x770);
+    let _ = guard.read(0x40_9614);
     let wpr = stage_gp104_wpr_shadow(guard, pack, ws, vram_bytes);
     if let Some(region) = wpr {
         if nv_rs_core::gpu::gp106_acr::records_present(pack)
