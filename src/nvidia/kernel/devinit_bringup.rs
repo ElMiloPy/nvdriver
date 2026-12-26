@@ -2826,15 +2826,31 @@ struct Gp104FbqIo<'a> {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+impl Gp104FbqIo<'_> {
+    fn map_reg(offset: u32) -> u32 {
+        use nv_rs_core::gpu::pmu_fbq;
+        match offset {
+            pmu_fbq::HPQ_HEAD => 0x10_a4a0,
+            pmu_fbq::LPQ_HEAD => 0x10_a4a4,
+            _ => offset,
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 impl nv_rs_core::gpu::pmu_fbq::Io for Gp104FbqIo<'_> {
     type Timeout = u32;
 
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.guard.read(offset).map_err(|_| NvStatus(0xffff))
+        self.guard
+            .read(Self::map_reg(offset))
+            .map_err(|_| NvStatus(0xffff))
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.guard.write(offset, value).map_err(|_| NvStatus(0xffff))
+        self.guard
+            .write(Self::map_reg(offset), value)
+            .map_err(|_| NvStatus(0xffff))
     }
 
     fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
@@ -2969,6 +2985,10 @@ fn run_gp104_pmu_fbq_bootstrap(
     unsafe { nv_rs_bringup_note(pci, 0x4449_0060, init_code) };
     if init_res != Ok(NvStatus::OK) {
         return;
+    }
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4449_0063, io.guard.read(0x10_a4a0).unwrap_or(0));
+        nv_rs_bringup_note(pci, 0x4449_0064, io.guard.read(0x10_a800).unwrap_or(0));
     }
     let fecs_res = transport.falcon_request(&mut io, pmu_fbq::FALCON_FECS, 0, (1, 0));
     let fecs_code = match fecs_res {
