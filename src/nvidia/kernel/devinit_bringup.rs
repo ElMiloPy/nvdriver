@@ -397,7 +397,7 @@ fn stage_gp104_wpr_shadow(
         &mut *composed
     };
     if wpr_blob::Firmware::Gp104
-        .compose_eager_graphics_into(
+        .compose_into(
             pack,
             &inputs,
             ws,
@@ -798,6 +798,9 @@ fn run_gp104_sec2_acr(
     }
     if let Ok(ctxsw_rst) = guard.read(0x40_9614) {
         unsafe { nv_rs_bringup_note(pci, 0x4449_0028, ctxsw_rst) };
+    }
+    if let Ok(pmu_cpuctl) = guard.read(0x10_a100) {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0029, pmu_cpuctl) };
     }
     Ok(code)
 }
