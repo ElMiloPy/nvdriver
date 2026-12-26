@@ -2828,9 +2828,10 @@ fn boot_gp104_pmu_and_bootstrap_gr(
     pci: *mut c_void,
 ) {
     use nv_rs_core::gpu::{
-        gp106_wpr, pmu_dmem, pmu_init, pmu_level, pmu_ls_start, pmu_surface_size, wpr_blob,
+        gp106_wpr, pmu_bar2, pmu_dmem, pmu_init, pmu_level, pmu_ls_start, pmu_surface_size,
+        wpr_blob,
     };
-    use nv_rs_core::mmu::{self, gp106_sec2, Aperture, Architecture, Protection, Pte, K4};
+    use nv_rs_core::mmu::{self, ramin, Aperture, Architecture, Protection, Pte, K4};
 
     let Some(loader_rec) = pack.descriptor(gp106_wpr::PMU_LOADER) else {
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0008) };
@@ -2912,24 +2913,53 @@ fn boot_gp104_pmu_and_bootstrap_gr(
         pmu_vaspace_fb + 0x5000,
     ];
     let pt1_phys = pmu_vaspace_fb + 0x6000;
-    let Ok(mapping) = gp106_sec2::Mapping::new(pages, pmu_surface_fb, 0x1f_f000) else {
-        unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0004) };
-        return;
-    };
     let table = vaspace_buf.as_mut_slice();
-    if mapping.prepare(&mut table[..gp106_sec2::STORAGE_BYTES]).is_err() {
-        unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0005) };
-        return;
-    }
     let put_u64 = |buf: &mut [u8], pos: usize, val: u64| {
         for i in 0..8usize {
             buf[pos + i] = (val >> (i * 8)) as u8;
         }
     };
-    // PD0[1] (dual small-table entry at page 4, offset 16 + 8 = 24) points to PT1.
-    put_u64(table, 4 * K4 as usize + 24, ((pt1_phys >> 12) << 8) | 2);
+    put_u64(table, 0x208, pmu_bar2::VA_LIMIT);
+    let Ok(pdb) = ramin::encode_pdb(
+        Some(ramin::RootDescriptor {
+            dma_address: pages[1],
+            aperture: ramin::Aperture::Video,
+            volatile: false,
+        }),
+        ramin::Target::Base,
+        false,
+        ramin::BaseFeatures {
+            version2: true,
+            big_page_64k: true,
+        },
+    ) else {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0004) };
+        return;
+    };
+    if pdb.apply_unpublished(&mut table[..K4 as usize]).is_err() {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0005) };
+        return;
+    }
+    for parent in 1..=3usize {
+        put_u64(
+            table,
+            parent * K4 as usize,
+            ((pages[parent + 1] >> 12) << 8) | 2,
+        );
+    }
+    // PD0[32] -> PT0 (0x400_0000..0x420_0000), PD0[33] -> PT1 (0x420_0000..0x440_0000).
+    put_u64(
+        table,
+        4 * K4 as usize + 32 * 16 + 8,
+        ((pages[5] >> 12) << 8) | 2,
+    );
+    put_u64(
+        table,
+        4 * K4 as usize + 33 * 16 + 8,
+        ((pt1_phys >> 12) << 8) | 2,
+    );
     let total_pages = u64::from(pmu_surface_bytes).div_ceil(K4);
-    for page in 511..total_pages {
+    for page in 0..total_pages {
         let Ok(entry) = mmu::encode_pte(
             Architecture::Pascal,
             Pte {
@@ -2944,7 +2974,12 @@ fn boot_gp104_pmu_and_bootstrap_gr(
             unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_000c) };
             return;
         };
-        put_u64(table, 6 * K4 as usize + ((page - 511) * 8) as usize, entry);
+        let slot = if page < 512 {
+            5 * K4 as usize + (page * 8) as usize
+        } else {
+            6 * K4 as usize + ((page - 512) * 8) as usize
+        };
+        put_u64(table, slot, entry);
     }
     if pramin_write_and_flush(guard, pmu_vaspace_fb, table).is_err() {
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0005) };
@@ -2984,12 +3019,22 @@ fn boot_gp104_pmu_and_bootstrap_gr(
         unsafe { nv_rs_os_busy_us(1) };
     }
     let _ = guard.write(pmu_ls_start::IRQSCLR, pmu_ls_start::IRQ_CONTEXT_SWITCH);
+    let _ = guard.write(0x100_cb8, (((pmu_vaspace_fb >> 12) as u32) << 4) | 1);
+    let _ = guard.write(0x100_cbc, pmu_bar2::INVALIDATE_SPACE);
+    for _ in 0..10_000u32 {
+        if let Ok(v) = guard.read(0x100_cbc) {
+            if v & 0x8000_0000 == 0 {
+                break;
+            }
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
 
     let hwcfg = guard.read(0x10_a108).unwrap_or(0);
     let dmem_bytes = wpr_blob::dmem_bytes(hwcfg);
     let args = pmu_ls_start::Arguments {
         cpu_frequency_hz: 405_000_000,
-        surface_address: gp106_sec2::VA,
+        surface_address: pmu_bar2::VA_START,
         surface_params: (pmu_ls_start::DMA_INDEX_VIRTUAL << 29) | pmu_surface_bytes,
         flags: 0,
         word_cb0: 0,
