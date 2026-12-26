@@ -3031,6 +3031,18 @@ fn boot_gp104_pmu_and_bootstrap_gr(
             nv_rs_bringup_note(pci, 0x4449_0039, guard.read(0x10_a044).unwrap_or(0));
             nv_rs_bringup_note(pci, 0x4449_003a, guard.read(0x10_a0dc).unwrap_or(0));
             nv_rs_bringup_note(pci, 0x4449_003b, guard.read(0x10_a0d0).unwrap_or(0));
+            let trace_idx = guard.read(0x10_a148).unwrap_or(0);
+            nv_rs_bringup_note(pci, 0x4449_003c, trace_idx);
+            let _ = guard.write(0x10_a148, 0);
+            nv_rs_bringup_note(pci, 0x4449_003d, guard.read(0x10_a14c).unwrap_or(0));
+            let _ = guard.write(0x10_a148, 1);
+            nv_rs_bringup_note(pci, 0x4449_0044, guard.read(0x10_a14c).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_003e, guard.read(0x10_a104).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_003f, guard.read(0x10_a10c).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_0040, guard.read(0x10_a008).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_0041, guard.read(0x10_a054).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_0042, guard.read(0x10_a480).unwrap_or(0));
+            nv_rs_bringup_note(pci, 0x4449_0043, guard.read(0x10_ac0c).unwrap_or(0));
         }
         return;
     }
