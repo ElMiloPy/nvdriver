@@ -19,8 +19,6 @@ mod bar2_io;
 mod clock;
 #[path = "../../src/nvidia/kernel/device_software.rs"]
 mod device_software;
-#[path = "../../src/nvidia/kernel/devinit_bringup.rs"]
-mod devinit_bringup;
 #[path = "../../src/nvidia/kernel/dma.rs"]
 mod dma;
 #[path = "../../src/nvidia/kernel/fifo_bringup.rs"]

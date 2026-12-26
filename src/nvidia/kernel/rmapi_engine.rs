@@ -16128,7 +16128,7 @@ mod tests {
         let mut pool = Box::new(LiveEnginePool::new());
         if gp100 {
             let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-            let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
+            let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false, None);
             assert_eq!(active, Ok(()));
             // Nothing starts this ring yet, so the test does.
             let engine = &mut pool.engines[0];
@@ -16151,7 +16151,7 @@ mod tests {
     fn start_again(pool: &mut LiveEnginePool, mock: &MockPraminGuard, gp100: bool) -> Result<(), i32> {
         if gp100 {
             let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-            return pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
+            return pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false, None);
         }
         let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
         let (plan, table) = (test_gv100_bar2_plan(), RmTable::new_in());
@@ -17039,7 +17039,7 @@ mod tests {
             let mut pool = LiveEnginePool::new();
             if let Some(chip) = chip {
                 let profile = legacy_hal::chip::profile_for_chip(chip);
-                let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
+                let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false, None);
                 assert_eq!(active, Ok(()));
             } else {
                 activate_gv100(&mut pool, &mock, &RmTable::new_in());
@@ -27822,7 +27822,7 @@ mod tests {
         }
         // A Pascal GPU that gets the slot later starts without the list.
         let gp100 = nv_rs_core::gpu::legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-        e.activate_legacy(G, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false).unwrap();
+        e.activate_legacy(G, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None).unwrap();
         assert_eq!(e.retired_pages.block_below(top, 0x1000, 0x1000, 0), Some(page));
         pool.clear_and_free();
     }
@@ -28744,7 +28744,7 @@ mod tests {
             for round in 0..2 {
                 if gp104 {
                     let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp104);
-                    let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
+                    let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false, None);
                     assert_eq!(active, Ok(()));
                 } else {
                     activate_gv100(&mut pool, &mock, &RmTable::new_in());

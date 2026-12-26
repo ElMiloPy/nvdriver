@@ -182,6 +182,19 @@ pub(crate) struct DevinitIo<'a, R = LockedGpuRegisters> {
     pci: *mut c_void,
 }
 
+impl<'a, R> DevinitIo<'a, R> {
+    pub(crate) fn new(guard: &'a mut R) -> Self {
+        Self {
+            guard,
+            monotonic_timeout: true,
+            dma: None,
+            image: None,
+            vaspace_fb: None,
+            pci: core::ptr::null_mut(),
+        }
+    }
+}
+
 impl<R: RegisterIo> DevinitIo<'_, R> {
     fn system_memory(&mut self, bytes: u64) -> Option<(Backing, DeviceMapping)> {
         let dma = self.dma.as_mut()?;
@@ -3568,6 +3581,35 @@ pub(crate) fn prepare_gp104_golden(
 /// present, or fall back to the PMU launcher. Returns `0` on success.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
+/// Query FECS golden context size on GP104 after SEC2 ACR Load via CTXSW_MAILBOX(0)
+/// (`0x40_9800`) instead of `FALCON_MAILBOX0` (`0x40_9040`), polling up to 10 ms.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn gp104_discover_fecs_ctx_size(guard: &mut LockedGpuRegisters) -> u64 {
+    let _ = guard.write(0x40_9800, 0);
+    let _ = guard.write(0x40_9500, 0);
+    let _ = guard.write(
+        0x40_9504,
+        nv_rs_core::gpu::legacy_hal::pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE,
+    );
+    let mut fecs_size = guard.read(0x40_9800).unwrap_or(0);
+    if fecs_size == 0 {
+        for _ in 0..1000u32 {
+            // SAFETY: constant delay microsecond wait with no pointer arguments.
+            unsafe { nv_rs_os_busy_us(10) };
+            let v = guard.read(0x40_9800).unwrap_or(0);
+            if v != 0 {
+                fecs_size = v;
+                break;
+            }
+        }
+    }
+    if fecs_size >= 0x1000 && fecs_size != u32::MAX && (fecs_size & 0xffff_0000) != 0xbadf_0000 {
+        u64::from(fecs_size)
+    } else {
+        0x18_0000
+    }
+}
+
 pub(crate) fn gp10x_acr_load(
     guard: &mut LockedGpuRegisters,
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,

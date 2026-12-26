@@ -2183,9 +2183,7 @@ fn run_acr_unload(
             return Err(-5);
         }
 
-        let mut io = DevinitIo {
-            guard: &mut guard,
-        };
+        let mut io = DevinitIo::new(&mut guard);
         let mut flcn_state = acr_unload::PmuFalcon {
             byte_3aa: true,
             byte_3bb: true,

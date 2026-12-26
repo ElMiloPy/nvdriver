@@ -3126,8 +3126,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // the PRAMIN window. `cold_post_if_needed` returns at once when
     // the 0x2240c posted bit is set, and POSTs otherwise, as the
     // first-open stages path does.
-    if let Err(error) = crate::devinit_bringup::cold_post_if_needed(&mut guard, Some(&legacy_fw))
-    {
+    #[cfg(not(nv_rs_edu_guest))]
+    if let Err(error) = crate::devinit_bringup::cold_post_if_needed(&mut guard, Some(&legacy_fw)) {
         return Err(error);
     }
 
@@ -3341,9 +3341,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 #[cfg(not(nv_rs_edu_guest))]
                                 {
                                     let result = crate::devinit_bringup::gp10x_acr_load(
-                                        &mut guard, &pack, vram_bytes,
+                                        &mut guard,
+                                        &pack,
+                                        vram_bytes.unwrap_or(eligible_bytes),
                                     );
-                                    acr = Some(result);
+                                    acr = Some(result.map(|()| 0));
                                     gp10x_acr_ran = true;
                                 }
                                 #[cfg(nv_rs_edu_guest)]
@@ -3418,31 +3420,18 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let gp104_golden: Option<()> = None;
         let main_ctx_size = if let Some(sz) = netlist_ctx_size {
             sz
-        } else if profile.id == ChipId::Gp104 && gp10x_acr_ran {
-            let _ = guard.write(0x40_9800, 0);
-            let _ = guard.write(0x40_9500, 0);
-            let _ = guard.write(0x40_9504, pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE);
-            let mut fecs_size = guard.read(0x40_9800).unwrap_or(0);
-            if fecs_size == 0 {
-                for _ in 0..1000u32 {
-                    unsafe { nv_rs_os_busy_us(10) };
-                    let v = guard.read(0x40_9800).unwrap_or(0);
-                    if v != 0 {
-                        fecs_size = v;
-                        break;
-                    }
-                }
-            }
-            if fecs_size >= 0x1000
-                && fecs_size != u32::MAX
-                && (fecs_size & 0xffff_0000) != 0xbadf_0000
-            {
-                u64::from(fecs_size)
-            } else {
-                0x18_0000
-            }
         } else {
-            pre_gsp_boot::discover_fecs_ctx_size(|ops| exec_legacy_mmio_ops(&mut guard, ops))?
+            #[cfg(not(nv_rs_edu_guest))]
+            if profile.id == ChipId::Gp104 && gp10x_acr_ran {
+                crate::devinit_bringup::gp104_discover_fecs_ctx_size(&mut guard)
+            } else {
+                pre_gsp_boot::discover_fecs_ctx_size(|ops| exec_legacy_mmio_ops(&mut guard, ops))?
+            }
+            #[cfg(nv_rs_edu_guest)]
+            {
+                let _ = gp10x_acr_ran;
+                pre_gsp_boot::discover_fecs_ctx_size(|ops| exec_legacy_mmio_ops(&mut guard, ops))?
+            }
         };
         unsafe {
             nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);

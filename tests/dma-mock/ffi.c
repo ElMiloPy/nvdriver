@@ -249,7 +249,7 @@ static int fixture_gp104_read(u64 offset,u32 *value)
  if(offset==0x87100){*value=fixture_gp104_sec2_halted?0x10:0;return 0;}
  if(offset==0x87004){*value=fixture_gp104_sec2_irq;return 0;}
  if(offset==0x100cbc){*value=0;return 0;}
- if(offset==0x100cd4){*value=fixture_gp104_wpr_words[fixture_gp104_wpr_idx&3];return 0;}
+ if(offset==0x100cd4){u32 w=fixture_gp104_wpr_words[fixture_gp104_wpr_idx&3];*value=(w==0xffffffffu||(w>>20)==0xbadu)?w:((w&~0xfu)|(fixture_gp104_wpr_idx&0xfu));return 0;}
  if(offset==0x1700){*value=fixture_gp104_pramin_win;return 0;}
  if(offset>=0x700000 && offset<0x800000){*value=0;return 0;}
  if(offset==0x12006c || offset==0x1221fc || offset==0x10a3c0){*value=0;return 0;}
