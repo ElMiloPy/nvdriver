@@ -3037,12 +3037,19 @@ fn boot_gp104_pmu_and_bootstrap_gr(
         _ => 405_000,
     };
     let cpu_frequency_hz = clock_khz.wrapping_mul(1000);
-    unsafe { nv_rs_bringup_note(pci, 0x4449_0045, cpu_frequency_hz) };
+    let _ = guard.read(0x13_73a0);
+    let fuse_21c04 = guard.read(0x2_1c04).unwrap_or(1);
+    let flags = if fuse_21c04 & 1 == 0 { 4 } else { 0 };
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4449_0045, cpu_frequency_hz);
+        nv_rs_bringup_note(pci, 0x4449_0055, flags);
+        nv_rs_bringup_note(pci, 0x4449_0056, fuse_21c04);
+    }
     let args = pmu_ls_start::Arguments {
         cpu_frequency_hz,
         surface_address: pmu_bar2::VA_START,
         surface_params: (pmu_ls_start::DMA_INDEX_VIRTUAL << 29) | pmu_surface_bytes,
-        flags: 0,
+        flags,
         word_cb0: 0,
     }
     .to_bytes();
@@ -3132,6 +3139,13 @@ fn boot_gp104_pmu_and_bootstrap_gr(
             nv_rs_bringup_note(pci, 0x4449_0051, guard.read(0x9400).unwrap_or(0));
             let _ = guard.write(0x10_a1c0, (args_off & 0xfffc) | (1 << 25));
             nv_rs_bringup_note(pci, 0x4449_0052, guard.read(0x10_a1c4).unwrap_or(0));
+            for i in 0..4u32 {
+                nv_rs_bringup_note(
+                    pci,
+                    0x4449_0057 + i,
+                    guard.read(0x10_a740 + i * 4).unwrap_or(0),
+                );
+            }
         }
         let mut msgq_probe = [0u8; 4];
         let mut window = nv_rs_core::mmu::pramin::Window::new();
