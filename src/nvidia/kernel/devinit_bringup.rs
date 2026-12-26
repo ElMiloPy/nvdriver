@@ -414,6 +414,9 @@ fn stage_gp104_wpr_shadow(
     if len == 0 || len > WPR_BYTES as usize || region_bytes == 0 || region_bytes > WPR_BYTES {
         return None;
     }
+    if pramin_write_and_flush(guard, primary, &wpr_blob_buf.as_mut_slice()[..len]).is_err() {
+        return None;
+    }
     if pramin_write_and_flush(guard, shadow, &wpr_blob_buf.as_mut_slice()[..len]).is_err() {
         return None;
     }
@@ -771,6 +774,18 @@ fn run_gp104_sec2_acr(
     }
     if let Ok(mailbox) = guard.read(acr_load::SEC2_BASE + 0x040) {
         unsafe { nv_rs_bringup_note(pci, 0x4449_0011, mailbox) };
+    }
+    if let Ok(mailbox1) = guard.read(acr_load::SEC2_BASE + 0x044) {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0017, mailbox1) };
+    }
+    if let Ok(idlestate) = guard.read(acr_load::SEC2_BASE + 0x04c) {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0018, idlestate) };
+    }
+    if let Ok(wpr_start) = guard.write(0x100_cd4, 2).and_then(|()| guard.read(0x100_cd4)) {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0022, wpr_start) };
+    }
+    if let Ok(wpr_end) = guard.write(0x100_cd4, 3).and_then(|()| guard.read(0x100_cd4)) {
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0023, wpr_end) };
     }
     Ok(code)
 }
@@ -2739,11 +2754,15 @@ pub(crate) fn gp10x_acr_load(
         }
     };
     let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
-    // Ensure PGRAPH (0x200 bit 0x1000) is out of reset before ACR Load
-    // when staging WPR1 graphics Falcons.
+    // Ensure PGRAPH (0x200 bit 0x1000) and SEC2 are out of reset before
+    // reading SEC2 HWCFG for WPR1 staging and ACR Load.
     if let Ok(pmc) = guard.read(0x200) {
-        if pmc & 0x1000 == 0 {
-            let _ = guard.write(0x200, pmc | 0x1000);
+        let sec2_mask = nv_rs_core::gpu::gp106_sec2_inputs::read(guard)
+            .map(|sec2| sec2.enable_mask)
+            .unwrap_or(0);
+        let want = pmc | 0x1000 | sec2_mask;
+        if want != pmc {
+            let _ = guard.write(0x200, want);
             let _ = guard.read(0x200);
         }
     }
