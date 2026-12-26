@@ -7979,6 +7979,21 @@ impl LiveEngine {
         let mut recovery_ran = false;
         let mut gr_idle_clean = true;
         if self.active && !self.pci.is_null() {
+            if self.arch_mode.is_pascal() && self.used_runlists != 0 {
+                unsafe {
+                    nv_rs_bringup_note(self.pci, 0x4c47_00e0, self.rd32(0x2100));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00e1, self.rd32(0x259c));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00e2, self.rd32(0x2630));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00e3, self.rd32(0x2640));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00e4, self.rd32(0x3080));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00e5, self.rd32(0x4_0108));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00e6, self.rd32(0x40_0100));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00e7, self.rd32(0x40_0700));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00e8, self.rd32(0x40_9b00));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00e9, self.rd32(0x10_0e60));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00ea, self.rd32(0x12d0));
+                }
+            }
             // Exact `_nv028267rm` teardown order (0x20 -> 0x10 -> 0x08/0x04 -> 0x01):
             // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
             for &ch in self.tracked_channels.as_slice() {
@@ -9167,6 +9182,24 @@ impl LiveEngine {
                 }
                 self.flush_bus();
             }
+        }
+        if profile.id == ChipId::Gp104 && gp10x_golden.is_some() {
+            let _ = nv_rs_core::fifo::init::initialize_bif_fifo_shadow(self);
+            let _ = nv_rs_core::fifo::init::initialize_interrupts(
+                self,
+                nv_rs_core::fifo::init::interrupt_masks(false, false),
+            );
+            let pbdma_count = (self.rd32(u64::from(nv_rs_core::fifo::init::PBDMA_COUNT_REG)) & 0xff)
+                .min(nv_rs_core::fifo::init::MAX_PBDMAS) as u8;
+            if pbdma_count != 0 {
+                let _ = nv_rs_core::fifo::init::initialize_pbdma_interrupts(self, pbdma_count);
+            }
+            self.wr32(
+                u64::from(nv_rs_core::fifo::load::CONTEXT_SWITCH_TIMEOUT),
+                nv_rs_core::fifo::load::DEFAULT_CONTEXT_SWITCH_TIMEOUT,
+            );
+            self.wr32(SCHED_DISABLE_REG, 0);
+            self.flush_bus();
         }
         self.active = true;
         self.start_pex_util_counters();
