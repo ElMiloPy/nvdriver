@@ -75,9 +75,14 @@ const NV_PDISP_CHNCTL_CORE: u32 = 0x0061_0490;
 const NV_PDISP_CHNCTL_BASE_0: u32 = 0x0061_04a0;
 const NV_PDISP_CHNCTL_CURS_0: u32 = 0x0061_0560;
 const NV_PDISP_CHNCTL_STRIDE: u32 = 0x10;
+/// Maxwell1 `v02_01` `PBCTL0/1/2` (`_nv023498rm`).
 const NV_PDISP_PBBASE_0: u32 = 0x0061_0494;
 const NV_PDISP_PBLIMIT_0: u32 = 0x0061_0498;
 const NV_PDISP_PBCTL2_0: u32 = 0x0061_049c;
+/// Maxwell2/Pascal `v02_05`/`v02_08` `PBCTL0/1/2` (`_nv023499rm`).
+const NV_PDISP_V0205_PBBASE_0: u32 = 0x0061_1494;
+const NV_PDISP_V0205_PBLIMIT_0: u32 = 0x0061_1498;
+const NV_PDISP_V0205_PBCTL2_0: u32 = 0x0061_149c;
 const NV_UDISP_EVO_USER_BASE: u32 = 0x0064_0000;
 const NV_UDISP_EVO_USER_STRIDE: u32 = 0x0000_1000;
 
@@ -922,10 +927,21 @@ pub(crate) unsafe fn alloc_channel(
             return Some(NV_ERR_INVALID_ARGUMENT);
         }
         let ch_off = u32::from(ch_num) * NV_PDISP_CHNCTL_STRIDE;
+        let (pbbase_reg, pblimit_reg, pbctl2_reg) =
+            match ArchFamily::from_boot0_arch((slot.boot0 >> 20) & 0x1ff) {
+                Some(ArchFamily::Maxwell1) => {
+                    (NV_PDISP_PBBASE_0, NV_PDISP_PBLIMIT_0, NV_PDISP_PBCTL2_0)
+                }
+                _ => (
+                    NV_PDISP_V0205_PBBASE_0,
+                    NV_PDISP_V0205_PBLIMIT_0,
+                    NV_PDISP_V0205_PBCTL2_0,
+                ),
+            };
         let pbbase = (((pb_phys >> 12) as u32) << 4) | 3; // SYS_MEM_COH = 3 (_nv022648rm)
-        let _ = io.write32(NV_PDISP_PBBASE_0 + ch_off, pbbase);
-        let _ = io.write32(NV_PDISP_PBLIMIT_0 + ch_off, 0x0001_0000);
-        let _ = io.write32(NV_PDISP_PBCTL2_0 + ch_off, h_client & 0x3fff);
+        let _ = io.write32(pbbase_reg + ch_off, pbbase);
+        let _ = io.write32(pblimit_reg + ch_off, 0x0001_0000);
+        let _ = io.write32(pbctl2_reg + ch_off, h_client & 0x3fff);
         let _ = io.write32(
             NV_UDISP_EVO_USER_BASE + u32::from(ch_num) * NV_UDISP_EVO_USER_STRIDE,
             0,

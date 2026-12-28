@@ -2368,13 +2368,15 @@ static bool evo_service_sv_and_wait_idle(struct nv_rs_kms_device *dev,
 		if (cur_get == target_put)
 			return true;
 		if (dev->disp_fe)
-			pr_warn_ratelimited("nvidia_rs_modeset: evo wait_idle timeout put=%u get=0x%08x disp=0x%08x sv=0x%08x err=0x%08x exc0=0x%08x exc1=0x%08x\n",
+			pr_warn_ratelimited("nvidia_rs_modeset: evo wait_idle timeout put=%u get=0x%08x disp=0x%08x sv=0x%08x iexc=0x%08x exc0=0x%08x arg0=0x%08x exc1=0x%08x arg1=0x%08x\n",
 					    target_put, cur_get,
 					    readl(dev->disp_fe + EVO_FE_INTR_DISPATCH),
 					    readl(dev->disp_fe + EVO_FE_INTR_SV),
-					    readl(dev->disp_fe + 0x10084U),
-					    readl(dev->disp_fe + 0x10420U),
-					    readl(dev->disp_fe + 0x10424U));
+					    readl(dev->disp_fe + 0x1009cU),
+					    readl(dev->disp_fe + 0x111f0U),
+					    readl(dev->disp_fe + 0x111f4U),
+					    readl(dev->disp_fe + 0x111fcU),
+					    readl(dev->disp_fe + 0x11200U));
 		return false;
 	}
 }
