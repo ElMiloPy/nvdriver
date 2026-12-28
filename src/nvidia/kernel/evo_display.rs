@@ -42,13 +42,20 @@ const NOTE_EVO_DISP_CONN: u32 = 0x4556_0002;
 const NOTE_EVO_DISP_EDID: u32 = 0x4556_0003;
 const NOTE_EVO_DISP_EDID_ERR: u32 = 0x4556_0004;
 
-/// `NV_PMGR_HYBRID_PADCFG(aux_port)` (`0x0000_e4f8 + aux_port * 0x50`, REA `_nv026227rm`).
-const NV_PMGR_HYBRID_PADCFG_BASE: u32 = 0x0000_e4f8;
-const HYBRID_PADCFG_PWRDOWN: u32 = 1 << 16;
+/// Maxwell `NV_PMGR_HYBRID_PADCFG(aux_port)` (`0x0000_e4f8 + aux_port * 0x50`, REA `_nv026227rm`).
+const MAXWELL_HYBRID_PADCFG_BASE: u32 = 0x0000_e4f8;
+/// Maxwell `NV_PMGR_HYBRID_PADCTL(aux_port)` (`0x0000_e500 + aux_port * 0x50`, REA `_nv026271rm`).
+const MAXWELL_HYBRID_PADCTL_BASE: u32 = 0x0000_e500;
+const MAXWELL_HYBRID_PAD_MAX_PORTS: u8 = 4;
 
-/// `NV_PMGR_HYBRID_PADCTL(aux_port)` (`0x0000_e500 + aux_port * 0x50`, REA `_nv026271rm`).
-const NV_PMGR_HYBRID_PADCTL_BASE: u32 = 0x0000_e500;
-const NV_PMGR_HYBRID_PADCTL_STRIDE: u32 = 0x50;
+/// Pascal/Volta `NV_PMGR_HYBRID_PADCFG(aux_port)` (`0x0000_d968 + aux_port * 0x50`, REA `_nv026228rm`).
+const PASCAL_HYBRID_PADCFG_BASE: u32 = 0x0000_d968;
+/// Pascal/Volta `NV_PMGR_HYBRID_PADCTL(aux_port)` (`0x0000_d970 + aux_port * 0x50`, REA `_nv026272rm`).
+const PASCAL_HYBRID_PADCTL_BASE: u32 = 0x0000_d970;
+const PASCAL_HYBRID_PAD_MAX_PORTS: u8 = 7;
+
+const HYBRID_PADCFG_PWRDOWN: u32 = 1 << 16;
+const HYBRID_PADCTL_STRIDE: u32 = 0x50;
 const HYBRID_PADCTL_MODE_I2C: u32 = 1 << 0;
 const HYBRID_PADCTL_AUX_INPUT_RCV: u32 = 1 << 1;
 const HYBRID_PADCTL_I2C_INPUT_RCV_MASK: u32 = 0xc000;
@@ -207,18 +214,34 @@ fn alloc_gpu_slot_index(gpu_id: u32) -> Option<usize> {
     None
 }
 
-/// Powers up (`_nv026227rm`) and switches a hybrid DP-AUX/I2C pad into I2C mode (`_nv026271rm`).
-fn set_hybrid_pad_i2c_mode(io: &mut PciRegIo, aux_port: u8) -> Result<(), NvStatus> {
-    if aux_port >= 4 {
+/// Powers up (`_nv026227rm` / `_nv026228rm`) and switches a hybrid DP-AUX/I2C pad into I2C mode
+/// (`_nv026271rm` / `_nv026272rm`).
+fn set_hybrid_pad_i2c_mode(io: &mut PciRegIo, boot0: u32, aux_port: u8) -> Result<(), NvStatus> {
+    let (cfg_base, ctl_base, max_ports) = match ArchFamily::from_boot0_arch((boot0 >> 20) & 0x1ff) {
+        Some(ArchFamily::Maxwell1 | ArchFamily::Maxwell2) => (
+            MAXWELL_HYBRID_PADCFG_BASE,
+            MAXWELL_HYBRID_PADCTL_BASE,
+            MAXWELL_HYBRID_PAD_MAX_PORTS,
+        ),
+        Some(ArchFamily::Pascal | ArchFamily::Volta) => (
+            PASCAL_HYBRID_PADCFG_BASE,
+            PASCAL_HYBRID_PADCTL_BASE,
+            PASCAL_HYBRID_PAD_MAX_PORTS,
+        ),
+        _ => return Ok(()),
+    };
+    if aux_port >= max_ports {
         return Ok(());
     }
-    let cfg_reg = NV_PMGR_HYBRID_PADCFG_BASE + u32::from(aux_port) * NV_PMGR_HYBRID_PADCTL_STRIDE;
+    let cfg_reg = cfg_base + u32::from(aux_port) * HYBRID_PADCTL_STRIDE;
     let cfg = io.read32(cfg_reg)?;
     if (cfg & HYBRID_PADCFG_PWRDOWN) != 0 {
         io.write32(cfg_reg, cfg & !HYBRID_PADCFG_PWRDOWN)?;
-        delay_us(400);
+        let delay_reg = io.read32(cfg_reg + 4)?;
+        let wait_us = (delay_reg & 0xffff).clamp(400, 10_000);
+        delay_us(wait_us);
     }
-    let reg = NV_PMGR_HYBRID_PADCTL_BASE + u32::from(aux_port) * NV_PMGR_HYBRID_PADCTL_STRIDE;
+    let reg = ctl_base + u32::from(aux_port) * HYBRID_PADCTL_STRIDE;
     let v0 = io.read32(reg)?;
     io.write32(reg, v0 | HYBRID_PADCTL_MODE_I2C)?;
     let v1 = io.read32(reg)?;
@@ -261,7 +284,7 @@ fn probe_connected_tmds(slot: &mut EvoGpuDisplay, mask: u32) {
                     if let Some(port) = slot.board.pmgr_i2c_port_for_output(idx) {
                         if pmgr_i2c::pascal_port_locked(&mut io, u32::from(port)).is_none() {
                             if let Some(aux_port) = slot.board.aux_port_for_output(idx) {
-                                let _ = set_hybrid_pad_i2c_mode(&mut io, aux_port);
+                                let _ = set_hybrid_pad_i2c_mode(&mut io, slot.boot0, aux_port);
                             }
                             match pmgr_i2c::i2c_read_edid(
                                 &mut io,
