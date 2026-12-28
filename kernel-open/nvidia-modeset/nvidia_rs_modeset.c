@@ -11064,8 +11064,6 @@ core_modeset_done:
 				NVDISP_WIN_SET_CONTROL,
 				commit->tearing ? NVDISP_WIN_PRESENT_CTRL_IMMEDIATE
 						: NVDISP_WIN_PRESENT_CTRL_NON_TEARING);
-flip_done:
-		;
 	} else if (win_off) {
 		if (kms_is_evo(dev)) {
 			u32 evo_hbase = EVO_HEAD_BASE + head * EVO_HEAD_STRIDE;
