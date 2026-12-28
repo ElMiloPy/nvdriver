@@ -50650,3 +50650,74 @@ fn subdevice_event_routes_tesla_p4_only_to_os_nonstall() {
         assert_eq!(rc, expect_ce4, "{boot0:#x}/{pci_id:#x}");
     }
 }
+
+#[test]
+fn gp104_engine_partner_list() {
+    let mut sub = Gp100Subdevice::with_chip(0x1340_00a1, 0x1be0_10de);
+    let subdevice = sub.subdevice;
+
+    let call = |sub: &mut Gp100Subdevice, engine: u32, class: u32, rq: u32| {
+        let mut p = std::vec![0u8; 144];
+        p[0..4].copy_from_slice(&engine.to_le_bytes());
+        p[4..8].copy_from_slice(&class.to_le_bytes());
+        p[8..12].copy_from_slice(&rq.to_le_bytes());
+        let rc = sub.control_on(subdevice, 0x2080_0147, &mut p);
+        (rc, word(&p, 12), word(&p, 16))
+    };
+
+    // GP104 dual-GRCE: GR0 rq 0 -> COPY0 (9), rq 1 -> COPY1 (10), rq 2 -> INVALID_ARGUMENT.
+    assert_eq!(call(&mut sub, 1, 0xc06f, 0), (0, 1, 9));
+    assert_eq!(call(&mut sub, 1, 0xc06f, 1), (0, 1, 10));
+    assert_eq!(call(&mut sub, 1, 0xc06f, 2).0, 0x1f);
+    // COPY0 rq 0 -> GR0 (1).
+    assert_eq!(call(&mut sub, 9, 0xc06f, 0), (0, 1, 1));
+    // Non-FIFO partnershipClassId -> NOT_SUPPORTED (0x56).
+    assert_eq!(call(&mut sub, 1, 0xc197, 0).0, 0x56);
+}
+
+#[test]
+fn gp104_ce_caps_v2() {
+    let mut sub = Gp100Subdevice::with_chip(0x1340_00a1, 0x1be0_10de);
+    let subdevice = sub.subdevice;
+
+    let call = |sub: &mut Gp100Subdevice, engine: u32| {
+        let mut p = std::vec![0u8; 8];
+        p[0..4].copy_from_slice(&engine.to_le_bytes());
+        let rc = sub.control_on(subdevice, 0x2080_2a03, &mut p);
+        (rc, [p[4], p[5], p[6], p[7]])
+    };
+
+    // COPY0 (9) is GRCE on GP104 and supports BL (caps[1] & 0x03 != 0).
+    let (rc0, c0) = call(&mut sub, 9);
+    assert_eq!(rc0, 0);
+    assert_ne!(c0[0] & 0x01, 0);
+    assert_ne!(c0[1] & 0x03, 0);
+    // COPY2 (11) is async CE on GP104 and supports BL (caps[1] & 0x03 != 0).
+    let (rc2, c2) = call(&mut sub, 11);
+    assert_eq!(rc2, 0);
+    assert_eq!(c2[0] & 0x01, 0);
+    assert_ne!(c2[1] & 0x03, 0);
+    // GRAPHICS (1) is not a copy engine -> INVALID_ARGUMENT (0x1f).
+    assert_eq!(call(&mut sub, 1).0, 0x1f);
+}
+
+#[test]
+fn gp104_ce_pce_mask() {
+    let mut sub = Gp100Subdevice::with_chip(0x1340_00a1, 0x1be0_10de);
+    let subdevice = sub.subdevice;
+
+    let call = |sub: &mut Gp100Subdevice, engine: u32| {
+        let mut p = std::vec![0u8; 8];
+        p[0..4].copy_from_slice(&engine.to_le_bytes());
+        let rc = sub.control_on(subdevice, 0x2080_2a02, &mut p);
+        (rc, word(&p, 4))
+    };
+
+    // COPY0..=COPY3 (9..=12) all report non-zero PCE masks on GP104 (including shared GRCE0/1).
+    for eng in 9..=12u32 {
+        let (rc, mask) = call(&mut sub, eng);
+        assert_eq!(rc, 0, "engine {eng}");
+        assert_ne!(mask, 0, "engine {eng}");
+    }
+    assert_eq!(call(&mut sub, 1).0, 0x1f);
+}

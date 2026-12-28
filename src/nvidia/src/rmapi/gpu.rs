@@ -20745,37 +20745,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_CE_ALL_CAPS => ce_all_caps_loaded(gpu, params),
             // NV2080_CTRL_CMD_CE_GET_CAPS_V2: one copy engine of the reply above. Stock 580.178.04
-            // run offline on GM107, GP102 and GV100; other chips keep the refusal of `ctrl_ext6`.
+            // run offline on GM107, GP102 and GV100, and verified on GP104; other chips keep the
+            // refusal of `ctrl_ext6`.
             ctrl_ext6::CMD_CE_2A03
-                if matches!(gpu.arch(), [0x110, 7, _] | [0x130, 2, _] | [0x140, 0, _]) =>
+                if matches!(
+                    gpu.arch(),
+                    [0x110, 7, _] | [0x130, 2, _] | [0x130, 4, _] | [0x140, 0, _]
+                ) =>
             {
                 // hygiene-allow: black_box (136 bytes of zero would become a memset call)
                 let mut all = [core::hint::black_box([0u8; 8]); 17];
                 match ce_all_caps_loaded(gpu, all.as_flattened_mut()) {
                     status::OK => ce_caps_v2(all.as_flattened(), params),
                     refused => refused,
-                }
-            }
-            // NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION for NV2080_NOTIFIERS_FIFO_EVENT_MTHD, in the
-            // order of stock's `_nv057625rm`: no event on the subdevice, then the action. No state
-            // is kept, and only a GV100 services the interrupt that posts this event (SD-221).
-            ctrl_ext7::CMD_SUBDEV_0301
-                if gpu.is_pre_gsp()
-                    && !gpu.is_gv11b()
-                    && params.len() >= 8
-                    && get(params, 0) == event::FIFO_EVENT_MTHD =>
-            {
-                let has_event = self
-                    .classes
-                    .events
-                    .events
-                    .iter()
-                    .flatten()
-                    .any(|e| e.client == object.client && e.source == object.handle);
-                match get(params, 4) {
-                    _ if !has_event => status::INVALID_STATE,
-                    0..=2 => status::OK,
-                    _ => status::INVALID_ARGUMENT,
                 }
             }
             // 0x20800406 `_nv058659rm` [A]: NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
@@ -21487,6 +21469,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                     Err(status) => status,
                 }
+            }
+            // `_nv057798rm` -> `_nv040297rm` (`kfifoGetEnginePartnerList_GM107`).
+            ctrl_ext3::CMD_GPU_0147 if gpu.arch()[0] < 0x160 => {
+                engine_partner_list(gpu.arch(), params)
             }
             vaspace::CMD_VA_CAPS => self.va_caps(&entry, params),
             vaspace::CMD_P2P_REGISTER_VA_SPACE | vaspace::CMD_P2P_UNREGISTER_VA_SPACE => {
@@ -22473,6 +22459,64 @@ fn resource_lock_control(
             holder.resource_locks[kind] -= 1;
             gpu.props.resource_locks[kind] = gpu.props.resource_locks[kind].saturating_sub(1);
         }
+    }
+    status::OK
+}
+
+/// `_nv057798rm` -> `_nv040297rm` (`kfifoGetEnginePartnerList_GM107`) for pre-Turing GPUs.
+///
+/// Reports the runlist/PBDMA partner engine(s) for `engineType` + `partnershipClassId` +
+/// `runqueue` inside `NV2080_CTRL_GPU_GET_ENGINE_PARTNERLIST_PARAMS` (144 bytes).
+#[inline(never)]
+fn engine_partner_list(arch: [u32; 3], params: &mut [u8]) -> NvStatus {
+    if params.len() < 144 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    put(params, 12, 0);
+    let engine_type = get(params, 0);
+    let partnership_class = get(params, 4);
+    let runqueue = get(params, 8);
+    if kernel_ce::engine_descriptor(engine_type).is_none() {
+        return status::INVALID_ARGUMENT;
+    }
+    if !matches!(
+        partnership_class,
+        0xa06f
+            | 0xa16f
+            | 0xa26f
+            | 0xb06f
+            | 0xc06f
+            | 0xc36f
+            | 0xc46f
+            | 0xc56f
+            | 0xc86f
+            | 0xc96f
+            | 0xca6f
+    ) {
+        return status::NOT_SUPPORTED;
+    }
+    let dual_grce = (arch[0] == 0x130 && arch[1] != 0) || arch[0] == 0x140;
+    let partner = if dual_grce {
+        match (engine_type, runqueue) {
+            (1, 0) => Some(9),
+            (1, 1) => Some(10),
+            (9 | 10, 0) => Some(1),
+            (_, 0) => None,
+            _ => return status::INVALID_ARGUMENT,
+        }
+    } else if arch[0] == 0x110 || arch[0] == 0x120 || (arch[0] == 0x130 && arch[1] == 0) {
+        match (engine_type, runqueue) {
+            (1, 0) => Some(11),
+            (11, 0) => Some(1),
+            (_, 0) => None,
+            _ => return status::INVALID_ARGUMENT,
+        }
+    } else {
+        return status::NOT_SUPPORTED;
+    };
+    if let Some(p) = partner {
+        put(params, 12, 1);
+        put(params, 16, p);
     }
     status::OK
 }

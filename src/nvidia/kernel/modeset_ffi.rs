@@ -2062,9 +2062,32 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_alloc_ctxdma(
             limit,
         );
         if rc == 0x56 {
-            if let Some(evo_rc) =
+            if let Some(mut evo_rc) =
                 crate::evo_display::alloc_ctxdma(gpu_id, h_client, h_ctxdma, h_memory, offset, limit)
             {
+                if evo_rc == 0x1f {
+                    // GBM/EGL VRAM framebuffers imported via `RM_DUP_OBJECT` into `dev->h_client`
+                    // are not registered via `nv_rs_modeset_gsp_alloc_mem`, so register on demand.
+                    let mut va = NvRsModesetVramAlloc::default();
+                    if crate::rmapi_node::query_modeset_rm_mem(h_client, h_memory, &mut va) == 0
+                        && va.size != 0
+                    {
+                        let _ = crate::evo_display::register_mem(
+                            gpu_id,
+                            h_client,
+                            h_memory,
+                            0x0040,
+                            va.vram_offset,
+                            va.size,
+                            u32::from(va.pte_kind),
+                        );
+                        if let Some(retry_rc) = crate::evo_display::alloc_ctxdma(
+                            gpu_id, h_client, h_ctxdma, h_memory, offset, limit,
+                        ) {
+                            evo_rc = retry_rc;
+                        }
+                    }
+                }
                 return evo_rc;
             }
         }

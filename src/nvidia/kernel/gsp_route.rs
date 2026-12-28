@@ -14766,6 +14766,12 @@ fn pump_fast_semsurf_waiters_inner(
         .0
 }
 
+/// Returns `true` when at least one lock-decoupled `0x00da` SemaphoreSurface waiter is armed.
+#[inline(always)]
+pub(crate) fn has_fast_semsurf_waiters() -> bool {
+    FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
 /// Evaluates lock-decoupled `0x00da` SemaphoreSurface waiters for `gpu` outside
 /// `nv_rs_rmapi_lock` and invokes satisfied kernel callbacks immediately.
 /// Fast-path no-op (single atomic load) when no lock-decoupled waiters exist.

@@ -209,7 +209,7 @@ int main(void)
 class ConnectorEdidTest(unittest.TestCase):
     def test_reprobe(self):
         source = DRM_SOURCE.read_text()
-        start = source.index("#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM\nstruct nv_rs_edid_ctx")
+        start = source.index("#if !defined(NV_RS_HAVE_DRM_EDID_ALLOC) && defined(NV_RS_HAVE_DRM_EDID_READ_CUSTOM)\nstruct nv_rs_edid_ctx")
         end = source.index("\n}\n", source.index("static int nv_rs_conn_get_modes(", start)) + 3
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"

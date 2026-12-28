@@ -5247,7 +5247,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	 * page-backed sysmem.
 	 */
 	if (dev->rm_disp_ready && dev->h_client != 0 && dev->caps.bar1_phys != 0 &&
-	    !(flags & (1U | NV_RS_KMS_ALLOC_FORCE_SYSMEM))) {
+	    !(flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM)) {
 		int slot_id = ida_alloc_range(&dev->fb_slot_ida, 1, 0xffff, GFP_KERNEL);
 
 		if (slot_id >= 0) {
@@ -5258,7 +5258,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			u8 mp[128];
 			u32 owner_tag = 0x4b4d5300U; /* "KMS\0" */
 			u32 alloc_flags = 0U;
-			u32 alloc_attr = 2U << 27; /* CONTIGUOUS | VIDMEM */
+			u32 alloc_attr = (2U << 27) | (block_linear ? (2U << 16) : 0U); /* CONTIGUOUS | VIDMEM [| BLOCK_LINEAR] */
 			u32 alloc_attr2 = 2U << 2; /* GPU_CACHEABLE_NO */
 			u32 req_pte_kind = block_linear ? dev->caps.generic_page_kind : 0U;
 			u64 req_align = 65536ULL;
@@ -5325,7 +5325,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					entry->mem.block_linear = block_linear;
 					entry->mem.compressible = 0;
 					entry->mem.is_vidmem = 1;
-					entry->mem.no_scanout = 0;
+					entry->mem.no_scanout = (flags & 1U) ? 1 : 0;
 					entry->mem.vram_offset = vram_off;
 					entry->mem.vram_token = 0;
 					entry->mem.bar1_phys = bar1_phys;
@@ -5337,7 +5337,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 						bool ctx_ok = false;
 						bool ctx_freed = true;
 
-						if (dev->caps.window_channel_class < 0xc97eU &&
+						if (!entry->mem.no_scanout &&
+						    dev->caps.window_channel_class < 0xc97eU &&
 						    nv_rs_modeset_gsp_register_mem(
 							    dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
 							    h_mem, 0x0040U, vram_off, vram_size,
@@ -5373,7 +5374,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 									dev->h_client, NV_KMS_H_DEVICE, h_ctx);
 							}
 						}
-						if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
+						if (!ctx_ok && !entry->mem.no_scanout &&
+						    dev->caps.window_channel_class < 0xc97eU) {
 							bool mem_freed;
 
 							/* Drop the dynamic BAR1 window BEFORE freeing the RM
@@ -5424,7 +5426,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	}
 
 	if (dev->rm_open && dev->caps.bar1_phys != 0 &&
-	    !(flags & (1U | NV_RS_KMS_ALLOC_FORCE_SYSMEM))) {
+	    !(flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM)) {
 		struct nv_rs_modeset_vram_alloc va;
 
 		memset(&va, 0, sizeof(va));
@@ -5440,7 +5442,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			entry->mem.block_linear = block_linear;
 			entry->mem.compressible = 0;
 			entry->mem.is_vidmem = 1;
-			entry->mem.no_scanout = 0;
+			entry->mem.no_scanout = (flags & 1U) ? 1 : 0;
 			entry->mem.vram_offset = va.vram_offset;
 			entry->mem.vram_token = va.token;
 			entry->mem.bar1_phys = va.bar1_phys;
@@ -5468,8 +5470,10 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					    h_mem, 0x0040U, va.vram_offset, va.size,
 					    va.pte_kind, 0) == 0) {
 					entry->mem.rm_mem_handle = h_mem;
-					ctx_ok = kms_bind_fb_ctxdma(dev, entry, h_mem, h_ctx,
-								    &ctx_freed);
+					ctx_ok = entry->mem.no_scanout ?
+						true :
+						kms_bind_fb_ctxdma(dev, entry, h_mem, h_ctx,
+								   &ctx_freed);
 				}
 				if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
 					bool mem_freed = true;
@@ -5917,8 +5921,8 @@ static int kms_prepare_scanout(struct nv_rs_kms_device *dev,
 		return -EINVAL;
 	if (smp_load_acquire(&mem->rm_ctxdma_handle) != 0U)
 		return 0;
-	if (!dev->rm_disp_ready || dev->caps.window_channel_class >= 0xc97eU ||
-	    !mem->is_vidmem)
+	if (!dev->rm_disp_ready || !dev->has_physical_connectors ||
+	    dev->caps.window_channel_class >= 0xc97eU || !mem->is_vidmem)
 		return 0;
 
 	/* Lock order: scanout_bind_lock -> nv_rs_rm_api_lock -> nv_rs_rmapi_lock

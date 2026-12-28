@@ -3028,8 +3028,8 @@ impl Gv100 {
             }
             let r = 0x10_4410 + 0x80 * i as u32;
             let s = rd(pci, r);
-            if s != u32::MAX && s & 2 != 0 {
-                wr(pci, r, 2);
+            if s != 0 && s != u32::MAX {
+                wr(pci, r, s);
                 got |= 1 << (1 + i);
             } else {
                 stuck |= 1 << b;
@@ -3069,12 +3069,17 @@ impl Gv100 {
             }
         }
         if got != 0 {
-            let rem = fast_post_nonstall(self.gpu.load(Ordering::Acquire), got);
+            let gpu = self.gpu.load(Ordering::Acquire);
+            let rem = fast_post_nonstall(gpu, got);
             if rem != got {
                 self.posts.fetch_add(1, Ordering::Relaxed);
             }
             if rem != 0 {
                 self.pending.fetch_or(rem, Ordering::AcqRel);
+            } else if crate::gsp_route::has_fast_semsurf_waiters() {
+                // `fast_post_nonstall` only posts userspace eventfds; lock-decoupled
+                // `0x00da` SemaphoreSurface waiters are pumped in thread context.
+                self.pending.fetch_or(got, Ordering::AcqRel);
             }
         }
         (true, true)
@@ -3366,6 +3371,7 @@ unsafe extern "C" fn chain_thread(ctx: *mut c_void, vector: u32) {
             if let Some(inner) = e.inner {
                 (inner.thread)(e.inner_ctx, vector);
             }
+            crate::gsp_route::pump_fast_semsurf_waiters(e.gpu.load(Ordering::Acquire));
             wr(e.pci.load(Ordering::Relaxed), MSI_REARM, 0);
         }
         if e.on.load(Ordering::Acquire) {

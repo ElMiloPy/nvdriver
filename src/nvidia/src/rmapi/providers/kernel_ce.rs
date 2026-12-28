@@ -183,6 +183,13 @@ impl CeMapping {
                 pce += 1;
             }
         }
+        if pce > 0 {
+            for (lce, slot) in mapping.grce.iter_mut().enumerate() {
+                if (grce_shared_mask >> lce) & 1 != 0 {
+                    *slot = GRCE_SHARED | (mapping.pce2lce[lce % pce] & 0xf);
+                }
+            }
+        }
         mapping
     }
 

@@ -42,8 +42,8 @@ unsafe extern "C" {
 
 const MAX_EVO_GPUS: usize = 8;
 const MAX_CLIENT_DISP: usize = 32;
-const MAX_EVO_MEM_OBJS: usize = 32;
-const MAX_EVO_CTXDMAS: usize = 32;
+const MAX_EVO_MEM_OBJS: usize = 128;
+const MAX_EVO_CTXDMAS: usize = 128;
 const MAX_EVO_CHANNELS: usize = 16;
 const EDID_BUF_BYTES: usize = 256;
 const EVO_INST_MEM_PAGES: u64 = 16; // 64 KiB
@@ -123,6 +123,10 @@ const MAXWELL_HYBRID_PAD_MAX_PORTS: u8 = 4;
 const PASCAL_HYBRID_PADCFG_BASE: u32 = 0x0000_d968;
 /// Pascal/Volta `NV_PMGR_HYBRID_PADCTL(aux_port)` (`0x0000_d970 + aux_port * 0x50`, REA `_nv026272rm`).
 const PASCAL_HYBRID_PADCTL_BASE: u32 = 0x0000_d970;
+/// Pascal/Volta `NV_PMGR_HYBRID_SPARE(aux_port)` (`0x0000_d97c + aux_port * 0x50`,
+/// REA `_nv026326rm` / `_nv026332rm` / `_nv026313rm`): bit 0 = `PAD_PWR_POWERDOWN`.
+const PASCAL_HYBRID_SPARE_BASE: u32 = 0x0000_d97c;
+const HYBRID_SPARE_PAD_PWR_POWERDOWN: u32 = 1 << 0;
 const PASCAL_HYBRID_PAD_MAX_PORTS: u8 = 7;
 
 const HYBRID_PADCFG_PWRDOWN: u32 = 1 << 16;
@@ -412,6 +416,13 @@ fn set_hybrid_pad_mode(
     };
     if aux_port >= max_ports {
         return Ok(());
+    }
+    if cfg_base == PASCAL_HYBRID_PADCFG_BASE {
+        let spare_reg = PASCAL_HYBRID_SPARE_BASE + u32::from(aux_port) * HYBRID_PADCTL_STRIDE;
+        let spare = io.read32(spare_reg)?;
+        if (spare & HYBRID_SPARE_PAD_PWR_POWERDOWN) != 0 {
+            io.write32(spare_reg, spare & !HYBRID_SPARE_PAD_PWR_POWERDOWN)?;
+        }
     }
     let cfg_reg = cfg_base + u32::from(aux_port) * HYBRID_PADCTL_STRIDE;
     let cfg = io.read32(cfg_reg)?;
@@ -1083,7 +1094,7 @@ pub(crate) unsafe fn alloc_ctxdma(
     let word1 = (base >> 8) as u32;
     let word2 = (end >> 8) as u32;
     let entry_ptr = (slot.inst_mem_cpu + usize::from(inst_slot) * 0x20) as *mut u32;
-    // SAFETY: `inst_mem_cpu` covers 64 KiB and `inst_slot` is in `0x80..0xa0` (offset `0x1000..0x1400`).
+    // SAFETY: `inst_mem_cpu` covers 64 KiB and `inst_slot` is in `0x80..0x100` (offset `0x1000..0x2000`).
     unsafe {
         ptr::write_volatile(entry_ptr.add(0), word0);
         ptr::write_volatile(entry_ptr.add(1), word1);

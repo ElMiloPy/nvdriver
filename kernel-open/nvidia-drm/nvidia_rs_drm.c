@@ -2801,8 +2801,58 @@ static bool nv_rs_semsurf_cancels_idle(struct nv_rs_drm_device *nv_dev)
 
 static void nv_rs_semsurf_timeout_work(struct work_struct *work)
 {
-	nv_rs_semsurf_force_complete(container_of(work, struct nv_rs_semsurf_fence, timeout_work.work),
-				     true);
+	struct nv_rs_semsurf_fence *nf =
+		container_of(work, struct nv_rs_semsurf_fence, timeout_work.work);
+	unsigned long flags;
+	bool already_done;
+	u64 value = 0;
+	int rc;
+
+	spin_lock_irqsave(&nf->lock, flags);
+	already_done = nf->done;
+	spin_unlock_irqrestore(&nf->lock, flags);
+	if (already_done) {
+		dma_fence_put(&nf->base); /* Drop timeout_work ref. */
+		return;
+	}
+
+	rc = nf->semsurf ? nv_kms.semsurf_read(nf->semsurf, nf->sem_index, &value) : -ENODEV;
+	if (rc == 0 && value >= nf->wait_value) {
+		struct nv_rs_kms_semsurf_waiter *w;
+		bool do_signal;
+
+		spin_lock_irqsave(&nf->lock, flags);
+		do_signal = !nf->done;
+		w = do_signal ? nf->waiter : NULL;
+		nf->done = true;
+		nf->waiter = NULL;
+		spin_unlock_irqrestore(&nf->lock, flags);
+
+		if (w && nf->semsurf && nv_kms.semsurf_cancel_waiter(nf->semsurf, w))
+			dma_fence_put(&nf->base); /* Waiter unlinked before firing: drop waiter ref. */
+		if (do_signal) {
+			nv_rs_trace_semsurf(NV_RS_SEMSURF_FENCE_SIGNAL, nf->base.context,
+					    nf->sem_index, nf->wait_value, nf->base.seqno, 0);
+			dma_fence_signal(&nf->base);
+		}
+		dma_fence_put(&nf->base); /* Drop timeout_work ref. */
+		return;
+	}
+
+	if (time_before(jiffies, nf->prime_deadline)) {
+		bool queued;
+
+		if (nv_rs_fence_wq)
+			queued = queue_delayed_work(nv_rs_fence_wq, &nf->timeout_work,
+						    msecs_to_jiffies(16U));
+		else
+			queued = schedule_delayed_work(&nf->timeout_work,
+						       msecs_to_jiffies(16U));
+		if (queued)
+			return;
+	}
+
+	nv_rs_semsurf_force_complete(nf, true);
 }
 
 static bool nv_rs_cancel_active_fences(struct nv_rs_gem_object *match_ctx)
@@ -3183,10 +3233,12 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 	if (timeout_ms == 0 || timeout_ms > NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS)
 		timeout_ms = NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS;
 	nf->timeout_ms = timeout_ms;
+	nf->prime_deadline = jiffies + msecs_to_jiffies(timeout_ms);
 
 	{
 		bool already_done;
 		bool queued = false;
+		unsigned long first_delay = msecs_to_jiffies(min_t(u32, timeout_ms, 16U));
 
 		spin_lock_irqsave(&nf->lock, flags);
 		already_done = nf->done;
@@ -3194,10 +3246,10 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 			if (nv_rs_fence_wq)
 				queued = queue_delayed_work(nv_rs_fence_wq,
 							    &nf->timeout_work,
-							    msecs_to_jiffies(timeout_ms));
+							    first_delay);
 			else
 				queued = schedule_delayed_work(&nf->timeout_work,
-							       msecs_to_jiffies(timeout_ms));
+							       first_delay);
 			if (queued)
 				nf->timeout_armed = true;
 		}
@@ -6330,7 +6382,7 @@ static const struct drm_encoder_funcs nv_rs_encoder_funcs = {
 	.destroy = drm_encoder_cleanup,
 };
 
-#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
+#if !defined(NV_RS_HAVE_DRM_EDID_ALLOC) && defined(NV_RS_HAVE_DRM_EDID_READ_CUSTOM)
 struct nv_rs_edid_ctx {
 	const u8 *buf;
 	u32 len;
@@ -6361,10 +6413,14 @@ static int nv_rs_conn_get_modes_kms(struct drm_connector *connector,
 	    nv_kms.get_edid(kms, nv_conn->info.dpy_id,
 			    edid_buf, NV_RS_KMS_EDID_MAX_BYTES, &edid_len) == 0 &&
 	    edid_len >= 128) {
-#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
+#if defined(NV_RS_HAVE_DRM_EDID_ALLOC) || defined(NV_RS_HAVE_DRM_EDID_READ_CUSTOM)
+#ifdef NV_RS_HAVE_DRM_EDID_ALLOC
+		const struct drm_edid *drm_edid = drm_edid_alloc(edid_buf, edid_len);
+#else
 		struct nv_rs_edid_ctx ctx = { .buf = edid_buf, .len = edid_len };
 		const struct drm_edid *drm_edid =
 			drm_edid_read_custom(connector, nv_rs_edid_read_block, &ctx);
+#endif
 
 		drm_edid_connector_update(connector, drm_edid);
 		if (drm_edid) {
@@ -6387,7 +6443,7 @@ static int nv_rs_conn_get_modes_kms(struct drm_connector *connector,
 #endif
 	} else {
 		/* A connected output may have lost its EDID since the previous probe. */
-#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
+#if defined(NV_RS_HAVE_DRM_EDID_ALLOC) || defined(NV_RS_HAVE_DRM_EDID_READ_CUSTOM)
 		drm_edid_connector_update(connector, NULL);
 #else
 		drm_connector_update_edid_property(connector, NULL);

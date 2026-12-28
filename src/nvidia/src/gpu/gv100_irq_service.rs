@@ -705,7 +705,7 @@ fn clear_pgraph_exceptions_impl(
                     let strict_tpc = strict_capture && out.fatal_xid_code().is_none();
                     let tpc_ex =
                         read_noting_snapshot_reg(io, base + 0x508, strict_tpc, &mut unread)?;
-                    if tpc_ex != 0 && gp10x {
+                    if tpc_ex != 0 && !is_pri_error(tpc_ex) && gp10x {
                         let warp = read_required_snapshot_reg(
                             io,
                             base + GP10X_SM_HWW_WARP_ESR,
@@ -743,7 +743,7 @@ fn clear_pgraph_exceptions_impl(
                         }
                         out.sm_global_esr |= global;
                         out.sm_global_esr_fatal |= global & GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK;
-                    } else if tpc_ex != 0 {
+                    } else if tpc_ex != 0 && !is_pri_error(tpc_ex) {
                         let lrf_st =
                             read_noting_snapshot_reg(io, base + 0x358, false, &mut unread)?;
                         let l1_data_st =

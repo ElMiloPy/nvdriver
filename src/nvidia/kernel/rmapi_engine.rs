@@ -3573,7 +3573,7 @@ impl LiveEngine {
             && !self.pci.is_null()
             && !unsafe { nv_rs_live_pci_irq() }
             && self.irq_handle.is_null()
-            && matches!(self.arch_mode, EngineArchMode::VoltaGv100)
+            && (matches!(self.arch_mode, EngineArchMode::VoltaGv100) || self.arch_mode.is_pascal())
         {
             let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
             if !raw.is_null()
@@ -3636,10 +3636,11 @@ impl LiveEngine {
                 .cast::<c_void>();
             let err = if already_bound {
                 0
-            } else if matches!(self.arch_mode, EngineArchMode::VoltaGv100)
+            } else if (matches!(self.arch_mode, EngineArchMode::VoltaGv100)
+                || self.arch_mode.is_pascal())
                 && cfg!(not(nv_rs_edu_guest))
             {
-                // on a GV100 the GA10x event code's callbacks wrap these and add RM events from the engines'
+                // on a GV100/Pascal the GA10x event code's callbacks wrap these and add RM events from the engines'
                 // non-stall interrupts (ga10x_events.rs)
                 #[cfg(not(nv_rs_edu_guest))]
                 {

@@ -10396,9 +10396,9 @@ pub fn resolve_mapping_pte_kind(
             0xca => 0x0f,
             k => k,
         }
-    } else if is_sysmem {
-        0x00
     } else {
+        // Pre-Turing (`memmgrAllocHal_GM107` + `dmaAllocMapping_GM107`): default sysmem
+        // mappings keep the backing's chosen PTE kind rather than forcing PITCH (0).
         backing_kind
     };
     let pte_kind = if turing_plus {
@@ -13764,6 +13764,19 @@ pub(super) mod tests {
         assert_eq!(
             resolve_mapping_pte_attrs(true, 0x8_0000, 0xff, false, true, 0x06, 0),
             Err(status::INVALID_ARGUMENT)
+        );
+        // Pre-Turing default sysmem mappings preserve the allocation's chosen PTE kind.
+        assert_eq!(
+            resolve_mapping_pte_kind(false, 0, 0, true, 0x00, 0),
+            Ok(0x00)
+        );
+        assert_eq!(
+            resolve_mapping_pte_kind(false, 0, 0, true, 0x2a, 0),
+            Ok(0x2a)
+        );
+        assert_eq!(
+            resolve_mapping_pte_kind(false, 0, 0, true, 0xfe, 0),
+            Ok(0xfe)
         );
 
         // A Turing+ virtual allocation keeps COMPR_REQUIRED (1) as sent: memmgrAllocHal_GM107

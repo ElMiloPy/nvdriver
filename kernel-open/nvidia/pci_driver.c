@@ -19,6 +19,9 @@
 #include <linux/sysfs.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#ifdef NV_RS_HAVE_LINUX_APERTURE_H
+#include <linux/aperture.h>
+#endif
 #include "dma_adapter.h"
 #include "dmabuf_p2p.h"
 #include "pci_adapter.h"
@@ -291,6 +294,9 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     }
     info.vendor = pdev->vendor; info.device = pdev->device;
     info.subvendor = pdev->subsystem_vendor; info.subdevice = pdev->subsystem_device;
+#ifdef NV_RS_HAVE_LINUX_APERTURE_H
+    aperture_remove_conflicting_pci_devices(pdev, KBUILD_MODNAME);
+#endif
     error = nv_rs_dmabuf_register_block_pdev(pdev);
     if (error) goto fail_lease;
     error = nv_rs_gpu_owner_create(lease, &info, &owner);
