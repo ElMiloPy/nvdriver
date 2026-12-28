@@ -597,6 +597,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define EVO_HEAD_SET_VP_SIZE_OUT       0x00c0U
 #define EVO_HEAD_SET_VP_OUT_MIN        0x00c4U
 #define EVO_HEAD_SET_VP_OUT_MAX        0x00c8U
+#define EVO_HEAD_SET_BASE_USAGE_BOUNDS 0x00d0U
 
 #define EVO_BASE_UPDATE                0x0080U
 #define EVO_BASE_PRESENT_CTRL          0x0084U
@@ -9393,6 +9394,8 @@ static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head, bool 
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				evo_hbase + EVO_HEAD_SET_CONTROL_OR, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				evo_hbase + EVO_HEAD_SET_BASE_USAGE_BOUNDS, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				EVO_CORE_UPDATE, 0U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
 		return evo_service_sv_and_wait_idle(dev, core_ctrl, dev->core_put) ? 0 : -ETIMEDOUT;
@@ -10718,8 +10721,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		if (kms_is_evo(dev)) {
 			u32 evo_hbase = EVO_HEAD_BASE + head * EVO_HEAD_STRIDE;
 			u32 evo_ctrl_or = 0x00000140U |
-					  ((m->flags & (1U << 1)) ? (1U << 1) : 0U) |
-					  ((m->flags & (1U << 3)) ? (1U << 2) : 0U);
+					  ((m->flags & (1U << 1)) ? (1U << 3) : 0U) |
+					  ((m->flags & (1U << 3)) ? (1U << 4) : 0U);
 
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					EVO_SOR_SET_CTRL_BASE + sor * 0x20U,
@@ -10757,7 +10760,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					evo_hbase + EVO_HEAD_SET_VP_OUT_MAX, vp);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					EVO_CORE_UPDATE, 0x1U);
+					evo_hbase + EVO_HEAD_SET_BASE_USAGE_BOUNDS, 0x00000301U);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					EVO_CORE_UPDATE, 0x0U);
 			nvdisp_pb_kickoff(core_ctrl, dev->core_put);
 			(void)evo_service_sv_and_wait_idle(dev, core_ctrl, dev->core_put);
 			goto core_modeset_done;
