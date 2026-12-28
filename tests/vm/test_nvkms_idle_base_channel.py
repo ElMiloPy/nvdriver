@@ -37,6 +37,10 @@ static ktime_t ktime_get(void) { return now_us += step_us; } /* each poll "takes
 #define ktime_after(a, b) ((a) > (b))
 struct nv_rs_kms_head_state { bool active, hw_active; };
 struct nv_rs_kms_device { void *disp_bar0; bool hw_channels_ready; u32 num_heads; struct nv_rs_kms_head_state heads[4]; bool win_ready[4]; };
+static inline void __iomem *kms_win_ctrl(const struct nv_rs_kms_device *dev, u32 head)
+{
+	return (u8 *)dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
+}
 struct nv_rs_kms_device_slot { u32 handle, rm_device_id; };
 struct nv_rs_modeset_file { struct nv_rs_kms_device *dev; bool owner; bool sub_owner; int lock; struct nv_rs_kms_device_slot slot; };
 static int nv_rs_modeset_owner_lock, nv_rs_kms_lock;

@@ -578,6 +578,47 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 
 /* NvDisplay/EVO BAR0 user-area bases & pushbuffer ring constants (REA). */
 #define NV_UDISP_EVO_CORE_BASE         0x00640000U
+/* Exact EVO Core (0x987d), Base (0x927c), CursorImm (0x917a), and FE IRQ offsets (580.178.04 REA + GP104 trace). */
+#define EVO_CORE_UPDATE                0x0080U
+#define EVO_SOR_SET_CTRL_BASE          0x0200U
+#define EVO_HEAD_BASE                  0x0400U
+#define EVO_HEAD_STRIDE                0x0300U
+#define EVO_HEAD_SET_CONTROL_OR        0x0004U
+#define EVO_HEAD_SET_CONTROL           0x0008U
+#define EVO_HEAD_SET_RASTER_SIZE       0x0014U
+#define EVO_HEAD_SET_RASTER_SYNC       0x0018U
+#define EVO_HEAD_SET_RASTER_BLK_END    0x001cU
+#define EVO_HEAD_SET_RASTER_BLK_ST     0x0020U
+#define EVO_HEAD_SET_RASTER_VBLK2      0x0024U
+#define EVO_HEAD_SET_PCLK_FREQ         0x0050U
+#define EVO_HEAD_SET_PCLK_CFG          0x0054U
+#define EVO_HEAD_SET_PCLK_MAX          0x0058U
+#define EVO_HEAD_SET_VP_SIZE_IN        0x00b8U
+#define EVO_HEAD_SET_VP_SIZE_OUT       0x00c0U
+#define EVO_HEAD_SET_VP_OUT_MIN        0x00c4U
+#define EVO_HEAD_SET_VP_OUT_MAX        0x00c8U
+
+#define EVO_BASE_UPDATE                0x0080U
+#define EVO_BASE_PRESENT_CTRL          0x0084U
+#define EVO_BASE_CTX_DMA_ISO0          0x00c0U
+#define EVO_BASE_SURF_OFFSET0          0x0400U
+#define EVO_BASE_SURF_SIZE             0x0408U
+#define EVO_BASE_SURF_STORAGE          0x040cU
+#define EVO_BASE_SURF_PARAMS           0x0410U
+
+#define EVO_CURSOR_IMM_BASE            0x11000U
+#define EVO_CURSOR_IMM_UPDATE          0x0080U
+#define EVO_CURSOR_IMM_HOT_SPOT        0x0084U
+
+/* Relative to dev->disp_fe (BAR0 0x600000). */
+#define EVO_FE_INTR_DISPATCH           0x10088U
+#define EVO_FE_INTR_AWAKEN             0x1008cU
+#define EVO_FE_INTR_SV                 0x100acU
+#define EVO_FE_SUPERVISOR_MAIN         0x101d0U
+#define EVO_FE_DISPATCH_AWAKEN_BIT     (1U << 8)
+#define EVO_FE_DISPATCH_SV_BIT         (1U << 20)
+#define EVO_FE_SV_RESTART              0x80000000U
+
 #define NV_UDISP_NVDISP_CORE_BASE      0x00680000U
 #define NV_UDISP_NVDISP_NONCORE_BASE   0x0068f000U
 #define NV_UDISP_CHANNEL_STRIDE        0x00001000U
@@ -2283,6 +2324,68 @@ static inline bool kms_is_evo(const struct nv_rs_kms_device *dev)
 	return dev && !dev->caps.is_gsp_rm && dev->caps.core_channel_class == 0x987dU;
 }
 
+static inline void __iomem *kms_win_ctrl(const struct nv_rs_kms_device *dev, u32 head)
+{
+	return dev->disp_bar0 + (kms_is_evo(dev) ? 0x1000U : 0x10000U) +
+	       head * NV_UDISP_CHANNEL_STRIDE;
+}
+
+/* Service EVO SV1/SV2/SV3 supervisor and awaken interrupts while polling a DMA channel until GET == target_put. */
+static bool evo_service_sv_and_wait_idle(struct nv_rs_kms_device *dev,
+					 void __iomem *ch_ctrl,
+					 u32 target_put)
+{
+	int tries;
+
+	if (!dev || !ch_ctrl)
+		return false;
+	for (tries = 0; tries < 200; tries++) {
+		if (dev->disp_fe) {
+			u32 disp = readl(dev->disp_fe + EVO_FE_INTR_DISPATCH);
+
+			if (disp != ~0U && (disp & EVO_FE_DISPATCH_SV_BIT)) {
+				u32 sv = readl(dev->disp_fe + EVO_FE_INTR_SV);
+
+				if (sv != ~0U && sv != 0U) {
+					writel(sv, dev->disp_fe + EVO_FE_INTR_SV);
+					writel(EVO_FE_SV_RESTART, dev->disp_fe + EVO_FE_SUPERVISOR_MAIN);
+				}
+			}
+			if (disp != ~0U && (disp & EVO_FE_DISPATCH_AWAKEN_BIT)) {
+				u32 awk = readl(dev->disp_fe + EVO_FE_INTR_AWAKEN);
+
+				if (awk != ~0U && awk != 0U)
+					writel(awk, dev->disp_fe + EVO_FE_INTR_AWAKEN);
+			}
+		}
+		if (readl(ch_ctrl + 0x004U) == target_put)
+			return true;
+		usleep_range(200, 500);
+	}
+	return readl(ch_ctrl + 0x004U) == target_put;
+}
+
+static u32 evo_fourcc_to_surf_params(u32 fourcc)
+{
+	switch (fourcc) {
+	case NV_DRM_FMT_RGB565:
+		return 0xe800U;
+	case NV_DRM_FMT_ABGR8888:
+	case NV_DRM_FMT_XBGR8888:
+		return 0xd500U;
+	case NV_DRM_FMT_ABGR2101010:
+	case NV_DRM_FMT_XBGR2101010:
+		return 0xd100U;
+	case NV_DRM_FMT_ABGR16161616F:
+	case NV_DRM_FMT_XBGR16161616F:
+		return 0xca00U;
+	case NV_DRM_FMT_ARGB8888:
+	case NV_DRM_FMT_XRGB8888:
+	default:
+		return 0xcf00U;
+	}
+}
+
 static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev)
 {
 	return dev->caps.core_channel_class >= 0xc97dU;
@@ -2705,9 +2808,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 						 * devices have no BAR0 window area at all. */
 						if (!dev->disp_bar0)
 							goto win_crc_notifier;
-						wc = dev->disp_bar0 +
-						     (kms_is_evo(dev) ? 0x1000U : 0x10000U) +
-						     h * NV_UDISP_CHANNEL_STRIDE;
+						wc = kms_win_ctrl(dev, h);
 						{
 							u32 get = readl(wc + 0x004U);
 
@@ -4156,7 +4257,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 
 			if (!dev->win_ready[i])
 				continue;
-			wctrl = dev->disp_bar0 + 0x10000U + i * NV_UDISP_CHANNEL_STRIDE;
+			wctrl = kms_win_ctrl(dev, i);
 			for (tries = 0; tries < 4000U; tries++) {
 				if (readl(wctrl + 0x004U) == dev->win_put[i])
 					break;
@@ -4185,8 +4286,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 		pr_info("nvidia_rs_modeset: teardown core put=%u get=0x%08x\n",
 			dev->core_put, readl(dev->disp_bar0 + 0x004U));
 		for (hh = 0; hh < NV_RS_KMS_MAX_HEADS; hh++) {
-			void __iomem *wctrl = dev->disp_bar0 + 0x10000U +
-					      hh * NV_UDISP_CHANNEL_STRIDE;
+			void __iomem *wctrl = kms_win_ctrl(dev, hh);
 
 			if (dev->win_ready[hh])
 				pr_info("nvidia_rs_modeset: teardown win %u put=%u get=0x%08x\n",
@@ -6063,8 +6163,12 @@ static bool nvdisp_pb_wait_idle(void __iomem *ch_ctrl, u32 target_put)
  * stock divergence SD-53: stock asks RM, and forces a stuck channel idle. */
 static bool nvdisp_win_wait_off(struct nv_rs_kms_device *dev, void __iomem *win_ctrl)
 {
-	u32 iso0 = dev->caps.window_channel_class >= 0xc97eU ? NVDISP_WIN_SET_SURF_LO_ISO0 :
-							       NVDISP_WIN_SET_CTX_DMA_ISO0;
+	u32 iso0;
+
+	if (kms_is_evo(dev))
+		return true;
+	iso0 = dev->caps.window_channel_class >= 0xc97eU ? NVDISP_WIN_SET_SURF_LO_ISO0 :
+							   NVDISP_WIN_SET_CTX_DMA_ISO0;
 
 	return nvdisp_poll_eq(win_ctrl + NVDISP_WIN_ARMED + iso0, 0U, 500U);
 }
@@ -6078,6 +6182,13 @@ static void kms_hw_push_window_off(struct nv_rs_kms_device *dev, u32 head)
 {
 	bool addr = dev->caps.window_channel_class >= 0xc97eU;
 
+	if (kms_is_evo(dev)) {
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+				EVO_BASE_CTX_DMA_ISO0, 0U);
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+				EVO_BASE_SURF_OFFSET0, 0U);
+		return;
+	}
 	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 			addr ? NVDISP_WIN_SET_SURF_HI_ISO0 : NVDISP_WIN_SET_CTX_DMA_ISO0, 0U);
 	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
@@ -6089,7 +6200,9 @@ static void kms_hw_kick_window_update(struct nv_rs_kms_device *dev, u32 head, vo
 	struct nv_rs_kms_head_state *hs = &dev->heads[head];
 
 	/* stock divergence SD-51: no SW_SET_MCLK_SWITCH around the UPDATE when a surface comes or goes. */
-	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_UPDATE, 0x1U);
+	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+			kms_is_evo(dev) ? EVO_BASE_UPDATE : NVDISP_WIN_UPDATE,
+			kms_is_evo(dev) ? 0x0U : 0x1U);
 	nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
 	/* Set when sent, not when latched: after a timed out wait the methods are still in the ring. */
 	hs->hw_win_off = win_off;
@@ -6104,7 +6217,7 @@ static void kms_hw_kick_window_update(struct nv_rs_kms_device *dev, u32 head, vo
  * go off in time, because that is what ends its scanout. */
 static void kms_hw_detach_window(struct nv_rs_kms_device *dev, u32 head)
 {
-	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
+	void __iomem *win_ctrl = kms_win_ctrl(dev, head);
 	struct nv_rs_kms_head_state *hs = &dev->heads[head];
 
 	if (!kms_hw_window_usable(dev, head))
@@ -6115,8 +6228,10 @@ static void kms_hw_detach_window(struct nv_rs_kms_device *dev, u32 head)
 		kms_hw_kick_window_update(dev, head, win_ctrl, true);
 	}
 	if (hs->hw_win_off && hs->hw_win_off_unconfirmed)
-		hs->hw_win_off_unconfirmed = !nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]) ||
-					     !nvdisp_win_wait_off(dev, win_ctrl);
+		hs->hw_win_off_unconfirmed =
+			!(kms_is_evo(dev) ? evo_service_sv_and_wait_idle(dev, win_ctrl, dev->win_put[head])
+					  : nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head])) ||
+			!nvdisp_win_wait_off(dev, win_ctrl);
 	if (!hs->hw_win_off || hs->hw_win_off_unconfirmed)
 		pr_warn_ratelimited("nvidia_rs_modeset: head %u: window not off before the detach (put=%u get=0x%08x)\n",
 				    head, dev->win_put[head], readl(win_ctrl + 0x004U));
@@ -9253,6 +9368,19 @@ static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head, bool 
 		return -EBUSY;
 	/* Tear down head audio only after confirming Core ring space for detach. */
 	kms_audio_disable_head(dev, hs, audio_returns);
+	if (kms_is_evo(dev)) {
+		u32 evo_hbase = EVO_HEAD_BASE + head * EVO_HEAD_STRIDE;
+
+		if (hs->hw_dpy_id != 0 && hs->hw_sor != NVDISP_SOR_NONE)
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					EVO_SOR_SET_CTRL_BASE + hs->hw_sor * 0x20U, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				evo_hbase + EVO_HEAD_SET_CONTROL_OR, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				EVO_CORE_UPDATE, 0U);
+		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+		return evo_service_sv_and_wait_idle(dev, core_ctrl, dev->core_put) ? 0 : -ETIMEDOUT;
+	}
 	/* Detach the SOR as well: nouveau does it in
 	 * nv50_sor_atomic_disable() -> nv_encoder->update(..., NULL, ...)
 	 * -> SOR_SET_CONTROL = 0.  Leaving the SOR enabled keeps the output
@@ -10078,10 +10206,22 @@ static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 /* Write CursorImm PIO hotspot coordinates and trigger immediate update (no Core/Window push). */
 static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
 {
-	void __iomem *cur_ctrl = dev->disp_bar0 + 0x58000U +
-				 head * NV_UDISP_CHANNEL_STRIDE;
+	void __iomem *cur_ctrl;
 	u32 pos = (((u32)y & 0xffffU) << 16) | ((u32)x & 0xffffU);
 	int tries;
+
+	if (kms_is_evo(dev)) {
+		cur_ctrl = dev->disp_bar0 + EVO_CURSOR_IMM_BASE +
+			   head * NV_UDISP_CHANNEL_STRIDE;
+		for (tries = 0; tries < 10 && readl(cur_ctrl + 0x008U) < 2U; tries++)
+			udelay(1);
+		if (readl(cur_ctrl + 0x008U) >= 2U) {
+			writel(pos, cur_ctrl + EVO_CURSOR_IMM_HOT_SPOT);
+			writel(0U, cur_ctrl + EVO_CURSOR_IMM_UPDATE);
+		}
+		return;
+	}
+	cur_ctrl = dev->disp_bar0 + 0x58000U + head * NV_UDISP_CHANNEL_STRIDE;
 
 	for (tries = 0; tries < 10 && readl(cur_ctrl + 0x008U) < 2U; tries++)
 		udelay(1);
@@ -10152,7 +10292,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	u32 hbase = nvdisp_head_base(dev, head);
 	u32 win = head;
 	void __iomem *core_ctrl = dev->disp_bar0;
-	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + win * NV_UDISP_CHANNEL_STRIDE;
+	void __iomem *win_ctrl = kms_win_ctrl(dev, win);
 	struct nv_rs_kms_head_state *hs;
 	u64 cur_handle_id;
 	u32 crop_xy = 0U, crop_wh = 0U, hw_fmt = 0U;
@@ -10559,6 +10699,50 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 			return link_rc;
 		}
+		if (kms_is_evo(dev)) {
+			u32 evo_hbase = EVO_HEAD_BASE + head * EVO_HEAD_STRIDE;
+
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					EVO_SOR_SET_CTRL_BASE + sor * 0x20U,
+					((sor_proto & 0xfU) << 8) | (1U << head));
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					evo_hbase + EVO_HEAD_SET_CONTROL_OR, ctrl_or & 0xffU);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					evo_hbase + EVO_HEAD_SET_CONTROL, 0x37086000U);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					evo_hbase + EVO_HEAD_SET_RASTER_SIZE,
+					((m->vtotal & 0x7fffU) << 16) | (m->htotal & 0x7fffU));
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					evo_hbase + EVO_HEAD_SET_RASTER_SYNC,
+					(((sync_h - 1U) & 0x7fffU) << 16) | ((sync_w - 1U) & 0x7fffU));
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					evo_hbase + EVO_HEAD_SET_RASTER_BLK_END,
+					(((v_blank_end - 1U) & 0x7fffU) << 16) | ((h_blank_end - 1U) & 0x7fffU));
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					evo_hbase + EVO_HEAD_SET_RASTER_BLK_ST,
+					(((v_blank_start - 1U) & 0x7fffU) << 16) | ((h_blank_start - 1U) & 0x7fffU));
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					evo_hbase + EVO_HEAD_SET_RASTER_VBLK2, 0x00000001U);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					evo_hbase + EVO_HEAD_SET_PCLK_FREQ, pclk_lo);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					evo_hbase + EVO_HEAD_SET_PCLK_CFG, 0x00200000U);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					evo_hbase + EVO_HEAD_SET_PCLK_MAX, pclk_lo);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					evo_hbase + EVO_HEAD_SET_VP_SIZE_IN, vp);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					evo_hbase + EVO_HEAD_SET_VP_SIZE_OUT, vp);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					evo_hbase + EVO_HEAD_SET_VP_OUT_MIN, vp);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					evo_hbase + EVO_HEAD_SET_VP_OUT_MAX, vp);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					EVO_CORE_UPDATE, 0x1U);
+			nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+			(void)evo_service_sv_and_wait_idle(dev, core_ctrl, dev->core_put);
+			goto core_modeset_done;
+		}
 		if (secondary_tile > 0) {
 			u32 tile = (u32)secondary_tile;
 
@@ -10669,6 +10853,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_UPDATE, 0x1U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+core_modeset_done:
 		if (hdmi_aux_held) {
 			kms_hdmi_unlock_aux(dev, commit->dpy_id);
 			hdmi_aux_held = false;
@@ -10722,7 +10907,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		kms_audio_enable_head(dev, head, hs, commit);
 		(void)kms_rearm_head_vblank_irq(dev, head);
 	} else {
-		if (cursor_changed) {
+		if (cursor_changed && !kms_is_evo(dev)) {
 			/* Fast Core update for cursor image/enable change without modeset or link retrain. */
 			if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U))
 				return -EBUSY;
@@ -10775,6 +10960,33 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			storage = (dev->caps.window_channel_class >= 0xc67eU) ? 0x00U : 0x10U;
 		}
 
+		if (kms_is_evo(dev)) {
+			u32 evo_storage = is_bl ?
+				((((commit->fb_pitch >> 6) & 0x1fffU) << 8) |
+				 ((commit->fb_modifier >> 56) == 0x03ULL ?
+				  (u32)(commit->fb_modifier & 0x7ULL) : 4U)) :
+				((1U << 24) | (((commit->fb_pitch >> 8) & 0x1fffU) << 8));
+			u32 evo_params = evo_fourcc_to_surf_params(commit->fb_format);
+
+			if (commit->primary_mem && commit->primary_mem->rm_ctxdma_handle != 0) {
+				nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+						EVO_BASE_CTX_DMA_ISO0,
+						commit->primary_mem->rm_ctxdma_handle);
+				nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+						EVO_BASE_SURF_OFFSET0,
+						(u32)(commit->fb_offset >> 8));
+			}
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					EVO_BASE_SURF_SIZE, wh);
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					EVO_BASE_SURF_STORAGE, evo_storage);
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					EVO_BASE_SURF_PARAMS, evo_params);
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					EVO_BASE_PRESENT_CTRL,
+					commit->tearing ? 0x10U : 0x01U);
+			goto flip_done;
+		}
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_SIZE, wh);
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
@@ -10815,6 +11027,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				NVDISP_WIN_SET_CONTROL,
 				commit->tearing ? NVDISP_WIN_PRESENT_CTRL_IMMEDIATE
 						: NVDISP_WIN_PRESENT_CTRL_NON_TEARING);
+flip_done:
+		;
 	} else if (win_off) {
 		/* No primary framebuffer: turn the window off (stock EvoFlipC3Common, nvkms-evo3.c).
 		 * DRM frees the previous framebuffer after this commit, so the window must let go of it. */
@@ -10905,7 +11119,8 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	mutex_unlock(&dev->commit_lock);
 	if (ret != 0 || !wait_win_ctrl)
 		return ret;
-	if (!nvdisp_pb_wait_idle(wait_win_ctrl, wait_win_put) ||
+	if (!(kms_is_evo(dev) ? evo_service_sv_and_wait_idle(dev, wait_win_ctrl, wait_win_put)
+			      : nvdisp_pb_wait_idle(wait_win_ctrl, wait_win_put)) ||
 	    (win_off && !nvdisp_win_wait_off(dev, wait_win_ctrl)))
 		return kms_fail(-ETIMEDOUT, "head %u: window channel did not go idle%s", commit->head,
 				win_off ? " or did not let go of its surface" : "");
@@ -14069,7 +14284,7 @@ static bool nv_rs_modeset_file_is_owner(struct nv_rs_modeset_file *f, u32 device
  * (win_ready false) has no main layer to wait on; stock never has an active head in that state, so it is skipped. */
 static bool kms_head_base_idle(struct nv_rs_kms_device *dev, u32 head)
 {
-	void __iomem *ctrl = dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
+	void __iomem *ctrl = kms_win_ctrl(dev, head);
 	u32 get = readl(ctrl + 0x000U);
 
 	/* An all-ones read means the device is gone: never idle. */
