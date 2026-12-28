@@ -63,8 +63,8 @@ const NOTE_EVO_CHAN_STATE: u32 = 0x4556_0012;
 /// EVO `PDISP` FE/channel registers verified from 580.178.04 REA.
 const NV_PDISP_FE_INST_MEM0: u32 = 0x0061_0010;
 const NV_PDISP_FE_INST_MEM1: u32 = 0x0061_0014;
-/// Pascal `v02_08` `INST_MEM0`: `SYS_MEM_COH | VALID` (`_nv025114rm`).
-const INST_MEM0_SYS_MEM_COH_VALID: u32 = 0x0a;
+/// Pascal `v02_08` / Maxwell `INST_MEM0`: `VALID (8) | SYS_MEM_COH (3) = 0x0b` (`_nv025112rm`).
+const INST_MEM0_SYS_MEM_COH_VALID: u32 = 0x0b;
 const NV_PDISP_DSI_RM_INTR_MSK_AWAKEN: u32 = 0x0061_0090;
 const NV_PDISP_DSI_RM_INTR_EN0_AWAKEN: u32 = 0x0061_00a0;
 const NV_PDISP_DSI_RM_INTR_EN0_SV: u32 = 0x0061_00b0;
@@ -619,7 +619,10 @@ unsafe fn ensure_inst_mem(slot: &mut EvoGpuDisplay) -> Result<(), u32> {
     };
     let dma_hi16 = ((dma >> 16) as u32) & 0x7fff_ffff;
     let family = ArchFamily::from_boot0_arch((slot.boot0 >> 20) & 0x1ff);
-    let wr = if matches!(family, Some(ArchFamily::Maxwell1 | ArchFamily::Maxwell2)) {
+    let wr = if matches!(
+        family,
+        Some(ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal)
+    ) {
         io.write32(NV_PDISP_FE_INST_MEM0, (dma_hi16 << 8) | INST_MEM0_SYS_MEM_COH_VALID)
     } else {
         io.write32(NV_PDISP_FE_INST_MEM0, INST_MEM0_SYS_MEM_COH_VALID)
@@ -919,7 +922,7 @@ pub(crate) unsafe fn alloc_channel(
             return Some(NV_ERR_INVALID_ARGUMENT);
         }
         let ch_off = u32::from(ch_num) * NV_PDISP_CHNCTL_STRIDE;
-        let pbbase = (((pb_phys >> 12) as u32) << 4) | 2; // SYS_MEM_COH = 2 (_nv022648rm)
+        let pbbase = (((pb_phys >> 12) as u32) << 4) | 3; // SYS_MEM_COH = 3 (_nv022648rm)
         let _ = io.write32(NV_PDISP_PBBASE_0 + ch_off, pbbase);
         let _ = io.write32(NV_PDISP_PBLIMIT_0 + ch_off, 0x0001_0000);
         let _ = io.write32(NV_PDISP_PBCTL2_0 + ch_off, h_client & 0x3fff);
@@ -934,7 +937,12 @@ pub(crate) unsafe fn alloc_channel(
             if let Ok(v) = io.read32(chnctl) {
                 ch_val = v;
                 let st = (v >> 16) & 0x1f;
-                if st == 4 || st == 5 {
+                let is_idle = if ch_num == 0 {
+                    st == 0x0a || st == 0x0c
+                } else {
+                    st == 0x03
+                };
+                if is_idle {
                     break;
                 }
             }

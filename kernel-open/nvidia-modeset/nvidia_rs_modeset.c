@@ -2362,7 +2362,21 @@ static bool evo_service_sv_and_wait_idle(struct nv_rs_kms_device *dev,
 			return true;
 		usleep_range(200, 500);
 	}
-	return readl(ch_ctrl + 0x004U) == target_put;
+	{
+		u32 cur_get = readl(ch_ctrl + 0x004U);
+
+		if (cur_get == target_put)
+			return true;
+		if (dev->disp_fe)
+			pr_warn_ratelimited("nvidia_rs_modeset: evo wait_idle timeout put=%u get=0x%08x disp=0x%08x sv=0x%08x err=0x%08x exc0=0x%08x exc1=0x%08x\n",
+					    target_put, cur_get,
+					    readl(dev->disp_fe + EVO_FE_INTR_DISPATCH),
+					    readl(dev->disp_fe + EVO_FE_INTR_SV),
+					    readl(dev->disp_fe + 0x10084U),
+					    readl(dev->disp_fe + 0x10420U),
+					    readl(dev->disp_fe + 0x10424U));
+		return false;
+	}
 }
 
 static u32 evo_fourcc_to_surf_params(u32 fourcc)
@@ -10701,12 +10715,15 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		if (kms_is_evo(dev)) {
 			u32 evo_hbase = EVO_HEAD_BASE + head * EVO_HEAD_STRIDE;
+			u32 evo_ctrl_or = 0x00000140U |
+					  ((m->flags & (1U << 1)) ? (1U << 1) : 0U) |
+					  ((m->flags & (1U << 3)) ? (1U << 2) : 0U);
 
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					EVO_SOR_SET_CTRL_BASE + sor * 0x20U,
 					((sor_proto & 0xfU) << 8) | (1U << head));
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					evo_hbase + EVO_HEAD_SET_CONTROL_OR, ctrl_or & 0xffU);
+					evo_hbase + EVO_HEAD_SET_CONTROL_OR, evo_ctrl_or);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					evo_hbase + EVO_HEAD_SET_CONTROL, 0x37086000U);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
