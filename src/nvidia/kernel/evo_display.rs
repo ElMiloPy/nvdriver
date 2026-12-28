@@ -40,6 +40,14 @@ const EDID_BUF_BYTES: usize = 256;
 const NOTE_EVO_DISP_CONFIG: u32 = 0x4556_0001;
 const NOTE_EVO_DISP_CONN: u32 = 0x4556_0002;
 const NOTE_EVO_DISP_EDID: u32 = 0x4556_0003;
+const NOTE_EVO_DISP_EDID_ERR: u32 = 0x4556_0004;
+
+/// `NV_PMGR_HYBRID_PADCTL(aux_port)` (`0x0000_e500 + aux_port * 0x50`, REA `_nv026271rm`).
+const NV_PMGR_HYBRID_PADCTL_BASE: u32 = 0x0000_e500;
+const NV_PMGR_HYBRID_PADCTL_STRIDE: u32 = 0x50;
+const HYBRID_PADCTL_MODE_I2C: u32 = 1 << 0;
+const HYBRID_PADCTL_AUX_INPUT_RCV: u32 = 1 << 1;
+const HYBRID_PADCTL_I2C_INPUT_RCV_MASK: u32 = 0xc000;
 
 /// `NV0073_CTRL_CMD_DFP_ASSIGN_SOR` (`0x00731152`) parameter size (matches `nvidia_rs_modeset.c`).
 const NV0073_DFP_ASSIGN_SOR_SIZE: usize = 80;
@@ -195,6 +203,32 @@ fn alloc_gpu_slot_index(gpu_id: u32) -> Option<usize> {
     None
 }
 
+/// Switches a hybrid DP-AUX/I2C pad into I2C mode following 580.178.04 `_nv026271rm`.
+fn set_hybrid_pad_i2c_mode(io: &mut PciRegIo, aux_port: u8) -> Result<(), NvStatus> {
+    if aux_port >= 4 {
+        return Ok(());
+    }
+    let reg = NV_PMGR_HYBRID_PADCTL_BASE + u32::from(aux_port) * NV_PMGR_HYBRID_PADCTL_STRIDE;
+    let v0 = io.read32(reg)?;
+    io.write32(reg, v0 | HYBRID_PADCTL_MODE_I2C)?;
+    let v1 = io.read32(reg)?;
+    io.write32(
+        reg,
+        (v1 & !HYBRID_PADCTL_AUX_INPUT_RCV) | HYBRID_PADCTL_I2C_INPUT_RCV_MASK,
+    )
+}
+
+fn i2c_err_code(err: pmgr_i2c::I2cError) -> u32 {
+    match err {
+        pmgr_i2c::I2cError::InvalidPort => 1,
+        pmgr_i2c::I2cError::BusError => 2,
+        pmgr_i2c::I2cError::NoAck => 3,
+        pmgr_i2c::I2cError::Timeout => 4,
+        pmgr_i2c::I2cError::BusBusy => 5,
+        pmgr_i2c::I2cError::InvalidSample => 6,
+    }
+}
+
 /// Probes connected TMDS outputs in `mask` over `NV_PMGR_I2C` DDC address `0x50`.
 /// Non-TMDS outputs (DP/eDP) require AUX probing and are left disconnected for now.
 #[inline(never)]
@@ -216,6 +250,9 @@ fn probe_connected_tmds(slot: &mut EvoGpuDisplay, mask: u32) {
                 if out.is_tmds() {
                     if let Some(port) = slot.board.pmgr_i2c_port_for_output(idx) {
                         if pmgr_i2c::pascal_port_locked(&mut io, u32::from(port)).is_none() {
+                            if let Some(aux_port) = slot.board.aux_port_for_output(idx) {
+                                let _ = set_hybrid_pad_i2c_mode(&mut io, aux_port);
+                            }
                             match pmgr_i2c::i2c_read_edid(
                                 &mut io,
                                 u32::from(port),
@@ -234,9 +271,34 @@ fn probe_connected_tmds(slot: &mut EvoGpuDisplay, mask: u32) {
                                         );
                                     }
                                 }
-                                _ => {
+                                Ok(n) => {
                                     slot.edid_lens[idx] = 0;
                                     slot.connected_mask &= !bit;
+                                    // SAFETY: `slot.pci` is live while `slot.valid` is true.
+                                    unsafe {
+                                        nv_rs_bringup_note(
+                                            io.pci,
+                                            NOTE_EVO_DISP_EDID_ERR,
+                                            ((idx as u32) << 24)
+                                                | ((port as u32) << 16)
+                                                | 0x8000
+                                                | (n as u32),
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    slot.edid_lens[idx] = 0;
+                                    slot.connected_mask &= !bit;
+                                    // SAFETY: `slot.pci` is live while `slot.valid` is true.
+                                    unsafe {
+                                        nv_rs_bringup_note(
+                                            io.pci,
+                                            NOTE_EVO_DISP_EDID_ERR,
+                                            ((idx as u32) << 24)
+                                                | ((port as u32) << 16)
+                                                | i2c_err_code(err),
+                                        );
+                                    }
                                 }
                             }
                         }
