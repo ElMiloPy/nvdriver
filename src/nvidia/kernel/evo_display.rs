@@ -42,6 +42,10 @@ const NOTE_EVO_DISP_CONN: u32 = 0x4556_0002;
 const NOTE_EVO_DISP_EDID: u32 = 0x4556_0003;
 const NOTE_EVO_DISP_EDID_ERR: u32 = 0x4556_0004;
 
+/// `NV_PMGR_HYBRID_PADCFG(aux_port)` (`0x0000_e4f8 + aux_port * 0x50`, REA `_nv026227rm`).
+const NV_PMGR_HYBRID_PADCFG_BASE: u32 = 0x0000_e4f8;
+const HYBRID_PADCFG_PWRDOWN: u32 = 1 << 16;
+
 /// `NV_PMGR_HYBRID_PADCTL(aux_port)` (`0x0000_e500 + aux_port * 0x50`, REA `_nv026271rm`).
 const NV_PMGR_HYBRID_PADCTL_BASE: u32 = 0x0000_e500;
 const NV_PMGR_HYBRID_PADCTL_STRIDE: u32 = 0x50;
@@ -203,10 +207,16 @@ fn alloc_gpu_slot_index(gpu_id: u32) -> Option<usize> {
     None
 }
 
-/// Switches a hybrid DP-AUX/I2C pad into I2C mode following 580.178.04 `_nv026271rm`.
+/// Powers up (`_nv026227rm`) and switches a hybrid DP-AUX/I2C pad into I2C mode (`_nv026271rm`).
 fn set_hybrid_pad_i2c_mode(io: &mut PciRegIo, aux_port: u8) -> Result<(), NvStatus> {
     if aux_port >= 4 {
         return Ok(());
+    }
+    let cfg_reg = NV_PMGR_HYBRID_PADCFG_BASE + u32::from(aux_port) * NV_PMGR_HYBRID_PADCTL_STRIDE;
+    let cfg = io.read32(cfg_reg)?;
+    if (cfg & HYBRID_PADCFG_PWRDOWN) != 0 {
+        io.write32(cfg_reg, cfg & !HYBRID_PADCFG_PWRDOWN)?;
+        delay_us(400);
     }
     let reg = NV_PMGR_HYBRID_PADCTL_BASE + u32::from(aux_port) * NV_PMGR_HYBRID_PADCTL_STRIDE;
     let v0 = io.read32(reg)?;
