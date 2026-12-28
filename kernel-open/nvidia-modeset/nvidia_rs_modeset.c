@@ -10730,7 +10730,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					evo_hbase + EVO_HEAD_SET_CONTROL_OR, evo_ctrl_or);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					evo_hbase + EVO_HEAD_SET_CONTROL, 0x37086000U);
+					evo_hbase + EVO_HEAD_SET_CONTROL, 0x21084000U);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					evo_hbase + EVO_HEAD_SET_RASTER_SIZE,
 					((m->vtotal & 0x7fffU) << 16) | (m->htotal & 0x7fffU));
