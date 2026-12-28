@@ -63,11 +63,24 @@ const NOTE_EVO_CHAN_STATE: u32 = 0x4556_0012;
 /// EVO `PDISP` FE/channel registers verified from 580.178.04 REA.
 const NV_PDISP_FE_INST_MEM0: u32 = 0x0061_0010;
 const NV_PDISP_FE_INST_MEM1: u32 = 0x0061_0014;
-/// EVO FE hardware/software capability registers (`_nv024198rm`, `_nv024725rm`, `_nv023724rm`).
-const NV_PDISP_FE_HW_SYS_CAP: u32 = 0x0061_0018;
-const NV_PDISP_FE_SW_HEAD_CAP_BASE: u32 = 0x0061_0020;
-const NV_PDISP_FE_SW_HEAD_CAP_STRIDE: u32 = 0x0000_0800;
-const NV_PDISP_FE_SW_SYS_CAP: u32 = 0x0061_0024;
+/// EVO hardware/software capability registers verified from 580.178.04 REA
+/// (`_nv035315rm`/`_nv035466rm`, `_nv021763rm`, `_nv056934rm`/`_nv057085rm`/`_nv057087rm`,
+/// `_nv051403rm`/`_nv051416rm`, `_nv025120rm`).
+const NV_PDISP_DSI_SYS_CAP: u32 = 0x0061_2004;
+const NV_PDISP_DSI_DISP_CAP0: u32 = 0x0061_2008;
+const NV_PDISP_DSI_DISP_CAP1: u32 = 0x0061_200c;
+const NV_PDISP_DSI_SW_SYS_CAP: u32 = 0x0061_01a0;
+const NV_PDISP_DSI_SW_DISP_CAP0: u32 = 0x0061_01a4;
+const NV_PDISP_DSI_SW_DISP_CAP1: u32 = 0x0061_01a8;
+const NV_PDISP_CAP_STRIDE: u32 = 0x0000_0800;
+const NV_PDISP_HEAD_CAPB_BASE: u32 = 0x0061_6104;
+const NV_PDISP_DSI_SW_HEAD_CAPB_BASE: u32 = 0x0061_01b4;
+const NV_PDISP_DAC_CAP_BASE: u32 = 0x0061_a000;
+const NV_PDISP_DSI_SW_DAC_CAP_BASE: u32 = 0x0061_01c0;
+const NV_PDISP_SOR_CAP_BASE: u32 = 0x0061_c000;
+const NV_PDISP_DSI_SW_SOR_CAP_BASE: u32 = 0x0063_01c4;
+const NV_PDISP_PIOR_CAP_BASE: u32 = 0x0062_0000;
+const NV_PDISP_DSI_SW_PIOR_CAP_BASE: u32 = 0x0061_01c8;
 /// Pascal `v02_08` / Maxwell `INST_MEM0`: `VALID (8) | SYS_MEM_COH (3) = 0x0b` (`_nv025112rm`).
 const INST_MEM0_SYS_MEM_COH_VALID: u32 = 0x0b;
 const NV_PDISP_DSI_RM_INTR_MSK_AWAKEN: u32 = 0x0061_0090;
@@ -595,6 +608,62 @@ pub(crate) fn has_gpu(gpu_id: u32) -> bool {
     !slot.board.outputs.is_headless()
 }
 
+/// Mirrors EVO HW capability registers into the SW capability registers
+/// verified from 580.178.04 REA (`_nv035315rm`/`_nv035466rm`, `_nv021763rm`,
+/// `_nv056934rm`/`_nv057085rm`/`_nv057087rm`, `_nv051403rm`/`_nv051416rm`, `_nv025120rm`).
+#[inline(never)]
+fn init_evo_sw_caps(io: &mut PciRegIo) {
+    let Ok(sys_cap) = io.read32(NV_PDISP_DSI_SYS_CAP) else {
+        return;
+    };
+    if sys_cap == 0 || sys_cap == 0xffff_ffff {
+        return;
+    }
+    let mut i = 0u32;
+    while i < 4 {
+        let stride = i * NV_PDISP_CAP_STRIDE;
+        if (sys_cap & (1u32 << i)) != 0 {
+            let mut j = 0u32;
+            while j < 3 {
+                if let Ok(v) = io.read32(NV_PDISP_HEAD_CAPB_BASE + stride + j * 4) {
+                    let _ = io.write32(
+                        NV_PDISP_DSI_SW_HEAD_CAPB_BASE + stride + j * 4,
+                        v & 0x7fff_7fff,
+                    );
+                }
+                j += 1;
+            }
+        }
+        if (sys_cap & (1u32 << (4 + i))) != 0 {
+            if let Ok(v) = io.read32(NV_PDISP_DAC_CAP_BASE + stride) {
+                let _ = io.write32(NV_PDISP_DSI_SW_DAC_CAP_BASE + stride, v & 1);
+            }
+        }
+        if (sys_cap & (1u32 << (8 + i))) != 0 {
+            if let Ok(v) = io.read32(NV_PDISP_SOR_CAP_BASE + stride) {
+                let _ = io.write32(NV_PDISP_DSI_SW_SOR_CAP_BASE + stride, v & 0x0f00_2b0f);
+            }
+        }
+        if (sys_cap & (1u32 << (20 + i))) != 0 {
+            if let Ok(v) = io.read32(NV_PDISP_PIOR_CAP_BASE + stride) {
+                let _ = io.write32(NV_PDISP_DSI_SW_PIOR_CAP_BASE + stride, v & 0x0101_0008);
+            }
+        }
+        i += 1;
+    }
+    let _ = io.write32(NV_PDISP_DSI_SW_SYS_CAP, sys_cap);
+    if let Ok(v) = io.read32(NV_PDISP_DSI_DISP_CAP0) {
+        if v != 0xffff_ffff {
+            let _ = io.write32(NV_PDISP_DSI_SW_DISP_CAP0, v);
+        }
+    }
+    if let Ok(v) = io.read32(NV_PDISP_DSI_DISP_CAP1) {
+        if v != 0xffff_ffff {
+            let _ = io.write32(NV_PDISP_DSI_SW_DISP_CAP1, v);
+        }
+    }
+}
+
 /// Allocates and programs the 64 KiB coherent EVO Display Instance Memory (`INST_MEM`)
 /// per 580.178.04 REA `_nv025114rm` (Pascal/Volta) and `_nv025112rm` (Maxwell).
 #[inline(never)]
@@ -643,21 +712,7 @@ unsafe fn ensure_inst_mem(slot: &mut EvoGpuDisplay) -> Result<(), u32> {
         unsafe { nv_rs_rmapi_os_free_pages(tok) };
         return Err(NV_ERR_NOT_SUPPORTED);
     }
-    if let Ok(cap) = io.read32(NV_PDISP_FE_HW_SYS_CAP) {
-        if cap != 0 && cap != 0xffff_ffff {
-            let _ = io.write32(NV_PDISP_FE_SW_SYS_CAP, cap);
-            let mut h = 0u32;
-            while h < 4 {
-                if (cap & (1u32 << h)) != 0 {
-                    let _ = io.write32(
-                        NV_PDISP_FE_SW_HEAD_CAP_BASE + h * NV_PDISP_FE_SW_HEAD_CAP_STRIDE,
-                        0x1f,
-                    );
-                }
-                h += 1;
-            }
-        }
-    }
+    init_evo_sw_caps(&mut io);
     slot.inst_mem_token = tok;
     slot.inst_mem_dma = dma;
     slot.inst_mem_cpu = cpu;
