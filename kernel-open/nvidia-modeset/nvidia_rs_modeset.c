@@ -3377,6 +3377,9 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			}
 			if (nv_rs_modeset_open_gpu(gpu_id, NULL) == 0) {
 				dev->rm_open = true;
+				/* Refresh caps post-open so pre-GSP DCB headless classification
+				 * (display_present=0 on compute-only 3D controllers) takes effect. */
+				(void)nv_rs_modeset_query_gpu_caps(gpu_id, &dev->caps);
 				/* A teardown whose client free GSP-RM refused parked its
 				 * buffers in the core module.  Retry that free here: the RM
 				 * path is alive again, and no client of this open exists yet,

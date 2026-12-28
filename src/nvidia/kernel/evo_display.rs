@@ -35,7 +35,6 @@ unsafe extern "C" {
 const MAX_EVO_GPUS: usize = 8;
 const MAX_CLIENT_DISP: usize = 32;
 const EDID_BUF_BYTES: usize = 256;
-const NV_PROM_DATA_BASE: u64 = 0x0030_0000;
 
 /// Bringup diagnostic note codes for EVO display initialization (`"EV"` = `0x4556`).
 const NOTE_EVO_DISP_CONFIG: u32 = 0x4556_0001;
@@ -153,7 +152,8 @@ fn is_pre_gsp_family(boot0: u32) -> bool {
 fn read_prom_word(pci: *mut c_void, off: u64) -> u32 {
     let mut val = 0xffff_ffffu32;
     // SAFETY: `pci` is a live PCI handle passed during GPU activation.
-    let rc = unsafe { nv_rs_pci_read32(pci, NV_PROM_DATA_BASE + off, &mut val) };
+    // `read_prom_dcb_board_info_into` already includes `PROM_BASE = 0x0030_0000`.
+    let rc = unsafe { nv_rs_pci_read32(pci, off, &mut val) };
     if rc == 0 {
         val
     } else {
