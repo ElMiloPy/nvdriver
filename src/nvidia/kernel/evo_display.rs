@@ -49,7 +49,7 @@ const EDID_BUF_BYTES: usize = 256;
 const EVO_INST_MEM_PAGES: u64 = 16; // 64 KiB
 const EVO_HASH_ENTRIES: usize = 512;
 const EVO_HASH_WORDS: usize = EVO_HASH_ENTRIES / 64;
-const EVO_CTXDMA_INST_SLOT_BASE: u16 = 0x80; // 0x1000 / 0x20
+const EVO_CTXDMA_INST_SLOT_BASE: u16 = 0x100; // 0x1000 / 0x10 (16-byte units per _nv037462rm)
 
 /// Bringup diagnostic note codes for EVO display initialization (`"EV"` = `0x4556`).
 const NOTE_EVO_DISP_CONFIG: u32 = 0x4556_0001;
@@ -857,7 +857,7 @@ pub(crate) unsafe fn alloc_ctxdma(
             None => return Some(nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0),
         }
     };
-    let inst_slot = EVO_CTXDMA_INST_SLOT_BASE + idx as u16;
+    let inst_slot = EVO_CTXDMA_INST_SLOT_BASE + (idx as u16) * 2;
     let target_bits = if mem.h_class == 0x003e || h_memory == NV_KMS_H_SYNC_PB_MEM {
         3u32 // SYS_MEM_COH (_nv037462rm)
     } else {
@@ -868,8 +868,8 @@ pub(crate) unsafe fn alloc_ctxdma(
     let word0 = ((mem.pte_kind & 0xff) << 20) | 0x40 | 0x04 | target_bits;
     let word1 = (base >> 8) as u32;
     let word2 = (end >> 8) as u32;
-    let entry_ptr = (slot.inst_mem_cpu + usize::from(inst_slot) * 0x20) as *mut u32;
-    // SAFETY: `inst_mem_cpu` covers 64 KiB and `inst_slot` is in `0x80..0xa0` (offset < 0x1400).
+    let entry_ptr = (slot.inst_mem_cpu + usize::from(inst_slot) * 0x10) as *mut u32;
+    // SAFETY: `inst_mem_cpu` covers 64 KiB and `inst_slot` is in `0x100..0x140` (offset `0x1000..0x1400`).
     unsafe {
         ptr::write_volatile(entry_ptr.add(0), word0);
         ptr::write_volatile(entry_ptr.add(1), word1);
