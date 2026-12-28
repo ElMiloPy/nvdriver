@@ -131,6 +131,23 @@ const HYBRID_PADCTL_MODE_I2C: u32 = 1 << 0;
 const HYBRID_PADCTL_AUX_INPUT_RCV: u32 = 1 << 1;
 const HYBRID_PADCTL_I2C_INPUT_RCV_MASK: u32 = 0xc000;
 
+/// Pascal/Volta `NV_PMGR_DP_AUX*` registers (`stride = 0x50`, ports `0..=6`, REA `_nv026154rm`/`_nv026138rm`).
+const PASCAL_DP_AUX_DATA_OUT_BASE: u32 = 0x0000_d930;
+const PASCAL_DP_AUX_DATA_IN_BASE: u32 = 0x0000_d940;
+const PASCAL_DP_AUX_ADDR_BASE: u32 = 0x0000_d950;
+const PASCAL_DP_AUX_CTL_BASE: u32 = 0x0000_d954;
+const PASCAL_DP_AUX_STAT_BASE: u32 = 0x0000_d958;
+const DP_AUX_CTL_RST: u32 = 1 << 31;
+const DP_AUX_CTL_TRANSACTREQ: u32 = 1 << 16;
+const DP_AUX_CTL_ADDR_ONLY: u32 = 1 << 8;
+const DP_AUX_STAT_HPD_PLUGGED: u32 = 1 << 28;
+const DP_AUX_STAT_ERR_MASK: u32 = 0x0f00;
+const DP_AUX_REPLY_DEFER_I2C: u32 = 8;
+const DP_AUX_REPLY_DEFER_AUX: u32 = 2;
+const NV0073_DP_AUXCH_CTRL_SIZE: usize = 48;
+const NV_ERR_GENERIC: u32 = 0xffff;
+const NV_ERR_TIMEOUT: u32 = 0x65;
+
 /// `NV0073_CTRL_CMD_DFP_ASSIGN_SOR` (`0x00731152`) parameter size (matches `nvidia_rs_modeset.c`).
 const NV0073_DFP_ASSIGN_SOR_SIZE: usize = 80;
 /// `NV0073_CTRL_DFP_ASSIGN_SOR_PARAMS::sorAssignList` byte offset and stride.
@@ -372,9 +389,14 @@ fn alloc_gpu_slot_index(gpu_id: u32) -> Option<usize> {
     None
 }
 
-/// Powers up (`_nv026227rm` / `_nv026228rm`) and switches a hybrid DP-AUX/I2C pad into I2C mode
-/// (`_nv026271rm` / `_nv026272rm`).
-fn set_hybrid_pad_i2c_mode(io: &mut PciRegIo, boot0: u32, aux_port: u8) -> Result<(), NvStatus> {
+/// Powers up (`_nv026227rm` / `_nv026228rm`) and switches a hybrid DP-AUX/I2C pad into
+/// I2C (`i2c_mode = true`) or DP-AUX (`i2c_mode = false`) mode (`_nv026271rm` / `_nv026272rm`).
+fn set_hybrid_pad_mode(
+    io: &mut PciRegIo,
+    boot0: u32,
+    aux_port: u8,
+    i2c_mode: bool,
+) -> Result<(), NvStatus> {
     let (cfg_base, ctl_base, max_ports) = match ArchFamily::from_boot0_arch((boot0 >> 20) & 0x1ff) {
         Some(ArchFamily::Maxwell1 | ArchFamily::Maxwell2) => (
             MAXWELL_HYBRID_PADCFG_BASE,
@@ -401,12 +423,180 @@ fn set_hybrid_pad_i2c_mode(io: &mut PciRegIo, boot0: u32, aux_port: u8) -> Resul
     }
     let reg = ctl_base + u32::from(aux_port) * HYBRID_PADCTL_STRIDE;
     let v0 = io.read32(reg)?;
-    io.write32(reg, v0 | HYBRID_PADCTL_MODE_I2C)?;
-    let v1 = io.read32(reg)?;
-    io.write32(
-        reg,
-        (v1 & !HYBRID_PADCTL_AUX_INPUT_RCV) | HYBRID_PADCTL_I2C_INPUT_RCV_MASK,
+    if i2c_mode {
+        io.write32(reg, v0 | HYBRID_PADCTL_MODE_I2C)?;
+        let v1 = io.read32(reg)?;
+        io.write32(
+            reg,
+            (v1 & !HYBRID_PADCTL_AUX_INPUT_RCV) | HYBRID_PADCTL_I2C_INPUT_RCV_MASK,
+        )
+    } else {
+        io.write32(reg, v0 & !HYBRID_PADCTL_MODE_I2C)?;
+        let v1 = io.read32(reg)?;
+        io.write32(
+            reg,
+            (v1 & !HYBRID_PADCTL_I2C_INPUT_RCV_MASK) | HYBRID_PADCTL_AUX_INPUT_RCV,
+        )
+    }
+}
+
+fn is_pascal_or_volta(boot0: u32) -> bool {
+    matches!(
+        ArchFamily::from_boot0_arch((boot0 >> 20) & 0x1ff),
+        Some(ArchFamily::Pascal | ArchFamily::Volta)
     )
+}
+
+/// Executes one bounded DP-AUX / I2C-over-AUX transaction on Pascal/Volta (`_nv026154rm` / `_nv026138rm`).
+/// Returns `Ok((out_size, reply_type))` or `Err(nv_status)`.
+fn pascal_dp_aux_transact(
+    io: &mut PciRegIo,
+    aux_port: u8,
+    b_addr_only: bool,
+    cmd: u32,
+    addr: u32,
+    data: &mut [u8; 16],
+    size_in: u32,
+) -> Result<(u32, u32), u32> {
+    if aux_port >= PASCAL_HYBRID_PAD_MAX_PORTS || size_in >= 16 {
+        return Err(NV_ERR_INVALID_ARGUMENT);
+    }
+    let off = u32::from(aux_port) * HYBRID_PADCTL_STRIDE;
+    let stat_reg = PASCAL_DP_AUX_STAT_BASE + off;
+    let init_stat = io.read32(stat_reg).map_err(|_| NV_ERR_GENERIC)?;
+    if (init_stat & DP_AUX_STAT_HPD_PLUGGED) == 0 {
+        return Err(NV_ERR_GENERIC);
+    }
+    let is_read = (cmd & 1) != 0;
+    io.write32(PASCAL_DP_AUX_ADDR_BASE + off, addr)
+        .map_err(|_| NV_ERR_GENERIC)?;
+    if !is_read {
+        let mut i = 0usize;
+        while i < 4 {
+            io.write32(
+                PASCAL_DP_AUX_DATA_OUT_BASE + off + (i as u32) * 4,
+                le::idx::u32(data, i * 4),
+            )
+            .map_err(|_| NV_ERR_GENERIC)?;
+            i += 1;
+        }
+    }
+    let ctl_reg = PASCAL_DP_AUX_CTL_BASE + off;
+    let old_ctl = io.read32(ctl_reg).map_err(|_| NV_ERR_GENERIC)?;
+    let ctl_base = (old_ctl & 0xffff_0f00 & !DP_AUX_CTL_ADDR_ONLY)
+        | (if b_addr_only { DP_AUX_CTL_ADDR_ONLY } else { 0 })
+        | ((cmd & 0xf) << 12)
+        | (size_in & 0xff);
+    io.write32(ctl_reg, ctl_base | DP_AUX_CTL_RST)
+        .map_err(|_| NV_ERR_GENERIC)?;
+    io.write32(ctl_reg, ctl_base).map_err(|_| NV_ERR_GENERIC)?;
+
+    let mut attempt = 0u32;
+    while attempt < 8 {
+        io.write32(ctl_reg, ctl_base | DP_AUX_CTL_TRANSACTREQ)
+            .map_err(|_| NV_ERR_GENERIC)?;
+        let mut done = false;
+        let mut poll = 0u32;
+        while poll < 400 {
+            let cur = io.read32(ctl_reg).map_err(|_| NV_ERR_GENERIC)?;
+            if (cur & DP_AUX_CTL_TRANSACTREQ) == 0 {
+                done = true;
+                break;
+            }
+            delay_us(10);
+            poll += 1;
+        }
+        if !done {
+            return Err(NV_ERR_TIMEOUT);
+        }
+        let stat = io.read32(stat_reg).map_err(|_| NV_ERR_GENERIC)?;
+        if (stat & DP_AUX_STAT_ERR_MASK) != 0 {
+            let _ = io.write32(stat_reg, stat);
+            return Err(NV_ERR_TIMEOUT);
+        }
+        let reply_type = (stat >> 16) & 0xf;
+        let reply_m = stat & 0xff;
+        if reply_type == DP_AUX_REPLY_DEFER_AUX || reply_type == DP_AUX_REPLY_DEFER_I2C {
+            delay_us(400);
+            attempt += 1;
+            continue;
+        }
+        if reply_type == 0 {
+            if is_read {
+                let n = reply_m.min(size_in + 1).min(16);
+                let mut i = 0usize;
+                while i < 4 {
+                    let w = io
+                        .read32(PASCAL_DP_AUX_DATA_IN_BASE + off + (i as u32) * 4)
+                        .map_err(|_| NV_ERR_GENERIC)?;
+                    le::idx::put_u32(data, i * 4, w);
+                    i += 1;
+                }
+                return Ok((n, 0));
+            }
+            let n = if reply_m == 0 {
+                size_in + 1
+            } else {
+                reply_m.min(16)
+            };
+            return Ok((n, 0));
+        }
+        return Ok((reply_m, reply_type));
+    }
+    Err(NV_ERR_TIMEOUT)
+}
+
+/// Probes one DP/eDP output's HPD status and reads up to 256 B EDID over I2C-over-AUX (`0x50`).
+fn probe_dp_output_over_aux(
+    io: &mut PciRegIo,
+    boot0: u32,
+    aux_port: u8,
+    edid_out: &mut [u8; 256],
+) -> (bool, u16) {
+    if !is_pascal_or_volta(boot0) || aux_port >= PASCAL_HYBRID_PAD_MAX_PORTS {
+        return (false, 0);
+    }
+    let _ = set_hybrid_pad_mode(io, boot0, aux_port, false);
+    let stat_reg = PASCAL_DP_AUX_STAT_BASE + u32::from(aux_port) * HYBRID_PADCTL_STRIDE;
+    let Ok(stat) = io.read32(stat_reg) else {
+        return (false, 0);
+    };
+    if (stat & DP_AUX_STAT_HPD_PLUGGED) == 0 {
+        return (false, 0);
+    }
+    let mut buf = [0u8; 16];
+    // Write starting EDID offset 0x00 with I2C_WR_MOT (cmd = 4).
+    if !matches!(
+        pascal_dp_aux_transact(io, aux_port, false, 4, 0x50, &mut buf, 0),
+        Ok((_, 0))
+    ) {
+        return (true, 0);
+    }
+    let mut total = 0usize;
+    let mut want = pmgr_i2c::EDID_BLOCK_BYTES;
+    while total < want && total < 256 {
+        let chunk = (want - total).min(16);
+        let mut rbuf = [0u8; 16];
+        match pascal_dp_aux_transact(io, aux_port, false, 5, 0x50, &mut rbuf, (chunk - 1) as u32) {
+            Ok((n, 0)) if n > 0 => {
+                let take = (n as usize).min(chunk);
+                le::idx::copy(&mut edid_out[total..total + take], &rbuf[..take]);
+                total += take;
+                if total == pmgr_i2c::EDID_BLOCK_BYTES && edid_out[0x7e] > 0 {
+                    want = 256;
+                }
+            }
+            _ => break,
+        }
+    }
+    let mut stop_buf = [0u8; 16];
+    let _ = pascal_dp_aux_transact(io, aux_port, true, 1, 0x50, &mut stop_buf, 0);
+    let edid_len = if total >= pmgr_i2c::EDID_BLOCK_BYTES {
+        total as u16
+    } else {
+        0
+    };
+    (true, edid_len)
 }
 
 fn i2c_err_code(err: pmgr_i2c::I2cError) -> u32 {
@@ -442,7 +632,7 @@ fn probe_connected_tmds(slot: &mut EvoGpuDisplay, mask: u32) {
                     if let Some(port) = slot.board.pmgr_i2c_port_for_output(idx) {
                         if pmgr_i2c::pascal_port_locked(&mut io, u32::from(port)).is_none() {
                             if let Some(aux_port) = slot.board.aux_port_for_output(idx) {
-                                let _ = set_hybrid_pad_i2c_mode(&mut io, slot.boot0, aux_port);
+                                let _ = set_hybrid_pad_mode(&mut io, slot.boot0, aux_port, true);
                             }
                             match pmgr_i2c::i2c_read_edid(
                                 &mut io,
@@ -493,6 +683,30 @@ fn probe_connected_tmds(slot: &mut EvoGpuDisplay, mask: u32) {
                                 }
                             }
                         }
+                    }
+                } else if let Some(aux_port) = slot.board.aux_port_for_output(idx) {
+                    let (plugged, edid_len) = probe_dp_output_over_aux(
+                        &mut io,
+                        slot.boot0,
+                        aux_port,
+                        &mut slot.edids[idx],
+                    );
+                    if plugged {
+                        slot.connected_mask |= bit;
+                        slot.edid_lens[idx] = edid_len;
+                        if edid_len > 0 {
+                            // SAFETY: `slot.pci` is live while `slot.valid` is true.
+                            unsafe {
+                                nv_rs_bringup_note(
+                                    io.pci,
+                                    NOTE_EVO_DISP_EDID,
+                                    ((idx as u32) << 16) | u32::from(edid_len),
+                                );
+                            }
+                        }
+                    } else {
+                        slot.connected_mask &= !bit;
+                        slot.edid_lens[idx] = 0;
                     }
                 }
             }
@@ -1550,6 +1764,45 @@ fn dispatch_nv0073(slot: &mut EvoGpuDisplay, cmd: u32, params: &mut [u8]) -> u32
                 slot.hdmi_enabled_mask &= !display_id;
             }
             NV_OK
+        }
+        0x0073_1341 => {
+            // NV0073_CTRL_CMD_DP_AUXCH_CTRL (48 bytes, REA `_nv025331rm` / `_nv026154rm` / `_nv026138rm`).
+            if params.len() < NV0073_DP_AUXCH_CTRL_SIZE {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            if slot.pci == 0 || !is_pascal_or_volta(slot.boot0) {
+                return NV_ERR_NOT_SUPPORTED;
+            }
+            let dpy_id = rd_u32(params, 0x04);
+            if dpy_id == 0 || (dpy_id & (dpy_id - 1)) != 0 {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            let Some((idx, _)) = slot.board.output_for_dpy_id(dpy_id) else {
+                return NV_ERR_INVALID_ARGUMENT;
+            };
+            let Some(aux_port) = slot.board.aux_port_for_output(idx) else {
+                return NV_ERR_INVALID_ARGUMENT;
+            };
+            let b_addr_only = params[0x08] != 0;
+            let aux_cmd = rd_u32(params, 0x0c);
+            let addr = rd_u32(params, 0x10);
+            let size_in = rd_u32(params, 0x24);
+            let mut buf = [0u8; 16];
+            copy(&mut buf, &params[0x14..0x24]);
+            let mut io = PciRegIo {
+                pci: slot.pci as *mut c_void,
+            };
+            let _ = set_hybrid_pad_mode(&mut io, slot.boot0, aux_port, false);
+            match pascal_dp_aux_transact(&mut io, aux_port, b_addr_only, aux_cmd, addr, &mut buf, size_in) {
+                Ok((out_size, reply_type)) => {
+                    copy(&mut params[0x14..0x24], &buf);
+                    put_u32(params, 0x24, out_size);
+                    put_u32(params, 0x28, reply_type);
+                    put_u32(params, 0x2c, 0);
+                    NV_OK
+                }
+                Err(st) => st,
+            }
         }
         0x0073_0288 | 0x0073_0295 => NV_OK, // SET_OD_PACKET / SET_MONITOR_POWER
         _ => NV_ERR_NOT_SUPPORTED,

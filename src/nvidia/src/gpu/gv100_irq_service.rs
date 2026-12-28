@@ -1003,12 +1003,20 @@ pub const PFIFO_INTR_LB_ERROR: u32 = 0x0000_258c;
 pub const PFIFO_INTR_FB_FLUSH_TIMEOUT: u32 = PFIFO_INTR_LB_ERROR;
 /// `NV_PFIFO_INTR_PBDMA_ID` (`0x25a0`, `_nv028215rm`): bit `i` = PBDMA `i` pending (`0..14`).
 pub const PFIFO_INTR_PBDMA_ID: u32 = 0x0000_25a0;
+/// `NV_PFIFO_INTR_MMU_FAULT_ID` (`0x259c`, Maxwell/Pascal REA `_nv027958rm`): bit `u` = unit `u` fault pending.
+pub const PFIFO_INTR_MMU_FAULT_ID: u32 = 0x0000_259c;
+/// `NV_PFIFO_INTR_MMU_FAULT_INST(u)` (`0x2800 + u * 0x10`: INST, VA_LO, VA_HI, INFO).
+const PFIFO_INTR_MMU_FAULT_INST_BASE: u32 = 0x0000_2800;
+/// `NV_PFIFO_INTR_0_MMU_FAULT` (bit 28, level-triggered from `0x259c` on Maxwell/Pascal).
+pub const PFIFO_INTR_0_MMU_FAULT: u32 = 0x1000_0000;
 /// `NV_PFIFO_INTR_0_PBDMA_INTR` (bit 29, level-triggered from `NV_PPBDMA_INTR_0/1`).
 pub const PFIFO_INTR_0_PBDMA_INTR: u32 = 0x2000_0000;
 /// `NV_PFIFO_INTR_0_RUNLIST_EVENT` (bit 30, level-triggered from `NV_PFIFO_INTR_RUNLIST`).
 pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
 /// `NV_PFIFO_INTR_0_CHANNEL_INTR`: a channel ran its non-stall interrupt method (`0x20`).
 pub const PFIFO_INTR_0_CHANNEL_INTR: u32 = 0x8000_0000;
+/// Xid 31: GPU memory page fault (`FIFO_MMU_FAULT`).
+const XID_FIFO_MMU_FAULT: u32 = 31;
 /// `NV_PPBDMA_INTR_0(0)` (`0x040108`, stride `0x2000`, `_nv027911rm` / `_nv028348rm`).
 pub const PPBDMA_INTR_0_BASE: u32 = 0x0004_0108;
 /// `NV_PPBDMA_INTR_0_PBCRC` (bit 19): pushbuffer CRC mismatch -> stock Xid 80 (`580.178.04`).
@@ -2180,8 +2188,56 @@ impl StormGuardedServicer {
             {
                 unserviced_fifo |= 0x0100_0000;
             }
-            let other_fifo =
-                fifo & !(PFIFO_INTR_0_RUNLIST_EVENT | PFIFO_INTR_0_PBDMA_INTR | unserviced_fifo);
+            let mut defer_mmu_fault = false;
+            if (fifo & PFIFO_INTR_0_MMU_FAULT) != 0 {
+                // Maxwell/Pascal MMU fault (REA `_nv027958rm`): bit 28 is level-triggered
+                // from `0x259c`; W1C-clear each captured unit in `0x259c` rather than
+                // writing bit 28 to `PFIFO_INTR_0`.
+                if let Some(units) = read_non_pri_fault(io, PFIFO_INTR_MMU_FAULT_ID)?
+                    && units != 0
+                {
+                    let mut queued = 0u32;
+                    for unit in 0..32u32 {
+                        if (units & (1u32 << unit)) == 0 {
+                            continue;
+                        }
+                        let base = PFIFO_INTR_MMU_FAULT_INST_BASE + unit * 0x10;
+                        let inst = io.read32(base)?;
+                        let va_lo = io.read32(base + 4)?;
+                        let va_hi = io.read32(base + 8)?;
+                        let info = io.read32(base + 0xc)?;
+                        let inst_ptr = u64::from(inst & 0x0fff_ffff) << 12;
+                        if inst_ptr != 0 {
+                            if !sink.can_accept() {
+                                defer_mmu_fault = true;
+                                deferred_for_batch = true;
+                                break;
+                            }
+                            let summary = PgraphExceptionSummary {
+                                exception: va_hi,
+                                gpc_detail: va_lo,
+                                warp_esr: info,
+                                current_ctx: inst,
+                                ..PgraphExceptionSummary::default()
+                            };
+                            if outcome.fatal_xid == 0 {
+                                outcome.fatal_xid = XID_FIFO_MMU_FAULT;
+                                outcome.fatal_inst_ptr = inst_ptr;
+                            }
+                            sink.record(summary, XID_FIFO_MMU_FAULT);
+                        }
+                        queued |= 1u32 << unit;
+                    }
+                    if queued != 0 {
+                        io.write32(PFIFO_INTR_MMU_FAULT_ID, queued)?;
+                    }
+                }
+            }
+            let other_fifo = fifo
+                & !(PFIFO_INTR_0_RUNLIST_EVENT
+                    | PFIFO_INTR_0_PBDMA_INTR
+                    | PFIFO_INTR_0_MMU_FAULT
+                    | unserviced_fifo);
             if other_fifo != 0 {
                 io.write32(PFIFO_INTR_0, other_fifo)?;
             }
@@ -2196,7 +2252,7 @@ impl StormGuardedServicer {
                 // enclosing servicer still continues independent PGRAPH work.
                 return Err(NvStatus(0x40));
             }
-            if defer_sched_bit || defer_pbdma || unserviced_fifo != 0 {
+            if defer_sched_bit || defer_pbdma || defer_mmu_fault || unserviced_fifo != 0 {
                 break;
             }
         }
@@ -6631,5 +6687,93 @@ mod tests {
         assert_eq!(svc2.quarantined_hub_fault, None);
         assert_eq!(sink2.faults.len(), 4);
         assert_eq!(sink2.faults[3], (f2, XID_MMU_FAULT));
+    }
+
+    #[test]
+    fn pfifo_mmu_fault_clears_259c_without_writing_bit28_or_quarantining() {
+        struct RecordingGpu {
+            inner: FakeGpu,
+            wrote_mmu_fault_to_pfifo_intr0: bool,
+            wrote_259c: u32,
+        }
+        impl RegisterIo for RecordingGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PFIFO_INTR_0 {
+                    // Model level-triggered bit 28 derived from `0x259c`.
+                    let base = self.inner.get(PFIFO_INTR_0) & !PFIFO_INTR_0_MMU_FAULT;
+                    let mmu = if self.inner.get(PFIFO_INTR_MMU_FAULT_ID) != 0 {
+                        PFIFO_INTR_0_MMU_FAULT
+                    } else {
+                        0
+                    };
+                    return Ok(base | mmu);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == PFIFO_INTR_0 && (value & PFIFO_INTR_0_MMU_FAULT) != 0 {
+                    self.wrote_mmu_fault_to_pfifo_intr0 = true;
+                }
+                if offset == PFIFO_INTR_MMU_FAULT_ID {
+                    self.wrote_259c |= value;
+                    let cur = self.inner.get(PFIFO_INTR_MMU_FAULT_ID);
+                    self.inner.set(PFIFO_INTR_MMU_FAULT_ID, cur & !value);
+                    return Ok(());
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let mut inner = FakeGpu::new();
+        inner.set(PMC_INTR_0, PMC_BIT_PFIFO);
+        inner.set(PFIFO_INTR_MMU_FAULT_ID, 1 << 3);
+        let base = PFIFO_INTR_MMU_FAULT_INST_BASE + 3 * 0x10;
+        inner.set(base, 0x0001_2345);
+        inner.set(base + 4, 0xdead_beef);
+        inner.set(base + 8, 0x0000_0007);
+        inner.set(base + 0xc, 0x0000_0020);
+        let mut gpu = RecordingGpu {
+            inner,
+            wrote_mmu_fault_to_pfifo_intr0: false,
+            wrote_259c: 0,
+        };
+
+        struct CaptureSink {
+            xids: [u32; 4],
+            ctxs: [u32; 4],
+            len: usize,
+        }
+        impl FatalFaultSink for CaptureSink {
+            fn can_accept(&mut self) -> bool {
+                self.len < self.xids.len()
+            }
+            fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
+                self.xids[self.len] = xid_code;
+                self.ctxs[self.len] = summary.current_ctx;
+                self.len += 1;
+            }
+        }
+
+        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO);
+        let mut outcome = ServiceOutcome::default();
+        let mut sink = CaptureSink {
+            xids: [0; 4],
+            ctxs: [0; 4],
+            len: 0,
+        };
+        servicer
+            .thread_service_into_with_sink(&mut gpu, &mut outcome, &mut sink)
+            .unwrap();
+
+        assert_eq!(outcome.stuck_mask, 0);
+        assert_eq!(servicer.stuck_mask, 0);
+        assert_eq!(outcome.fatal_xid, XID_FIFO_MMU_FAULT);
+        assert_eq!(outcome.fatal_inst_ptr, 0x0001_2345u64 << 12);
+        assert_eq!(sink.len, 1);
+        assert_eq!(sink.xids[0], XID_FIFO_MMU_FAULT);
+        assert_eq!(sink.ctxs[0], 0x0001_2345);
+        assert_eq!(gpu.wrote_259c, 1 << 3);
+        assert_eq!(gpu.inner.get(PFIFO_INTR_MMU_FAULT_ID), 0);
+        assert!(!gpu.wrote_mmu_fault_to_pfifo_intr0);
     }
 }
