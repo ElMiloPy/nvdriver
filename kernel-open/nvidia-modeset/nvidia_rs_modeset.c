@@ -11008,7 +11008,7 @@ core_modeset_done:
 					EVO_BASE_SURF_PARAMS, evo_params);
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					EVO_BASE_PRESENT_CTRL,
-					commit->tearing ? 0x10U : 0x01U);
+					commit->tearing ? 0x100U : 0x010U);
 			goto flip_done;
 		}
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
