@@ -1177,33 +1177,37 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         let status = match disp_mut().alloc_object_for(h_client, h_object_new, h_class, instance, 0) {
             Ok(_) => {
                 #[cfg(not(nv_rs_edu_guest))]
-                if let Some(gpu_id) = parent_gpu_id {
-                    if h_class == 0x0073 {
-                        crate::evo_display::register_disp_common(h_client, h_object_new, gpu_id);
-                    } else if matches!(h_class, 0x987d | 0x927c | 0x917a)
-                        && crate::evo_display::has_gpu(gpu_id)
-                    {
-                        let (h_object_buffer, p_control) = if !alloc_parms.is_null()
-                            && matches!(h_class, 0x987d | 0x927c)
+                {
+                    let resolved_gpu_id =
+                        parent_gpu_id.or_else(|| crate::evo_display::lookup_client_any_gpu(h_client));
+                    if let Some(gpu_id) = resolved_gpu_id {
+                        if h_class == 0x0073 {
+                            crate::evo_display::register_disp_common(h_client, h_object_new, gpu_id);
+                        } else if matches!(h_class, 0x987d | 0x927c | 0x917a)
+                            && crate::evo_display::has_gpu(gpu_id)
                         {
-                            (
-                                ptr::read_unaligned(alloc_parms.add(0x04) as *const u32),
-                                ptr::read_unaligned(alloc_parms.add(0x10) as *const u64),
-                            )
-                        } else {
-                            (0, 0)
-                        };
-                        if let Some(st) = crate::evo_display::alloc_channel(
-                            gpu_id,
-                            h_client,
-                            h_object_new,
-                            h_class,
-                            instance,
-                            h_object_buffer,
-                            p_control,
-                        ) {
-                            if st != NV_OK {
-                                return Some(st);
+                            let (h_object_buffer, p_control) = if !alloc_parms.is_null()
+                                && matches!(h_class, 0x987d | 0x927c)
+                            {
+                                (
+                                    ptr::read_unaligned(alloc_parms.add(0x04) as *const u32),
+                                    ptr::read_unaligned(alloc_parms.add(0x10) as *const u64),
+                                )
+                            } else {
+                                (0, 0)
+                            };
+                            if let Some(st) = crate::evo_display::alloc_channel(
+                                gpu_id,
+                                h_client,
+                                h_object_new,
+                                h_class,
+                                instance,
+                                h_object_buffer,
+                                p_control,
+                            ) {
+                                if st != NV_OK {
+                                    return Some(st);
+                                }
                             }
                         }
                     }

@@ -1149,8 +1149,63 @@ pub(crate) fn retire_client(h_client: u32) {
             }
             m += 1;
         }
+        if slot.inst_mem_token != 0 {
+            let mut any_live = false;
+            let mut idx = 0usize;
+            while idx < MAX_EVO_CHANNELS {
+                if slot.channels[idx].active {
+                    any_live = true;
+                    break;
+                }
+                idx += 1;
+            }
+            if !any_live {
+                idx = 0;
+                while idx < MAX_EVO_CTXDMAS {
+                    if slot.ctxdmas[idx].active {
+                        any_live = true;
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            if !any_live {
+                if slot.pci != 0 {
+                    let mut io = PciRegIo {
+                        pci: slot.pci as *mut c_void,
+                    };
+                    let _ = io.write32(NV_PDISP_FE_INST_MEM0, 0);
+                    let _ = io.write32(NV_PDISP_FE_INST_MEM1, 0);
+                }
+                // SAFETY: `inst_mem_token` was allocated by `nv_rs_rmapi_os_alloc_rusd` and is
+                // no longer referenced by hardware or any active channel/ctxdma.
+                unsafe { nv_rs_rmapi_os_free_pages(slot.inst_mem_token) };
+                slot.inst_mem_token = 0;
+                slot.inst_mem_dma = 0;
+                slot.inst_mem_cpu = 0;
+                let mut w = 0usize;
+                while w < EVO_HASH_WORDS {
+                    slot.hash_used[w] = 0;
+                    w += 1;
+                }
+            }
+        }
         g += 1;
     }
+}
+
+/// Returns the owning `gpu_id` for any `DispCommon` registered under `h_client`.
+pub(crate) fn lookup_client_any_gpu(h_client: u32) -> Option<u32> {
+    let mut i = 0usize;
+    while i < MAX_CLIENT_DISP {
+        // SAFETY: caller holds `nv_rs_rm_api_lock`.
+        let entry = unsafe { (*ptr::addr_of!(CLIENT_DISP_GPU))[i] };
+        if entry.active && entry.h_client == h_client {
+            return Some(entry.gpu_id);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn lookup_client_gpu(h_client: u32, h_object: u32) -> Option<u32> {
