@@ -593,6 +593,11 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define EVO_HEAD_SET_PCLK_FREQ         0x0050U
 #define EVO_HEAD_SET_PCLK_CFG          0x0054U
 #define EVO_HEAD_SET_PCLK_MAX          0x0058U
+#define EVO_HEAD_SET_OFFSET_ISO        0x0060U
+#define EVO_HEAD_SET_SIZE              0x0068U
+#define EVO_HEAD_SET_STORAGE           0x006cU
+#define EVO_HEAD_SET_PARAMS            0x0070U
+#define EVO_HEAD_SET_CTX_DMA_ISO       0x0074U
 #define EVO_HEAD_SET_VP_SIZE_IN        0x00b8U
 #define EVO_HEAD_SET_VP_SIZE_OUT       0x00c0U
 #define EVO_HEAD_SET_VP_OUT_MIN        0x00c4U
@@ -6237,7 +6242,7 @@ static void kms_hw_detach_window(struct nv_rs_kms_device *dev, u32 head)
 	void __iomem *win_ctrl = kms_win_ctrl(dev, head);
 	struct nv_rs_kms_head_state *hs = &dev->heads[head];
 
-	if (!kms_hw_window_usable(dev, head))
+	if (kms_is_evo(dev) || !kms_hw_window_usable(dev, head))
 		return;
 	if (!hs->hw_win_off &&
 	    nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_COMMIT_BYTES)) {
@@ -9394,7 +9399,7 @@ static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head, bool 
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				evo_hbase + EVO_HEAD_SET_CONTROL_OR, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				evo_hbase + EVO_HEAD_SET_BASE_USAGE_BOUNDS, 0U);
+				evo_hbase + EVO_HEAD_SET_CTX_DMA_ISO, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				EVO_CORE_UPDATE, 0U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
@@ -10760,8 +10765,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					evo_hbase + EVO_HEAD_SET_VP_OUT_MAX, vp);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					evo_hbase + EVO_HEAD_SET_BASE_USAGE_BOUNDS, 0x00000301U);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					EVO_CORE_UPDATE, 0x0U);
 			nvdisp_pb_kickoff(core_ctrl, dev->core_put);
 			(void)evo_service_sv_and_wait_idle(dev, core_ctrl, dev->core_put);
@@ -10985,6 +10988,7 @@ core_modeset_done:
 		}
 
 		if (kms_is_evo(dev)) {
+			u32 evo_hbase = EVO_HEAD_BASE + head * EVO_HEAD_STRIDE;
 			u32 evo_storage = is_bl ?
 				((((commit->fb_pitch >> 6) & 0x1fffU) << 8) |
 				 ((commit->fb_modifier >> 56) == 0x03ULL ?
@@ -10992,24 +10996,33 @@ core_modeset_done:
 				((1U << 24) | (((commit->fb_pitch >> 8) & 0x1fffU) << 8));
 			u32 evo_params = evo_fourcc_to_surf_params(commit->fb_format);
 
-			if (commit->primary_mem && commit->primary_mem->rm_ctxdma_handle != 0) {
-				nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-						EVO_BASE_CTX_DMA_ISO0,
-						commit->primary_mem->rm_ctxdma_handle);
-				nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-						EVO_BASE_SURF_OFFSET0,
-						(u32)(commit->fb_offset >> 8));
+			if (dev->disp_bar0 && dev->core_pb.cpu_va &&
+			    nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb,
+						&dev->core_put, 64U)) {
+				if (commit->primary_mem &&
+				    commit->primary_mem->rm_ctxdma_handle != 0) {
+					nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+							evo_hbase + EVO_HEAD_SET_CTX_DMA_ISO,
+							commit->primary_mem->rm_ctxdma_handle);
+					nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+							evo_hbase + EVO_HEAD_SET_OFFSET_ISO,
+							(u32)(commit->fb_offset >> 8));
+				}
+				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+						evo_hbase + EVO_HEAD_SET_SIZE, wh);
+				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+						evo_hbase + EVO_HEAD_SET_STORAGE, evo_storage);
+				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+						evo_hbase + EVO_HEAD_SET_PARAMS, evo_params);
+				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+						EVO_CORE_UPDATE, 0x0U);
+				nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
+				(void)evo_service_sv_and_wait_idle(dev, dev->disp_bar0,
+								   dev->core_put);
+				hs->hw_win_off = false;
+				hs->hw_win_off_unconfirmed = false;
 			}
-			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-					EVO_BASE_SURF_SIZE, wh);
-			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-					EVO_BASE_SURF_STORAGE, evo_storage);
-			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-					EVO_BASE_SURF_PARAMS, evo_params);
-			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-					EVO_BASE_PRESENT_CTRL,
-					commit->tearing ? 0x100U : 0x010U);
-			goto flip_done;
+			goto out_cursor_imm;
 		}
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_SIZE, wh);
@@ -11054,6 +11067,24 @@ core_modeset_done:
 flip_done:
 		;
 	} else if (win_off) {
+		if (kms_is_evo(dev)) {
+			u32 evo_hbase = EVO_HEAD_BASE + head * EVO_HEAD_STRIDE;
+
+			if (dev->disp_bar0 && dev->core_pb.cpu_va &&
+			    nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb,
+						&dev->core_put, 32U)) {
+				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+						evo_hbase + EVO_HEAD_SET_CTX_DMA_ISO, 0U);
+				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+						EVO_CORE_UPDATE, 0x0U);
+				nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
+				(void)evo_service_sv_and_wait_idle(dev, dev->disp_bar0,
+								   dev->core_put);
+				hs->hw_win_off = true;
+				hs->hw_win_off_unconfirmed = false;
+			}
+			goto out_cursor_imm;
+		}
 		/* No primary framebuffer: turn the window off (stock EvoFlipC3Common, nvkms-evo3.c).
 		 * DRM frees the previous framebuffer after this commit, so the window must let go of it. */
 		kms_hw_push_window_off(dev, head);
