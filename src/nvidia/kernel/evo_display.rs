@@ -63,6 +63,11 @@ const NOTE_EVO_CHAN_STATE: u32 = 0x4556_0012;
 /// EVO `PDISP` FE/channel registers verified from 580.178.04 REA.
 const NV_PDISP_FE_INST_MEM0: u32 = 0x0061_0010;
 const NV_PDISP_FE_INST_MEM1: u32 = 0x0061_0014;
+/// EVO FE hardware/software capability registers (`_nv024198rm`, `_nv024725rm`, `_nv023724rm`).
+const NV_PDISP_FE_HW_SYS_CAP: u32 = 0x0061_0018;
+const NV_PDISP_FE_SW_HEAD_CAP_BASE: u32 = 0x0061_0020;
+const NV_PDISP_FE_SW_HEAD_CAP_STRIDE: u32 = 0x0000_0800;
+const NV_PDISP_FE_SW_SYS_CAP: u32 = 0x0061_0024;
 /// Pascal `v02_08` / Maxwell `INST_MEM0`: `VALID (8) | SYS_MEM_COH (3) = 0x0b` (`_nv025112rm`).
 const INST_MEM0_SYS_MEM_COH_VALID: u32 = 0x0b;
 const NV_PDISP_DSI_RM_INTR_MSK_AWAKEN: u32 = 0x0061_0090;
@@ -637,6 +642,21 @@ unsafe fn ensure_inst_mem(slot: &mut EvoGpuDisplay) -> Result<(), u32> {
         // SAFETY: `tok` was just allocated by `nv_rs_rmapi_os_alloc_rusd`.
         unsafe { nv_rs_rmapi_os_free_pages(tok) };
         return Err(NV_ERR_NOT_SUPPORTED);
+    }
+    if let Ok(cap) = io.read32(NV_PDISP_FE_HW_SYS_CAP) {
+        if cap != 0 && cap != 0xffff_ffff {
+            let _ = io.write32(NV_PDISP_FE_SW_SYS_CAP, cap);
+            let mut h = 0u32;
+            while h < 4 {
+                if (cap & (1u32 << h)) != 0 {
+                    let _ = io.write32(
+                        NV_PDISP_FE_SW_HEAD_CAP_BASE + h * NV_PDISP_FE_SW_HEAD_CAP_STRIDE,
+                        0x1f,
+                    );
+                }
+                h += 1;
+            }
+        }
     }
     slot.inst_mem_token = tok;
     slot.inst_mem_dma = dma;
