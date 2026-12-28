@@ -576,7 +576,8 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV0073_CONN_TYPE_HDMI_A   0x61U
 #define NV0073_CONN_TYPE_HDMI_C   0x63U
 
-/* NvDisplay BAR0 user-area bases & pushbuffer ring constants (REA nv-modeset-kernel.o_binary). */
+/* NvDisplay/EVO BAR0 user-area bases & pushbuffer ring constants (REA). */
+#define NV_UDISP_EVO_CORE_BASE         0x00640000U
 #define NV_UDISP_NVDISP_CORE_BASE      0x00680000U
 #define NV_UDISP_NVDISP_NONCORE_BASE   0x0068f000U
 #define NV_UDISP_CHANNEL_STRIDE        0x00001000U
@@ -2277,6 +2278,11 @@ static bool nvdisp_pb_wait_idle(void __iomem *ch_ctrl, u32 target_put);
  * handle, C97D+ (Blackwell) take a 64-bit surface address.  The host-side encoder makes the same
  * cut (CoreEncoder in src/nvidia/src/gpu/nvdisp_pushbuf.rs), so every class-dependent encoding in
  * this file asks this instead of open-coding the compare. */
+static inline bool kms_is_evo(const struct nv_rs_kms_device *dev)
+{
+	return dev && !dev->caps.is_gsp_rm && dev->caps.core_channel_class == 0x987dU;
+}
+
 static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev)
 {
 	return dev->caps.core_channel_class >= 0xc97dU;
@@ -2599,7 +2605,25 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 					u32 b;
 					bool notifier_ok = true;
 
-					if (!nvdisp_core_is_c9_plus(dev)) {
+					if (kms_is_evo(dev)) {
+						u32 bind_st = nv_rs_modeset_gsp_bind_ctxdma(
+							dev->gpu_id, h_client,
+							NV_KMS_H_CORE_CH,
+							NV_KMS_H_SYNC_PB_CTX);
+						if (bind_st == 0) {
+							u32 *pb = (u32 *)dev->core_pb.cpu_va;
+
+							pb[0] = 0x00000000U; /* EVO NOP */
+							dev->core_put = 4U;
+							wmb();
+							writel(dev->core_put, dev->disp_bar0 + 0x000U);
+							core_init_ok = nvdisp_pb_wait_idle(
+								dev->disp_bar0, dev->core_put);
+						} else {
+							pr_warn("nvidia_rs_modeset: EVO core notifier bind failed rc=0x%x\n",
+								bind_st);
+						}
+					} else if (!nvdisp_core_is_c9_plus(dev)) {
 						u32 bind_st = nv_rs_modeset_gsp_bind_ctxdma(
 							dev->gpu_id, h_client,
 							NV_KMS_H_CORE_CH,
@@ -2618,7 +2642,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 					} else {
 						kms_push_notifier_addr_c9(dev, dev->notify_pb.dma_addr);
 					}
-					if (notifier_ok) {
+					if (!kms_is_evo(dev) && notifier_ok) {
 						for (b = 0; b < 8U; b++) {
 							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 									NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF + b * 0x80U,
@@ -2681,7 +2705,8 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 						 * devices have no BAR0 window area at all. */
 						if (!dev->disp_bar0)
 							goto win_crc_notifier;
-						wc = dev->disp_bar0 + 0x10000U +
+						wc = dev->disp_bar0 +
+						     (kms_is_evo(dev) ? 0x1000U : 0x10000U) +
 						     h * NV_UDISP_CHANNEL_STRIDE;
 						{
 							u32 get = readl(wc + 0x004U);
@@ -2763,7 +2788,7 @@ win_crc_notifier:
 				/* Keep the initialized Core and each allocated Window visible
 				 * to teardown even after a later allocation fails. */
 				dev->hw_channels_ready = core_init_ok;
-				if (core_init_ok && h == head_count)
+				if (core_init_ok && h == head_count && !kms_is_evo(dev))
 					ca_capture_boot_route(dev, head_count);
 			} else {
 				KMS_STEP_FAILED("core channel alloc", st, 0);
@@ -2849,21 +2874,23 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *dev,
 	}
 }
 
-/* Map the NvDisplay user area (0x680000..0x6e0000: Core, Window, WindowImm,
- * CursorImm).  kms_init_rm_display_session() programs the core channel and
+/* Map the NvDisplay/EVO user area (0x640000..0x660000 for EVO, 0x680000..0x6e0000
+ * for NvDisplay).  kms_init_rm_display_session() programs the core channel and
  * aligns the window push-buffer PUT against the inherited GET, so the mapping
  * must exist before that call -- upstream maps it later only because its
  * display session never touches disp_bar0. */
 static void kms_map_disp_bar0(struct nv_rs_kms_device *dev)
 {
+	u32 base = kms_is_evo(dev) ? NV_UDISP_EVO_CORE_BASE : NV_UDISP_NVDISP_CORE_BASE;
+	u64 span = kms_is_evo(dev) ? 0x20000ULL : 0x60000ULL;
+
 	if (!dev->caps.display_present || dev->caps.bar0_phys == 0 ||
-	    dev->caps.bar0_size < (NV_UDISP_NVDISP_CORE_BASE + 0x60000ULL))
+	    dev->caps.bar0_size < (base + span))
 		return;
 	/* Guard each mapping by its own pointer: a retry after only one of the
 	 * two ioremaps failed must not throw away the mapping that worked. */
 	if (!dev->disp_bar0)
-		dev->disp_bar0 = ioremap(dev->caps.bar0_phys + NV_UDISP_NVDISP_CORE_BASE,
-					 0x60000UL);
+		dev->disp_bar0 = ioremap(dev->caps.bar0_phys + base, (unsigned long)span);
 	if (!dev->disp_fe)
 		dev->disp_fe = ioremap(dev->caps.bar0_phys + 0x600000ULL, 0x40000UL);
 }

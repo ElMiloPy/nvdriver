@@ -1168,18 +1168,44 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         if duplicate {
             return Some(nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0);
         }
-        let alloc_parms = *(nvos21.add(0x10) as *const u64) as *const u32;
+        let alloc_parms = *(nvos21.add(0x10) as *const u64) as *const u8;
         let instance = if alloc_parms.is_null() {
             0
         } else {
-            ptr::read_unaligned(alloc_parms)
+            ptr::read_unaligned(alloc_parms as *const u32)
         };
         let status = match disp_mut().alloc_object_for(h_client, h_object_new, h_class, instance, 0) {
             Ok(_) => {
                 #[cfg(not(nv_rs_edu_guest))]
-                if h_class == 0x0073 {
-                    if let Some(gpu_id) = parent_gpu_id {
+                if let Some(gpu_id) = parent_gpu_id {
+                    if h_class == 0x0073 {
                         crate::evo_display::register_disp_common(h_client, h_object_new, gpu_id);
+                    } else if matches!(h_class, 0x987d | 0x927c | 0x917a)
+                        && crate::evo_display::has_gpu(gpu_id)
+                    {
+                        let (h_object_buffer, p_control) = if !alloc_parms.is_null()
+                            && matches!(h_class, 0x987d | 0x927c)
+                        {
+                            (
+                                ptr::read_unaligned(alloc_parms.add(0x04) as *const u32),
+                                ptr::read_unaligned(alloc_parms.add(0x10) as *const u64),
+                            )
+                        } else {
+                            (0, 0)
+                        };
+                        if let Some(st) = crate::evo_display::alloc_channel(
+                            gpu_id,
+                            h_client,
+                            h_object_new,
+                            h_class,
+                            instance,
+                            h_object_buffer,
+                            p_control,
+                        ) {
+                            if st != NV_OK {
+                                return Some(st);
+                            }
+                        }
                     }
                 }
                 #[cfg(nv_rs_edu_guest)]
@@ -1966,9 +1992,16 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
-        let rc = crate::gsp_route::modeset_gsp_register_mem(
+        let mut rc = crate::gsp_route::modeset_gsp_register_mem(
             gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind, flags,
         );
+        if rc == 0x56 {
+            if let Some(evo_rc) = crate::evo_display::register_mem(
+                gpu_id, h_client, h_memory, h_class, phys_addr, size, pte_kind,
+            ) {
+                rc = evo_rc;
+            }
+        }
         if rc == 0 && (h_class == 0 || h_class == 0x0040) {
             let _ = crate::rmapi_node::register_modeset_video_mem(
                 h_client,
@@ -2013,7 +2046,7 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_alloc_ctxdma(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
-        crate::gsp_route::modeset_gsp_alloc_ctxdma(
+        let rc = crate::gsp_route::modeset_gsp_alloc_ctxdma(
             gpu_id,
             h_client,
             h_device,
@@ -2023,7 +2056,15 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_alloc_ctxdma(
             flags,
             offset,
             limit,
-        )
+        );
+        if rc == 0x56 {
+            if let Some(evo_rc) =
+                crate::evo_display::alloc_ctxdma(gpu_id, h_client, h_ctxdma, h_memory, offset, limit)
+            {
+                return evo_rc;
+            }
+        }
+        rc
     }
     #[cfg(nv_rs_edu_guest)]
     {
@@ -2058,7 +2099,15 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_bind_ctxdma(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
-        crate::gsp_route::modeset_gsp_bind_ctxdma(gpu_id, h_client, h_channel, h_ctxdma)
+        let rc = crate::gsp_route::modeset_gsp_bind_ctxdma(gpu_id, h_client, h_channel, h_ctxdma);
+        if rc == 0x56 {
+            if let Some(evo_rc) =
+                crate::evo_display::bind_ctxdma(gpu_id, h_client, h_channel, h_ctxdma)
+            {
+                return evo_rc;
+            }
+        }
+        rc
     }
     #[cfg(nv_rs_edu_guest)]
     {
@@ -2086,7 +2135,15 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_detach_pushbuf(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
-        crate::gsp_route::modeset_gsp_detach_pushbuf(gpu_id, h_client, h_class, h_instance)
+        let rc = crate::gsp_route::modeset_gsp_detach_pushbuf(gpu_id, h_client, h_class, h_instance);
+        if rc == 0x56 {
+            if let Some(evo_rc) =
+                crate::evo_display::detach_channel(gpu_id, h_client, h_class, h_instance)
+            {
+                return evo_rc;
+            }
+        }
+        rc
     }
     #[cfg(nv_rs_edu_guest)]
     {
