@@ -1,0 +1,611 @@
+//! Per-GPU pre-GSP EVO (`v02_01`–`v02_08`) display state: VBIOS DCB enumeration,
+//! live `NV_PMGR_I2C` DDC/EDID probing, and `NV0073` (`DispCommon`) control dispatch.
+//!
+//! All large state (`BoardDisplayInfo` and per-output 256-byte EDID buffers) lives in
+//! static BSS so every function stays well under the 1,024-byte kernel stack limit.
+//! Callers hold `nv_rs_rm_api_lock` for all mutating/query entry points.
+
+#![cfg(not(nv_rs_edu_guest))]
+
+use core::ffi::c_void;
+use core::ptr;
+use nv_rs_abi::NvStatus;
+use nv_rs_core::gpu::chip_arch::ArchFamily;
+use nv_rs_core::gpu::display::display_channels::{
+    ctrl, Nv0073DfpGetInfoParams, Nv0073GetAllHeadMaskParams, Nv0073GetConnectorDataParams,
+    Nv0073GetEdidV2Header, Nv0073GetNumHeadsParams, Nv0073GetSupportedDisplaysParams,
+    Nv0073OrGetInfoParams, Nv0073SpecificGetTypeParams, NV_ERR_INVALID_ARGUMENT,
+    NV_ERR_NOT_SUPPORTED, NV_OK,
+};
+use nv_rs_core::gpu::display_outputs::{
+    read_prom_dcb_board_info_into, BoardDisplayInfo, MAX_BOARD_OUTPUTS,
+};
+use nv_rs_core::gpu::pmgr_i2c;
+use nv_rs_core::gpu::registers::RegisterIo;
+use nv_rs_core::gpu::rom_dcb::DcbDeviceType;
+use nv_rs_core::le;
+
+unsafe extern "C" {
+    fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+    fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_os_sleep_us(microseconds: u32);
+    fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+}
+
+const MAX_EVO_GPUS: usize = 8;
+const MAX_CLIENT_DISP: usize = 32;
+const EDID_BUF_BYTES: usize = 256;
+const NV_PROM_DATA_BASE: u64 = 0x0030_0000;
+
+/// Bringup diagnostic note codes for EVO display initialization (`"EV"` = `0x4556`).
+const NOTE_EVO_DISP_CONFIG: u32 = 0x4556_0001;
+const NOTE_EVO_DISP_CONN: u32 = 0x4556_0002;
+const NOTE_EVO_DISP_EDID: u32 = 0x4556_0003;
+
+/// `NV0073_CTRL_CMD_DFP_ASSIGN_SOR` (`0x00731152`) parameter size (matches `nvidia_rs_modeset.c`).
+const NV0073_DFP_ASSIGN_SOR_SIZE: usize = 80;
+/// `NV0073_CTRL_DFP_ASSIGN_SOR_PARAMS::sorAssignList` byte offset and stride.
+const DFP_ASSIGN_SOR_LIST_OFF: usize = 0x28;
+const DFP_ASSIGN_SOR_ENTRY_STRIDE: usize = 8;
+
+/// `NV0073_CTRL_CMD_SPECIFIC_GET_TYPE` return value for flat-panel/TMDS/DP outputs.
+const NV0073_DISPLAY_TYPE_DFP: u32 = 2;
+/// `NV0073_CTRL_SPECIFIC_OR_TYPE_SOR`.
+const NV0073_OR_TYPE_SOR: u32 = 2;
+/// `NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE` minimum parameter sizes (580 vs 620).
+const GET_ACTIVE_MIN_SIZE: usize = 16;
+const GET_ACTIVE_SIZE_620: usize = 20;
+
+/// Minimal `RegisterIo` adapter over `nv_rs_pci_read32` / `nv_rs_pci_write32`.
+struct PciRegIo {
+    pci: *mut c_void,
+}
+
+impl RegisterIo for PciRegIo {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        let mut value = 0u32;
+        // SAFETY: `self.pci` is a live PCI handle captured during legacy activation and kept
+        // valid while the GPU slot is active.
+        let rc = unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut value) };
+        if rc == 0 {
+            Ok(value)
+        } else {
+            Err(nv_rs_core::rmapi::status::GENERIC)
+        }
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        // SAFETY: `self.pci` is a live PCI handle captured during legacy activation.
+        let rc = unsafe { nv_rs_pci_write32(self.pci, u64::from(offset), value) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(nv_rs_core::rmapi::status::GENERIC)
+        }
+    }
+}
+
+struct EvoGpuDisplay {
+    valid: bool,
+    gpu_id: u32,
+    boot0: u32,
+    pci: usize,
+    board: BoardDisplayInfo,
+    connected_mask: u32,
+    active_mask: u32,
+    hdmi_enabled_mask: u32,
+    edids: [[u8; EDID_BUF_BYTES]; MAX_BOARD_OUTPUTS],
+    edid_lens: [u16; MAX_BOARD_OUTPUTS],
+}
+
+impl EvoGpuDisplay {
+    const fn empty() -> Self {
+        Self {
+            valid: false,
+            gpu_id: 0,
+            boot0: 0,
+            pci: 0,
+            board: BoardDisplayInfo::empty(),
+            connected_mask: 0,
+            active_mask: 0,
+            hdmi_enabled_mask: 0,
+            edids: [[0u8; EDID_BUF_BYTES]; MAX_BOARD_OUTPUTS],
+            edid_lens: [0u16; MAX_BOARD_OUTPUTS],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ClientDispEntry {
+    active: bool,
+    h_client: u32,
+    h_object: u32,
+    gpu_id: u32,
+}
+
+impl ClientDispEntry {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            h_client: 0,
+            h_object: 0,
+            gpu_id: 0,
+        }
+    }
+}
+
+static mut EVO_GPUS: [EvoGpuDisplay; MAX_EVO_GPUS] =
+    [const { EvoGpuDisplay::empty() }; MAX_EVO_GPUS];
+static mut CLIENT_DISP_GPU: [ClientDispEntry; MAX_CLIENT_DISP] =
+    [const { ClientDispEntry::empty() }; MAX_CLIENT_DISP];
+
+#[inline(always)]
+fn is_pre_gsp_family(boot0: u32) -> bool {
+    matches!(
+        ArchFamily::from_boot0_arch((boot0 >> 20) & 0x1ff),
+        Some(
+            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal | ArchFamily::Volta
+        )
+    )
+}
+
+#[inline(always)]
+fn read_prom_word(pci: *mut c_void, off: u64) -> u32 {
+    let mut val = 0xffff_ffffu32;
+    // SAFETY: `pci` is a live PCI handle passed during GPU activation.
+    let rc = unsafe { nv_rs_pci_read32(pci, NV_PROM_DATA_BASE + off, &mut val) };
+    if rc == 0 {
+        val
+    } else {
+        0xffff_ffff
+    }
+}
+
+#[inline(always)]
+fn delay_us(us: u32) {
+    // SAFETY: `nv_rs_os_sleep_us` is safe to call from sleepable RM API context.
+    unsafe { nv_rs_os_sleep_us(us) };
+}
+
+fn find_gpu_slot_index(gpu_id: u32) -> Option<usize> {
+    let mut i = 0usize;
+    while i < MAX_EVO_GPUS {
+        // SAFETY: caller holds `nv_rs_rm_api_lock`.
+        if unsafe { (*ptr::addr_of!(EVO_GPUS))[i].valid && (*ptr::addr_of!(EVO_GPUS))[i].gpu_id == gpu_id }
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn alloc_gpu_slot_index(gpu_id: u32) -> Option<usize> {
+    if let Some(idx) = find_gpu_slot_index(gpu_id) {
+        return Some(idx);
+    }
+    let mut i = 0usize;
+    while i < MAX_EVO_GPUS {
+        // SAFETY: caller holds `nv_rs_rm_api_lock`.
+        if unsafe { !(*ptr::addr_of!(EVO_GPUS))[i].valid } {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Probes connected TMDS outputs in `mask` over `NV_PMGR_I2C` DDC address `0x50`.
+/// Non-TMDS outputs (DP/eDP) require AUX probing and are left disconnected for now.
+#[inline(never)]
+fn probe_connected_tmds(slot: &mut EvoGpuDisplay, mask: u32) {
+    if slot.pci == 0 {
+        return;
+    }
+    let supported = slot.board.supported_display_mask();
+    let probe_mask = mask & supported;
+    let mut io = PciRegIo {
+        pci: slot.pci as *mut c_void,
+    };
+    let count = slot.board.outputs.output_count().min(MAX_BOARD_OUTPUTS);
+    let mut idx = 0usize;
+    while idx < count {
+        let bit = 1u32 << idx;
+        if (probe_mask & bit) != 0 {
+            if let Some(out) = slot.board.outputs.get(idx) {
+                if out.is_tmds() {
+                    if let Some(port) = slot.board.pmgr_i2c_port_for_output(idx) {
+                        if pmgr_i2c::pascal_port_locked(&mut io, u32::from(port)).is_none() {
+                            match pmgr_i2c::i2c_read_edid(
+                                &mut io,
+                                u32::from(port),
+                                &mut slot.edids[idx],
+                                delay_us,
+                            ) {
+                                Ok(n) if n >= pmgr_i2c::EDID_BLOCK_BYTES => {
+                                    slot.edid_lens[idx] = n as u16;
+                                    slot.connected_mask |= bit;
+                                    // SAFETY: `slot.pci` is live while `slot.valid` is true.
+                                    unsafe {
+                                        nv_rs_bringup_note(
+                                            io.pci,
+                                            NOTE_EVO_DISP_EDID,
+                                            ((idx as u32) << 16) | (n as u32),
+                                        );
+                                    }
+                                }
+                                _ => {
+                                    slot.edid_lens[idx] = 0;
+                                    slot.connected_mask &= !bit;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
+}
+
+/// Parses a pre-GSP GPU's VBIOS DCB in-place and runs an initial DDC/EDID probe.
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock`, and `pci` must remain valid until the GPU is retired.
+#[inline(never)]
+pub(crate) unsafe fn configure_gpu(
+    gpu_id: u32,
+    pci: *mut c_void,
+    boot0: u32,
+    opt_display_fuse: u32,
+) {
+    if pci.is_null() || (opt_display_fuse & 1) != 0 || !is_pre_gsp_family(boot0) {
+        return;
+    }
+    let Some(slot_idx) = alloc_gpu_slot_index(gpu_id) else {
+        return;
+    };
+    // SAFETY: caller holds `nv_rs_rm_api_lock` and `slot_idx < MAX_EVO_GPUS`.
+    let slot = unsafe { &mut (*ptr::addr_of_mut!(EVO_GPUS))[slot_idx] };
+    slot.valid = true;
+    slot.gpu_id = gpu_id;
+    slot.boot0 = boot0;
+    slot.pci = pci as usize;
+    slot.connected_mask = 0;
+    slot.active_mask = 0;
+    slot.hdmi_enabled_mask = 0;
+    let mut i = 0usize;
+    while i < MAX_BOARD_OUTPUTS {
+        slot.edid_lens[i] = 0;
+        le::idx::zero(&mut slot.edids[i]);
+        i += 1;
+    }
+    slot.board.reset_empty();
+    let parsed = read_prom_dcb_board_info_into(&mut slot.board, |off| read_prom_word(pci, off));
+    let output_count = if parsed {
+        slot.board.outputs.output_count() as u32
+    } else {
+        0
+    };
+    let supported = if parsed {
+        slot.board.supported_display_mask()
+    } else {
+        0
+    };
+    // SAFETY: `pci` is valid for the duration of this call.
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_EVO_DISP_CONFIG, (output_count << 16) | supported);
+    }
+    if supported != 0 {
+        probe_connected_tmds(slot, supported);
+    }
+    // SAFETY: `pci` is valid for the duration of this call.
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_EVO_DISP_CONN, slot.connected_mask);
+    }
+}
+
+/// Returns `Some(true)` if `gpu_id` is a configured pre-GSP GPU with zero DCB display outputs,
+/// `Some(false)` if it has physical DCB outputs, or `None` if it is not tracked here.
+pub(crate) fn is_gpu_headless(gpu_id: u32) -> Option<bool> {
+    let slot_idx = find_gpu_slot_index(gpu_id)?;
+    // SAFETY: caller holds `nv_rs_rm_api_lock` and `slot_idx < MAX_EVO_GPUS`.
+    let slot = unsafe { &(*ptr::addr_of!(EVO_GPUS))[slot_idx] };
+    Some(slot.board.outputs.is_headless())
+}
+
+/// Associates a `DispCommon` (`0x0073`) handle with its owning `gpu_id`.
+pub(crate) fn register_disp_common(h_client: u32, h_object: u32, gpu_id: u32) {
+    if h_client == 0 || h_object == 0 || gpu_id == 0 {
+        return;
+    }
+    // Update existing slot if already present.
+    let mut i = 0usize;
+    while i < MAX_CLIENT_DISP {
+        // SAFETY: caller holds `nv_rs_rm_api_lock`.
+        let entry = unsafe { &mut (*ptr::addr_of_mut!(CLIENT_DISP_GPU))[i] };
+        if entry.active && entry.h_client == h_client && entry.h_object == h_object {
+            entry.gpu_id = gpu_id;
+            return;
+        }
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < MAX_CLIENT_DISP {
+        // SAFETY: caller holds `nv_rs_rm_api_lock`.
+        let entry = unsafe { &mut (*ptr::addr_of_mut!(CLIENT_DISP_GPU))[j] };
+        if !entry.active {
+            entry.active = true;
+            entry.h_client = h_client;
+            entry.h_object = h_object;
+            entry.gpu_id = gpu_id;
+            return;
+        }
+        j += 1;
+    }
+}
+
+/// Clears all `DispCommon` mappings owned by `h_client`.
+pub(crate) fn retire_client(h_client: u32) {
+    if h_client == 0 {
+        return;
+    }
+    let mut i = 0usize;
+    while i < MAX_CLIENT_DISP {
+        // SAFETY: caller holds `nv_rs_rm_api_lock`.
+        let entry = unsafe { &mut (*ptr::addr_of_mut!(CLIENT_DISP_GPU))[i] };
+        if entry.active && entry.h_client == h_client {
+            *entry = ClientDispEntry::empty();
+        }
+        i += 1;
+    }
+}
+
+fn lookup_client_gpu(h_client: u32, h_object: u32) -> Option<u32> {
+    let mut i = 0usize;
+    while i < MAX_CLIENT_DISP {
+        // SAFETY: caller holds `nv_rs_rm_api_lock`.
+        let entry = unsafe { (*ptr::addr_of!(CLIENT_DISP_GPU))[i] };
+        if entry.active && entry.h_client == h_client && entry.h_object == h_object {
+            return Some(entry.gpu_id);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Dispatches `NV0073` (`DispCommon`) controls against the per-GPU DCB and live DDC/EDID state.
+/// Returns `None` if `(h_client, h_object)` does not belong to a tracked pre-GSP GPU.
+#[inline(never)]
+pub(crate) fn handle_nv0073_ctrl(
+    h_client: u32,
+    h_object: u32,
+    cmd: u32,
+    params: &mut [u8],
+) -> Option<u32> {
+    if (cmd >> 16) != 0x0073 {
+        return None;
+    }
+    let gpu_id = lookup_client_gpu(h_client, h_object)?;
+    let slot_idx = find_gpu_slot_index(gpu_id)?;
+    // SAFETY: caller holds `nv_rs_rm_api_lock` and `slot_idx < MAX_EVO_GPUS`.
+    let slot = unsafe { &mut (*ptr::addr_of_mut!(EVO_GPUS))[slot_idx] };
+    Some(dispatch_nv0073(slot, cmd, params))
+}
+
+fn dispatch_nv0073(slot: &mut EvoGpuDisplay, cmd: u32, params: &mut [u8]) -> u32 {
+    use le::idx::{copy, put_u32, u32 as rd_u32, zero};
+
+    let supported = slot.board.supported_display_mask();
+    match cmd {
+        ctrl::NV0073_CTRL_CMD_SYSTEM_GET_NUM_HEADS => {
+            if params.len() < core::mem::size_of::<Nv0073GetNumHeadsParams>() {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            let num_heads = if slot.board.outputs.is_headless() {
+                0
+            } else {
+                4
+            };
+            put_u32(params, 8, num_heads);
+            NV_OK
+        }
+        ctrl::NV0073_CTRL_CMD_SYSTEM_GET_SUPPORTED_DISPLAYS => {
+            if params.len() < core::mem::size_of::<Nv0073GetSupportedDisplaysParams>() {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            if rd_u32(params, 0) != 0 {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            put_u32(params, 4, supported);
+            put_u32(params, 8, slot.board.ddc_display_mask());
+            NV_OK
+        }
+        ctrl::NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE => {
+            if params.len() < 16 {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            let queried = rd_u32(params, 8);
+            probe_connected_tmds(slot, queried);
+            put_u32(params, 8, queried & slot.connected_mask);
+            put_u32(params, 0x0c, 0);
+            NV_OK
+        }
+        ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE => {
+            if params.len() < GET_ACTIVE_MIN_SIZE {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            put_u32(params, 0x0c, slot.active_mask);
+            if params.len() >= GET_ACTIVE_SIZE_620 {
+                put_u32(params, 0x10, 0);
+            }
+            NV_OK
+        }
+        0x0073_011e => {
+            // NV0073_CTRL_CMD_SYSTEM_GET_BOOT_DISPLAYS
+            if params.len() < 8 {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            put_u32(params, 4, slot.connected_mask);
+            NV_OK
+        }
+        ctrl::NV0073_CTRL_CMD_SPECIFIC_GET_ALL_HEAD_MASK => {
+            if params.len() < core::mem::size_of::<Nv0073GetAllHeadMaskParams>() {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            if rd_u32(params, 0) > 4 {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            let mask = if slot.board.outputs.is_headless() {
+                0
+            } else {
+                0x0f
+            };
+            put_u32(params, 4, mask);
+            NV_OK
+        }
+        ctrl::NV0073_CTRL_CMD_SPECIFIC_GET_TYPE => {
+            if params.len() < core::mem::size_of::<Nv0073SpecificGetTypeParams>() {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            let display_id = rd_u32(params, 4);
+            if Nv0073GetEdidV2Header::validate_single_display_id(display_id).is_err()
+                || (supported & display_id) == 0
+            {
+                put_u32(params, 8, 0);
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            put_u32(params, 8, NV0073_DISPLAY_TYPE_DFP);
+            NV_OK
+        }
+        ctrl::NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2 => {
+            let hdr_sz = core::mem::size_of::<Nv0073GetEdidV2Header>();
+            if params.len() < hdr_sz {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            let display_id = rd_u32(params, 4);
+            let Some((idx, _)) = slot.board.output_for_dpy_id(display_id) else {
+                put_u32(params, 8, 0);
+                return NV_ERR_INVALID_ARGUMENT;
+            };
+            let len = usize::from(slot.edid_lens[idx]);
+            if (slot.connected_mask & display_id) == 0 || len == 0 {
+                put_u32(params, 8, 0);
+                return NV_ERR_NOT_SUPPORTED;
+            }
+            let copy_len = len.min(params.len().saturating_sub(hdr_sz));
+            copy(&mut params[hdr_sz..hdr_sz + copy_len], &slot.edids[idx][..copy_len]);
+            put_u32(params, 8, copy_len as u32);
+            NV_OK
+        }
+        ctrl::NV0073_CTRL_CMD_SPECIFIC_GET_CONNECTOR_DATA => {
+            let sz = core::mem::size_of::<Nv0073GetConnectorDataParams>();
+            if params.len() < sz {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            let sub_device = rd_u32(params, 0);
+            let display_id = rd_u32(params, 4);
+            zero(&mut params[..sz]);
+            put_u32(params, 0, sub_device);
+            put_u32(params, 4, display_id);
+            let Some((_, out)) = slot.board.output_for_dpy_id(display_id) else {
+                return NV_OK;
+            };
+            let Some(conn) = out.connector else {
+                return NV_OK;
+            };
+            put_u32(params, 0x10, 1); // count
+            put_u32(params, 0x14, u32::from(out.entry.connector_index));
+            put_u32(params, 0x18, u32::from(conn.connector_type));
+            put_u32(params, 0x1c, u32::from(conn.location));
+            NV_OK
+        }
+        ctrl::NV0073_CTRL_CMD_SPECIFIC_OR_GET_INFO => {
+            let sz = core::mem::size_of::<Nv0073OrGetInfoParams>();
+            if params.len() < sz {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            let sub_device = rd_u32(params, 0);
+            let display_id = rd_u32(params, 4);
+            let Some((idx, out)) = slot.board.output_for_dpy_id(display_id) else {
+                return NV_ERR_NOT_SUPPORTED;
+            };
+            zero(&mut params[..sz]);
+            put_u32(params, 0, sub_device);
+            put_u32(params, 4, display_id);
+            let or_idx = if out.entry.or_mask != 0 {
+                out.entry.or_mask.trailing_zeros()
+            } else {
+                0
+            };
+            put_u32(params, 0x08, or_idx);
+            put_u32(params, 0x0c, NV0073_OR_TYPE_SOR);
+            put_u32(params, 0x10, slot.board.or_protocol_for_output(idx));
+            put_u32(params, 0x14, 3); // dither type: off
+            put_u32(params, 0x18, 0xffff_ffff); // dither algo: unknown
+            put_u32(params, 0x1c, 0); // location: chip
+            NV_OK
+        }
+        ctrl::NV0073_CTRL_CMD_DFP_GET_INFO => {
+            let sz = core::mem::size_of::<Nv0073DfpGetInfoParams>();
+            if params.len() < sz {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            let sub_device = rd_u32(params, 0);
+            let display_id = rd_u32(params, 4);
+            zero(&mut params[..sz]);
+            put_u32(params, 0, sub_device);
+            put_u32(params, 4, display_id);
+            let Some((_, out)) = slot.board.output_for_dpy_id(display_id) else {
+                return NV_OK;
+            };
+            let flags = match out.device_type() {
+                Some(DcbDeviceType::Tmds) => {
+                    ctrl::NV0073_CTRL_DFP_FLAGS_LANE_SINGLE
+                        | ctrl::NV0073_CTRL_DFP_FLAGS_HDMI_CAPABLE
+                        | ctrl::NV0073_CTRL_DFP_FLAGS_FORMAT_YCBCR422_CAPABLE
+                        | ctrl::NV0073_CTRL_DFP_FLAGS_FORMAT_YCBCR444_CAPABLE
+                        | ctrl::NV0073_CTRL_DFP_FLAGS_HDMI_ALLOWED
+                        | ctrl::NV0073_CTRL_DFP_FLAGS_LINK_SINGLE
+                }
+                Some(DcbDeviceType::Dp) => {
+                    ctrl::NV0073_CTRL_DFP_FLAGS_LANE_SINGLE
+                        | ctrl::NV0073_CTRL_DFP_FLAGS_FORMAT_YCBCR422_CAPABLE
+                        | ctrl::NV0073_CTRL_DFP_FLAGS_FORMAT_YCBCR444_CAPABLE
+                }
+                _ => 0,
+            };
+            put_u32(params, 8, flags);
+            NV_OK
+        }
+        0x0073_1152 => {
+            // NV0073_CTRL_CMD_DFP_ASSIGN_SOR (80 bytes, sorAssignList[4] at +0x28).
+            if params.len() < NV0073_DFP_ASSIGN_SOR_SIZE {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            let display_id = rd_u32(params, 4);
+            let Some((_, out)) = slot.board.output_for_dpy_id(display_id) else {
+                return NV_ERR_INVALID_ARGUMENT;
+            };
+            let sor_idx = (out.entry.or_mask.trailing_zeros() as usize).min(3);
+            let off = DFP_ASSIGN_SOR_LIST_OFF + sor_idx * DFP_ASSIGN_SOR_ENTRY_STRIDE;
+            put_u32(params, off, display_id);
+            put_u32(params, off + 4, 1); // sorType = primary
+            NV_OK
+        }
+        ctrl::NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_ENABLE => {
+            if params.len() < 9 {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            let display_id = rd_u32(params, 4);
+            if params[8] != 0 {
+                slot.hdmi_enabled_mask |= display_id;
+            } else {
+                slot.hdmi_enabled_mask &= !display_id;
+            }
+            NV_OK
+        }
+        0x0073_0288 | 0x0073_0295 => NV_OK, // SET_OD_PACKET / SET_MONITOR_POWER
+        _ => NV_ERR_NOT_SUPPORTED,
+    }
+}

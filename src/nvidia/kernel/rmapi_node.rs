@@ -11950,6 +11950,13 @@ pub(crate) unsafe fn activate_legacy_runtime(
         publish_vbios_gm107_clocks(node_ptr, gpu_id, decoded_gm107_clocks.as_ref());
         publish_vbios_fan_tests_storage(node_ptr, gpu_id, decoded_fan_tests.as_ref());
         flush_gpu_cache(node_ptr, gpu_id);
+        #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+        {
+            let boot0 = try_rd(0).unwrap_or(0);
+            let opt_display_fuse = try_rd(0x0002_1c04).unwrap_or(0);
+            // SAFETY: caller holds `nv_rs_rm_api_lock` and `pci` is live throughout activation.
+            crate::evo_display::configure_gpu(gpu_id, pci, boot0, opt_display_fuse);
+        }
         let legacy_family = nv_rs_core::gpu::chip_arch::ArchFamily::from_boot0_arch(legacy_arch)
             .unwrap_or(if profile.id.is_pascal() {
                 nv_rs_core::gpu::chip_arch::ArchFamily::Pascal

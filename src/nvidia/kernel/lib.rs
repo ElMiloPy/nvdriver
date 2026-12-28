@@ -18,6 +18,8 @@ mod device_software;
 #[cfg(not(nv_rs_edu_guest))]
 mod devinit_bringup;
 #[cfg(not(nv_rs_edu_guest))]
+mod evo_display;
+#[cfg(not(nv_rs_edu_guest))]
 mod gp104_pmu_i2c;
 #[allow(dead_code)]
 mod dma;
