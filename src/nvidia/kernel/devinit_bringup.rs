@@ -3103,10 +3103,24 @@ impl nv_rs_core::gpu::pmu_fbq::Io for Gp104FbqIo<'_> {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn with_saved_pramin_window<T>(
+    guard: &mut LockedGpuRegisters,
+    f: impl FnOnce(&mut LockedGpuRegisters) -> T,
+) -> Option<T> {
+    const NV_PBUS_BAR0_WINDOW: u32 = 0x1700;
+    let saved = guard.read(NV_PBUS_BAR0_WINDOW).ok()?;
+    let out = f(guard);
+    let _ = guard.write(NV_PBUS_BAR0_WINDOW, saved);
+    Some(out)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) struct Gp104LivePmu {
     surface_fb: u64,
     transport_buf: HeapBuf,
     cmd_buf: HeapBuf,
+    i2c_fail_streak: u8,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3119,14 +3133,12 @@ impl Gp104LivePmu {
         cfg: nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221,
     ) -> Option<u32> {
         use nv_rs_core::gpu::{pmu_fbq, pmu_i2c};
+        if self.i2c_fail_streak >= 3 {
+            return None;
+        }
         // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease`.
         let mut guard = unsafe { lease.lock_register_io() }.ok()?;
         let pci = lease.pci_token();
-        let mut io = Gp104FbqIo {
-            guard: &mut guard,
-            surface_fb: self.surface_fb,
-            cmd_buf: self.cmd_buf.as_mut_slice(),
-        };
         // SAFETY: `run_gp104_pmu_fbq_bootstrap` verified alignment and wrote an initialized
         // `pmu_fbq::Transport` into `self.transport_buf` before constructing `Gp104LivePmu`.
         let transport = unsafe {
@@ -3136,18 +3148,25 @@ impl Gp104LivePmu {
                 .as_ptr()
                 .cast::<pmu_fbq::Transport>()
         };
-        let res = pmu_i2c::ina3221_read_board_power_fxp8_8(
-            &mut io,
-            transport,
-            u32::from(cfg.port),
-            cfg.addr_7bit,
-            [
-                u32::from(cfg.shunts_fxp8_8[0]),
-                u32::from(cfg.shunts_fxp8_8[1]),
-                u32::from(cfg.shunts_fxp8_8[2]),
-            ],
-            100,
-        );
+        let res = with_saved_pramin_window(&mut guard, |guard| {
+            let mut io = Gp104FbqIo {
+                guard,
+                surface_fb: self.surface_fb,
+                cmd_buf: self.cmd_buf.as_mut_slice(),
+            };
+            pmu_i2c::ina3221_read_board_power_fxp8_8(
+                &mut io,
+                transport,
+                u32::from(cfg.port),
+                cfg.addr_7bit,
+                [
+                    u32::from(cfg.shunts_fxp8_8[0]),
+                    u32::from(cfg.shunts_fxp8_8[1]),
+                    u32::from(cfg.shunts_fxp8_8[2]),
+                ],
+                100,
+            )
+        })?;
         match res {
             Ok(reading) => {
                 if !reading.is_ti_3221() {
@@ -3163,10 +3182,12 @@ impl Gp104LivePmu {
                     }
                     return None;
                 }
+                self.i2c_fail_streak = 0;
                 nv_rs_core::gpu::thermal_power::is_valid_power_mw(reading.total_mw)
                     .then_some(reading.total_mw)
             }
             Err(err) => {
+                self.i2c_fail_streak = self.i2c_fail_streak.saturating_add(1);
                 let code = match err {
                     nv_rs_core::gpu::pmgr_i2c::I2cError::Timeout => 0x5000_0001,
                     nv_rs_core::gpu::pmgr_i2c::I2cError::NoAck => 0x5000_0002,
@@ -3177,6 +3198,11 @@ impl Gp104LivePmu {
                 };
                 // SAFETY: `pci` is valid for this GPU lease; note logs scalars only.
                 unsafe { nv_rs_bringup_note(pci, 0x5049_0002, code) };
+                if self.i2c_fail_streak == 1 {
+                    let cpuctl = guard.read(0x10_a100).unwrap_or(0);
+                    // SAFETY: `pci` is valid for this GPU lease; note logs scalars only.
+                    unsafe { nv_rs_bringup_note(pci, 0x5049_0003, cpuctl) };
+                }
                 None
             }
         }
@@ -3267,6 +3293,7 @@ fn run_gp104_pmu_fbq_bootstrap(
         surface_fb: pmu_surface_fb,
         transport_buf,
         cmd_buf,
+        i2c_fail_streak: 0,
     })
 }
 

@@ -12137,6 +12137,20 @@ pub(crate) unsafe fn with_rmapi_node_lock_from_api(op: &mut dyn FnMut()) {
     }
 }
 
+/// Acquires `nv_rs_rmapi_node_lock` when the caller holds no locks, runs `op`, and releases it.
+///
+/// # Safety
+/// Caller must not already hold `nv_rs_rmapi_node_lock`, `nv_rs_rm_api_lock`, or any inner lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn with_rmapi_node_lock_unheld<R>(op: impl FnOnce() -> R) -> R {
+    // SAFETY: Caller holds no locks; lock/unlock are balanced on return.
+    unsafe { nv_rs_rmapi_node_lock() };
+    let out = op();
+    // SAFETY: Balances the `nv_rs_rmapi_node_lock` call above.
+    unsafe { nv_rs_rmapi_node_unlock() };
+    out
+}
+
 /// Caller holds `nv_rs_rm_api_lock` (e.g. `ApiGuard`). Releases `nv_rs_rm_api_lock` before
 /// acquiring `nv_rs_rmapi_lock` to preserve lock ordering with `ga10x::open`, then re-acquires
 /// `nv_rs_rm_api_lock` before returning so the caller's guard remains balanced.

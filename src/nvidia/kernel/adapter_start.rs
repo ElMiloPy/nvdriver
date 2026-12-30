@@ -2275,30 +2275,51 @@ fn run_legacy_park_loop(
                     let live: Option<&mut ()> = None;
                     if let Some(pmu) = live {
                         if let Some(cfg) = *legacy_ina3221 {
-                            poll_parked_pmu_power_with(
-                                // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` while parked.
-                                || unsafe { ApiGuard::try_acquire() },
-                                || {
-                                    #[cfg(not(nv_rs_edu_guest))]
-                                    {
-                                        pmu.poll_power_mw(lease, cfg)
-                                    }
-                                    #[cfg(nv_rs_edu_guest)]
-                                    {
-                                        None
-                                    }
-                                },
-                            )
+                            #[cfg(not(nv_rs_edu_guest))]
+                            {
+                                // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` and no locks
+                                // are held here; serialize against UVM's `nv_rs_rmapi_node_lock`
+                                // PRAMIN (`0x1700`) accesses, then non-blocking trylock `rm_api`.
+                                unsafe {
+                                    crate::rmapi_node::with_rmapi_node_lock_unheld(|| {
+                                        poll_parked_pmu_power_with(
+                                            || ApiGuard::try_acquire(),
+                                            || pmu.poll_power_mw(lease, cfg),
+                                        )
+                                    })
+                                }
+                            }
+                            #[cfg(nv_rs_edu_guest)]
+                            {
+                                Some(None)
+                            }
                         } else {
                             Some(None)
                         }
                     } else if let Some(session) = pmu_i2c.as_mut() {
                         if let Some(cfg) = *legacy_ina3221 {
-                            poll_parked_pmu_power_with(
-                                // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` while parked.
-                                || unsafe { ApiGuard::try_acquire() },
-                                || session.poll_power_mw(lease, cfg),
-                            )
+                            #[cfg(not(nv_rs_edu_guest))]
+                            {
+                                // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` and no locks
+                                // are held here; serialize against UVM's `nv_rs_rmapi_node_lock`
+                                // PRAMIN (`0x1700`) accesses, then non-blocking trylock `rm_api`.
+                                unsafe {
+                                    crate::rmapi_node::with_rmapi_node_lock_unheld(|| {
+                                        poll_parked_pmu_power_with(
+                                            || ApiGuard::try_acquire(),
+                                            || session.poll_power_mw(lease, cfg),
+                                        )
+                                    })
+                                }
+                            }
+                            #[cfg(nv_rs_edu_guest)]
+                            {
+                                poll_parked_pmu_power_with(
+                                    // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` while parked.
+                                    || unsafe { ApiGuard::try_acquire() },
+                                    || session.poll_power_mw(lease, cfg),
+                                )
+                            }
                         } else {
                             Some(None)
                         }
