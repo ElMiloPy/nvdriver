@@ -2206,6 +2206,38 @@ fn step_gp104_p0_thermal_if_active(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn run_gp10x_acr_step(
+    guard: &mut LockedGpuRegisters,
+    loaded: &LoadedPack,
+    vram_bytes: u64,
+    gp104_live_pmu: &mut Option<crate::devinit_bringup::Gp104LivePmu>,
+) -> Option<Result<u32, i32>> {
+    let pack = loaded.pack().ok()?;
+    let result = crate::devinit_bringup::gp10x_acr_load(guard, &pack, vram_bytes);
+    Some(match result {
+        Ok(pmu) => {
+            *gp104_live_pmu = pmu;
+            Ok(0)
+        }
+        Err(e) => Err(e),
+    })
+}
+
+#[inline(never)]
+fn run_legacy_pmu_pri_reset_step(
+    guard: &mut LockedGpuRegisters,
+    chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::legacy_hal::{pre_gsp_boot, MmioOp};
+    let mut pmu_ops = [MmioOp::Read32 { reg: 0 }; 11];
+    if let Ok(n) = pre_gsp_boot::pmu_pri_reset_mmio(chip, false, &mut pmu_ops) {
+        let _ = exec_legacy_mmio_ops(guard, &pmu_ops[..n])?;
+    }
+    Ok(())
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn run_legacy_park_loop(
@@ -3681,7 +3713,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     runtime: bool,
     gp100_baseline: Option<nv_rs_core::gpu::hbm_clock::HbmCoeff>,
 ) -> Result<(), i32> {
-    use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
+    use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot};
 
     // Kepler GK10x is recognized (admission, identity, classes, VRAM sizing),
     // but the 470.256.02 pre-GSP HAL (devinit, MMU/TLB, FIFO, GR/FECS/PMU/ACR
@@ -4076,19 +4108,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             nv_rs_core::gpu::legacy_hal::chip::AcrFalconTarget::Sec2 => {
                                 #[cfg(not(nv_rs_edu_guest))]
                                 {
-                                    let result = crate::devinit_bringup::gp10x_acr_load(
+                                    if let Some(res) = run_gp10x_acr_step(
                                         &mut guard,
-                                        &pack,
+                                        loaded,
                                         vram_bytes.unwrap_or(eligible_bytes),
-                                    );
-                                    acr = Some(match result {
-                                        Ok(pmu) => {
-                                            gp104_live_pmu = pmu;
-                                            Ok(0)
-                                        }
-                                        Err(e) => Err(e),
-                                    });
-                                    gp10x_acr_ran = true;
+                                        &mut gp104_live_pmu,
+                                    ) {
+                                        acr = Some(res);
+                                        gp10x_acr_ran = true;
+                                    }
                                 }
                                 #[cfg(nv_rs_edu_guest)]
                                 let _ = &mut acr;
@@ -4121,10 +4149,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         // 2. PMU PRI engine reset (`_nv052252rm` on GP102..GP108: `0x10a3c0` + 10 readbacks).
         // Skip when GP10x SEC2 ACR Load already ran and booted the LS PMU.
         if profile.pmu_pri_reset && !gp10x_acr_ran {
-            let mut pmu_ops = [MmioOp::Read32 { reg: 0 }; 11];
-            if let Ok(n) = pre_gsp_boot::pmu_pri_reset_mmio(profile.id, false, &mut pmu_ops) {
-                let _ = exec_legacy_mmio_ops(&mut guard, &pmu_ops[..n])?;
-            }
+            run_legacy_pmu_pri_reset_step(&mut guard, profile.id)?;
         }
 
         // 3. Pascal `0xb069` single-queue replayable fault interrupt (`_nv040696rm`: `0x160 = 0x200`).
