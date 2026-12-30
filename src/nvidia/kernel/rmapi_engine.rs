@@ -40325,7 +40325,7 @@ mod tests {
         assert!(pool.has_active_retirement_pending(GPU_ID));
         assert!(pool.has_retained_recovery(GPU_ID));
         assert_eq!(
-            pool.activate_legacy(GPU_ID, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            pool.activate_legacy(GPU_ID, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None),
             Err(-16)
         );
         assert!(pool.defer_pci_removal(GPU_ID, 7, mock.pci()));
@@ -41026,7 +41026,7 @@ mod tests {
                 let eng = &mut pool.engines[0];
                 eng.irq_ctx_slot = 0;
                 assert_eq!(
-                    eng.activate_legacy(gpu_id, pci, gp106, 0x1000, 0x1_0000_0000, false),
+                    eng.activate_legacy(gpu_id, pci, gp106, 0x1000, 0x1_0000_0000, false, None),
                     Ok(())
                 );
                 assert!(eng.irq_armed);
@@ -41143,7 +41143,7 @@ mod tests {
                 let slot = &mut pool.engines[0];
                 slot.irq_ctx_slot = 0;
                 assert_eq!(
-                    slot.activate_legacy(gpu_id, pci, gp106, 0x1000, 0x1_0000_0000, false),
+                    slot.activate_legacy(gpu_id, pci, gp106, 0x1000, 0x1_0000_0000, false, None),
                     Ok(())
                 );
                 assert!(slot.irq_armed);
@@ -41631,7 +41631,7 @@ mod tests {
             // SAFETY: fail `mask_all` readback on `0x144` during `activate_legacy`.
             unsafe { fixture_gsp_read_fails_once(0x144, -5) };
             assert_eq!(
-                pascal_eng.activate_legacy(0x7789, pci, gp106, 0x1000, 0x1_0000_0000, false),
+                pascal_eng.activate_legacy(0x7789, pci, gp106, 0x1000, 0x1_0000_0000, false, None),
                 Ok(())
             );
             assert!(!pascal_eng.irq_armed);
@@ -41659,7 +41659,7 @@ mod tests {
             let mut pascal_eng2 = LiveEngine::new();
             pascal_eng2.irq_ctx_slot = 0;
             assert_eq!(
-                pascal_eng2.activate_legacy(0x778a, pci, gp106, 0x1000, 0x1_0000_0000, false),
+                pascal_eng2.activate_legacy(0x778a, pci, gp106, 0x1000, 0x1_0000_0000, false, None),
                 Ok(())
             );
             assert!(pascal_eng2.irq_armed);
@@ -41696,7 +41696,7 @@ mod tests {
             let mut pascal_eng3 = LiveEngine::new();
             pascal_eng3.irq_ctx_slot = 0;
             assert_eq!(
-                pascal_eng3.activate_legacy(0x778b, pci, gp106, 0x1000, 0x1_0000_0000, false),
+                pascal_eng3.activate_legacy(0x778b, pci, gp106, 0x1000, 0x1_0000_0000, false, None),
                 Ok(())
             );
             assert!(pascal_eng3.irq_armed);

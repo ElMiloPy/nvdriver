@@ -4351,9 +4351,7 @@ mod tests {
             (0x0014_0480, 0x201c_0062), // 2 slices/LTC
             (0x0014_058c, 0x0002_0080), // 128 KiB * 2 * 8 = 2 MiB L2
         ]));
-        let mut io = DevinitIo {
-            guard: &mut registers,
-        };
+        let mut io = DevinitIo::new(&mut registers);
         assert_eq!(gp104_framebuffer_facts_with(&[], &mut io), Err(-5));
         let facts = gp104_framebuffer_facts_with(&rom, &mut io).expect("Tesla P4 geometry");
         assert_eq!(facts.ram_type, 8);
