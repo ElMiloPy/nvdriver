@@ -403,7 +403,7 @@ fn stage_gp104_wpr_shadow(
         sec2_hwcfg: guard.read(0x8_7108).ok()?,
         nvdec_select_word,
     };
-    let mut composed_buf = HeapBuf::alloc(mem::size_of::<wpr_blob::Composed>())?;
+    let composed_buf = HeapBuf::alloc(mem::size_of::<wpr_blob::Composed>())?;
     if (composed_buf.ptr.as_ptr() as usize) % mem::align_of::<wpr_blob::Composed>() != 0 {
         return None;
     }
@@ -992,13 +992,13 @@ impl<R: RegisterIo> acr_load::Services for DevinitIo<'_, R> {
                 window
                     .read(&mut io, address + 512, &mut probe)
                     .map_err(|_| ())?;
-                let pdb_low = nv_rs_core::le::u32(&probe, 0);
+                let pdb_low = nv_rs_core::le::idx::u32(&probe, 0);
                 // SAFETY: `pci` is non-null and valid for the duration of the bring-up call.
                 unsafe { nv_rs_bringup_note(pci, NOTE_VASPACE_PDB, pdb_low) };
                 window
                     .read(&mut io, address + 0x1000, &mut probe)
                     .map_err(|_| ())?;
-                let dir_entry = nv_rs_core::le::u32(&probe, 0);
+                let dir_entry = nv_rs_core::le::idx::u32(&probe, 0);
                 // SAFETY: `pci` is non-null and valid for the duration of the bring-up call.
                 unsafe { nv_rs_bringup_note(pci, NOTE_VASPACE_DIR, dir_entry) };
                 Ok(())
@@ -1930,7 +1930,14 @@ pub(crate) fn gp104_framebuffer_facts(
     guard: &mut LockedGpuRegisters,
 ) -> Result<Gp104FramebufferFacts, i32> {
     let prom = capture_gp104_prom(guard)?;
-    let mut io = DevinitIo { guard };
+    let mut io = DevinitIo {
+        guard,
+        monotonic_timeout: false,
+        dma: None,
+        image: None,
+        vaspace_fb: None,
+        pci: core::ptr::null_mut(),
+    };
     gp104_framebuffer_facts_with(prom.as_slice(), &mut io)
 }
 
@@ -3985,7 +3992,7 @@ fn run_gp104_vpr_scrubber(
         for word in words {
             let _ = guard.write(
                 flcn::NVDEC_BASE + flcn::DMEMD,
-                nv_rs_core::le::u32(word, 0),
+                nv_rs_core::le::idx::u32(word, 0),
             );
         }
         if !rest.is_empty() {
@@ -3998,7 +4005,7 @@ fn run_gp104_vpr_scrubber(
             nv_rs_core::le::idx::copy(&mut last[..rest.len()], rest);
             let _ = guard.write(
                 flcn::NVDEC_BASE + flcn::DMEMD,
-                nv_rs_core::le::u32(&last, 0),
+                nv_rs_core::le::idx::u32(&last, 0),
             );
         }
     }
