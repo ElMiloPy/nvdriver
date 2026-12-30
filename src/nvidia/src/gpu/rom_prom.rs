@@ -30,11 +30,11 @@ impl From<SafetyError> for Error {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DescriptorAudit {
     /// Bit `i` is set iff entry `i` passed full 8-bit image checksum validation (`code_type != 3`,
-    /// NPDE bit 2 clear, non-overlapped, `blocks > 0 && blocks == next_blocks`), carries an
-    /// accepted expansion-image signature (`55 AA`, `56 4E`, `77 BB`), and its discovery control
-    /// metadata (`relative`, PCI header, `NPDE`, `last`, `extension_offset`, and for `0x70`
-    /// images the 12-byte `"ISBN"` header + partition tag) matched the exact checksum-verified
-    /// bytes.
+    /// NPDE bit 2 clear, `blocks > 0 && next_blocks > 0 && next_blocks <= blocks`, or strictly
+    /// contained within a previously checksum-verified outer container image), carries an accepted
+    /// expansion-image signature (`55 AA`, `56 4E`, `77 BB`), and its discovery control metadata
+    /// (`relative`, PCI header, `NPDE`, `last`, `extension_offset`, and for `0x70` images the
+    /// 12-byte `"ISBN"` header + partition tag) matched the exact checksum-verified bytes.
     pub checksummed_mask: u64,
     /// Bit `i` is set iff entry `i`'s PCI header (`PCIR`/`NPDS`/`RGIS`, length >= 0x18) and any
     /// active `NPDE` extension (`length >= 0xa`) lie completely within
@@ -244,13 +244,7 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
             let npde = self.npde(header, blocks, pcir_last)?;
             let code_type = self.read(add(header, 0x14)?, 1)? as u8;
             let mut entry_checksummed = false;
-            let mut csum_img_sig = 0u32;
-            let mut csum_fallback = 0u32;
-            let mut csum_relative = 0u32;
-            let mut pcir_bytes = [0u8; 22];
-            let mut npde_bytes = [0u8; 12];
-            let mut ext_default_rec = [0u8; 12];
-            let mut ext_fallback_rec = [0u8; 12];
+            let mut audit_capture = AuditCapture::default();
             if verify_checksums
                 && code_type != 3
                 && npde.flags & 4 == 0
@@ -267,26 +261,7 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                         .wrapping_add((word >> 16) as u8)
                         .wrapping_add((word >> 24) as u8);
                     if audit.is_some() {
-                        if at == offset {
-                            csum_img_sig = word & 0xffff;
-                        } else if at == offset + 0x14 {
-                            csum_fallback = (word >> 16) & 0xffff;
-                        } else if at == offset + 0x18 {
-                            csum_relative = word & 0xffff;
-                        }
-                        capture_window(at, word, header, &mut pcir_bytes);
-                        capture_window(at, word, npde.extension, &mut npde_bytes);
-                        if code_type == 0x70 {
-                            if let Some(ext_abs) = header.checked_add(npde.pcir_len) {
-                                capture_window(at, word, ext_abs, &mut ext_default_rec);
-                            }
-                            if at >= offset + 0x18
-                                && csum_fallback >= 0x1a
-                                && let Some(fb_abs) = offset.checked_add(csum_fallback)
-                            {
-                                capture_window(at, word, fb_abs, &mut ext_fallback_rec);
-                            }
-                        }
+                        audit_capture.record(at, word, offset, header, code_type, &npde);
                     }
                     at = add(at, 4)?;
                 }
@@ -294,7 +269,31 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                     return Err(Error::InvalidData(0x27));
                 }
                 checksummed_end = end;
-                entry_checksummed = blocks > 0 && blocks == npde.next_blocks;
+                entry_checksummed =
+                    blocks > 0 && npde.next_blocks > 0 && npde.next_blocks <= blocks;
+            } else if verify_checksums
+                && code_type != 3
+                && npde.flags & 4 == 0
+                && offset < checksummed_end
+                && blocks > 0
+                && npde.next_blocks > 0
+                && let Some(sub_end) = npde
+                    .next_blocks
+                    .checked_mul(512)
+                    .and_then(|bytes| offset.checked_add(bytes))
+                && sub_end <= checksummed_end
+            {
+                if audit.is_some() {
+                    self.capture_audit_region(
+                        offset,
+                        sub_end,
+                        header,
+                        code_type,
+                        &npde,
+                        &mut audit_capture,
+                    )?;
+                }
+                entry_checksummed = true;
             }
             if result.count == N {
                 return Err(Error::Capacity);
@@ -339,9 +338,9 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                     && let Some(isbn_kind) = checksum_bytes_match_metadata(
                         offset,
                         end,
-                        csum_img_sig,
-                        csum_fallback,
-                        csum_relative,
+                        audit_capture.img_sig,
+                        audit_capture.fallback,
+                        audit_capture.relative,
                         relative,
                         header_sig,
                         blocks,
@@ -349,10 +348,10 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                         code_type,
                         extension,
                         &npde,
-                        &pcir_bytes,
-                        &npde_bytes,
-                        &ext_default_rec,
-                        &ext_fallback_rec,
+                        &audit_capture.pcir_bytes,
+                        &audit_capture.npde_bytes,
+                        &audit_capture.ext_default_rec,
+                        &audit_capture.ext_fallback_rec,
                     )
                 {
                     a.checksummed_mask |= bit;
@@ -380,6 +379,24 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                 return Err(Error::InvalidData(0x26));
             }
         }
+    }
+
+    fn capture_audit_region(
+        &mut self,
+        offset: u32,
+        end: u32,
+        header: u32,
+        code_type: u8,
+        npde: &NpdeInfo,
+        capture: &mut AuditCapture,
+    ) -> Result<(), Error> {
+        let mut at = offset;
+        while at < end {
+            let word = self.read(at, 4)?;
+            capture.record(at, word, offset, header, code_type, npde);
+            at = add(at, 4)?;
+        }
+        Ok(())
     }
 
     /// Directly verifies a `code_type == 3` (UEFI GOP) descriptor's live expansion-image
@@ -494,6 +511,42 @@ struct NpdeInfo {
     length: u32,
     meta_end: Option<u32>,
 }
+#[derive(Default)]
+struct AuditCapture {
+    img_sig: u32,
+    fallback: u32,
+    relative: u32,
+    pcir_bytes: [u8; 22],
+    npde_bytes: [u8; 12],
+    ext_default_rec: [u8; 12],
+    ext_fallback_rec: [u8; 12],
+}
+
+impl AuditCapture {
+    fn record(&mut self, at: u32, word: u32, offset: u32, header: u32, code_type: u8, npde: &NpdeInfo) {
+        if at == offset {
+            self.img_sig = word & 0xffff;
+        } else if at == offset + 0x14 {
+            self.fallback = (word >> 16) & 0xffff;
+        } else if at == offset + 0x18 {
+            self.relative = word & 0xffff;
+        }
+        capture_window(at, word, header, &mut self.pcir_bytes);
+        capture_window(at, word, npde.extension, &mut self.npde_bytes);
+        if code_type == 0x70 {
+            if let Some(ext_abs) = header.checked_add(npde.pcir_len) {
+                capture_window(at, word, ext_abs, &mut self.ext_default_rec);
+            }
+            if at >= offset + 0x18
+                && self.fallback >= 0x1a
+                && let Some(fb_abs) = offset.checked_add(self.fallback)
+            {
+                capture_window(at, word, fb_abs, &mut self.ext_fallback_rec);
+            }
+        }
+    }
+}
+
 fn capture_window(at: u32, word: u32, base: u32, dst: &mut [u8]) {
     let Some(end) = base.checked_add(dst.len() as u32) else {
         return;
@@ -1001,5 +1054,94 @@ mod tests {
             .unwrap();
         assert_eq!(full_desc, header_desc);
         assert_eq!(full.reads - headers.reads, 1024);
+    }
+
+    #[test]
+    fn nested_pcir_container_audits_contained_subimage_and_rejects_overflow() {
+        let mut rom = std::vec![0u8; 0x1000];
+        // Outer image 0 (`0x00` legacy x86 container): PCIR.blocks = 8 (0x1000 bytes),
+        // NPDE.next_blocks = 4 (0x800 bytes), NPDE.flags = 0x0a (bit 2 clear).
+        rom[0..2].copy_from_slice(&[0x55, 0xaa]);
+        rom[0x18..0x1a].copy_from_slice(&0x40u16.to_le_bytes());
+        rom[0x40..0x44].copy_from_slice(b"PCIR");
+        rom[0x4a..0x4c].copy_from_slice(&0x1cu16.to_le_bytes());
+        rom[0x50..0x52].copy_from_slice(&8u16.to_le_bytes());
+        rom[0x54] = 0x00;
+        rom[0x55] = 0x00;
+        rom[0x60..0x64].copy_from_slice(b"NPDE");
+        rom[0x64..0x66].copy_from_slice(&0x0101u16.to_le_bytes());
+        rom[0x66..0x68].copy_from_slice(&0x0014u16.to_le_bytes());
+        rom[0x68..0x6a].copy_from_slice(&4u16.to_le_bytes());
+        rom[0x6a] = 0x00;
+        rom[0x6b] = 0x0a;
+
+        // Nested image 1 at 0x800 (`0x70` ISBN/BV): strictly inside [0, 0x1000).
+        let b1 = 0x800usize;
+        rom[b1..b1 + 2].copy_from_slice(&[0x55, 0xaa]);
+        rom[b1 + 0x18..b1 + 0x1a].copy_from_slice(&0x40u16.to_le_bytes());
+        rom[b1 + 0x40..b1 + 0x44].copy_from_slice(b"PCIR");
+        rom[b1 + 0x4a..b1 + 0x4c].copy_from_slice(&0x18u16.to_le_bytes());
+        rom[b1 + 0x50..b1 + 0x52].copy_from_slice(&4u16.to_le_bytes());
+        rom[b1 + 0x54] = 0x70;
+        rom[b1 + 0x55] = 0x80;
+        rom[b1 + 0x58..b1 + 0x5c].copy_from_slice(b"ISBN");
+        rom[b1 + 0x62..b1 + 0x64].copy_from_slice(b"BV");
+
+        let sum = rom[..0xfff]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[0xfff] = 0u8.wrapping_sub(sum);
+
+        struct BufIo {
+            rom: Vec<u8>,
+        }
+        impl RegisterIo for BufIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                let rel = (offset - PROM_BASE) as usize;
+                Ok(if rel + 4 <= self.rom.len() {
+                    u32::from_le_bytes([
+                        self.rom[rel],
+                        self.rom[rel + 1],
+                        self.rom[rel + 2],
+                        self.rom[rel + 3],
+                    ])
+                } else {
+                    u32::MAX
+                })
+            }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                panic!("no writes")
+            }
+        }
+
+        let mut io = BufIo { rom: rom.clone() };
+        let mut desc = rom_descriptors::Descriptors::<8>::EMPTY;
+        let mut audit = DescriptorAudit::default();
+        Reader::new(gm107(), &mut io)
+            .descriptors_into_with_audit(&mut desc, Some(&mut audit))
+            .unwrap();
+        assert_eq!(desc.count, 2);
+        assert!(audit.entry_checksummed(0));
+        assert!(audit.entry_checksummed(1));
+        assert_eq!(audit.isbn_kind(1), Some(u16::from_le_bytes(*b"BV")));
+
+        // Negative test: if nested image 1 claims 6 blocks (ending at 0x1400 > 0x1000 outer
+        // checksummed_end), it must NOT be marked checksummed.
+        rom[b1 + 0x50..b1 + 0x52].copy_from_slice(&6u16.to_le_bytes());
+        rom[0xfff] = 0;
+        let sum2 = rom[..0xfff]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[0xfff] = 0u8.wrapping_sub(sum2);
+
+        let mut io2 = BufIo { rom };
+        let mut desc2 = rom_descriptors::Descriptors::<8>::EMPTY;
+        let mut audit2 = DescriptorAudit::default();
+        Reader::new(gm107(), &mut io2)
+            .descriptors_into_with_audit(&mut desc2, Some(&mut audit2))
+            .unwrap();
+        assert_eq!(desc2.count, 2);
+        assert!(audit2.entry_checksummed(0));
+        assert!(!audit2.entry_checksummed(1));
     }
 }
