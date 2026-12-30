@@ -2110,6 +2110,80 @@ pub(crate) fn apply_pcie_gen_target<R: nv_rs_core::gpu::registers::RegisterIo>(
     )
 }
 
+#[inline(never)]
+fn apply_legacy_pcie_gen_for_chip(
+    pci: *mut core::ffi::c_void,
+    chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    guard: &mut LockedGpuRegisters,
+) {
+    let explicit_gen = effective_force_pcie_gen(pci);
+    let target_gen = if explicit_gen == 0 && chip == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+    {
+        3
+    } else {
+        explicit_gen
+    };
+    let _ = apply_pcie_gen_target(
+        pci,
+        guard,
+        target_gen,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded microsecond busy wait with no pointer args.
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    );
+    if chip == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
+        for (code, reg) in [
+            (0x4449_0070u32, 0x0002_0340u32), // VID0_PWM_0
+            (0x4449_0071u32, 0x0002_0344u32), // VID0_PWM_1
+            (0x4449_0072u32, 0x0013_2a58u32), // NAFLL_GPC_REQ
+            (0x4449_0073u32, 0x0013_6458u32), // NAFLL_XBAR_REQ
+            (0x4449_0074u32, 0x0013_6e58u32), // NAFLL_SYS_REQ
+            (0x4449_0075u32, 0x0013_6658u32), // NAFLL_NVD_REQ
+        ] {
+            let val = nv_rs_core::gpu::registers::RegisterIo::read32(guard, reg).unwrap_or(0);
+            // SAFETY: `pci` is valid for the duration of the GPU lease; `nv_rs_bringup_note` logs scalars.
+            unsafe { nv_rs_bringup_note(pci, code, val) };
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn start_gp104_pmu_i2c_session(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    fw: &Result<LoadedPack, crate::firmware_pack::Error>,
+    probed_vram_bytes: Option<u64>,
+    vram_bytes: u64,
+) -> (Option<crate::gp104_pmu_i2c::Session>, Option<i32>) {
+    let mut retired_pages =
+        crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::<u64>::new());
+    let mut reserved_ranges = crate::kernel_vec::AutoKernelVec(
+        crate::kernel_vec::KernelVec::<nv_rs_core::gpu::pmu_i2c::ReservedRange>::new(),
+    );
+    // SAFETY: `pci` is live for the duration of this GPU lease; called under `ApiGuard`.
+    let constraints_ok = unsafe {
+        crate::rmapi_node::legacy_pmu_i2c_carve_constraints(
+            pci,
+            &mut retired_pages.0,
+            &mut reserved_ranges.0,
+        )
+    };
+    let res = crate::gp104_pmu_i2c::Session::start(
+        lease,
+        fw,
+        probed_vram_bytes,
+        vram_bytes,
+        constraints_ok.then_some(retired_pages.0.as_slice()),
+        reserved_ranges.0.as_slice(),
+    );
+    match res {
+        Ok(session) => (Some(session), None),
+        Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => (None, None),
+        Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => (None, Some(err)),
+    }
+}
+
 /// Applies the opt-in `force_pcie_gen` / `force_pcie_gen_map` override (#168), clamping to both
 /// the GPU's `device_max` and the upstream root port / bridge `PCI_EXP_LNKCAP` max speed.
 /// Returns `Some((before, target, after))` if a link speed transition was attempted and succeeded.
@@ -3468,20 +3542,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     };
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168),
     // and automatic Gen3 target on GP104 when no explicit module override is supplied.
-    let explicit_gen = effective_force_pcie_gen(pci);
-    let target_gen = if explicit_gen == 0 && profile.id == ChipId::Gp104 {
-        3
-    } else {
-        explicit_gen
-    };
-    let _ = apply_pcie_gen_target(
-        pci,
-        &mut guard,
-        target_gen,
-        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
-        // SAFETY: `nv_rs_os_busy_us` performs a bounded microsecond busy wait with no pointer args.
-        |us| unsafe { nv_rs_os_busy_us(us) },
-    );
+    apply_legacy_pcie_gen_for_chip(pci, profile.id, &mut guard);
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
@@ -3847,37 +3908,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let _ = gp104_regions;
             drop(gp104_golden);
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
-            let mut pmu_i2c_err: Option<i32> = None;
-            let mut pmu_i2c = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
+            let (mut pmu_i2c, pmu_i2c_err) = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
                 (Some(_), Some(fw)) => {
-                    let mut retired_pages =
-                        crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::<u64>::new());
-                    let mut reserved_ranges = crate::kernel_vec::AutoKernelVec(
-                        crate::kernel_vec::KernelVec::<nv_rs_core::gpu::pmu_i2c::ReservedRange>::new(),
-                    );
-                    let constraints_ok = crate::rmapi_node::legacy_pmu_i2c_carve_constraints(
-                        pci,
-                        &mut retired_pages.0,
-                        &mut reserved_ranges.0,
-                    );
-                    let res = crate::gp104_pmu_i2c::Session::start(
-                        lease,
-                        fw,
-                        probed_vram_bytes,
-                        vram_bytes,
-                        constraints_ok.then_some(retired_pages.0.as_slice()),
-                        reserved_ranges.0.as_slice(),
-                    );
-                    match res {
-                        Ok(session) => Some(session),
-                        Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
-                        Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => {
-                            pmu_i2c_err = Some(err);
-                            None
-                        }
-                    }
+                    start_gp104_pmu_i2c_session(lease, pci, fw, probed_vram_bytes, vram_bytes)
                 }
-                _ => None,
+                _ => (None, None),
             };
             let mut park_err: Option<i32> = pmu_i2c_err;
             let pascal_ecc_mask = if profile.id.is_pascal() {
