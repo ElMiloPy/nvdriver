@@ -11591,14 +11591,24 @@ impl VbiosVoltDevices {
     }
 }
 
-/// Decodes VBIOS Voltage Device Table 1.0 PWM entries (`24..=31`-byte rows, `_nv000275rm` +
-/// `_nv060941rm` + `_nv060679rm`) after verifying the `_nv060808rm` rail/device/policy chain;
-/// resets `out` and fails closed on any unmodelled entry type/format, invalid field, or read fault.
-#[inline(never)]
-pub fn try_read_prom_vbios_volt_devices_into(
+struct DecodedVoltPwmEntry {
+    dom: u8,
+    op: u8,
+    flags_hi: u32,
+    switch_delay_us: u16,
+    min_uv: u32,
+    max_uv: u32,
+    base_uv: i32,
+    offset_scale_uv: i32,
+    src: u8,
+    per: u32,
+    step: u32,
+}
+
+fn visit_prom_vbios_volt_devices(
     pri: bool,
     mut rd: impl FnMut(u64) -> Option<u32>,
-    out: &mut VbiosVoltDevices,
+    mut on_entry: impl FnMut(usize, &DecodedVoltPwmEntry),
 ) -> bool {
     use crate::gpu::dcb_gpio::{
         find_dcb41_gpio_by_func_with as find_gpio, find_dcb41_gpio_table_with as find_tbl,
@@ -11608,8 +11618,8 @@ pub fn try_read_prom_vbios_volt_devices_into(
     const HW: [u8; 6] = [0x5d, 0x57, 0x55, 0x54, 0x53, 0x5e];
     const SRC: [u8; 6] = [4, 5, 7, 8, 9, 3];
     const LEN: usize = PROM_BYTES as usize;
-    out.reset();
     let mut s = PromReadStatus::default();
+    let mut count = 0usize;
     let ok = (|| -> Option<()> {
         let header = s.find_bit(&mut rd, pri, true)?;
         let (rails, rail_mask, d) = {
@@ -11682,21 +11692,81 @@ pub fn try_read_prom_vbios_volt_devices_into(
             }
             let s_k = (w[4] >> 24) as u8;
             let step = volt_pwm_step_uv(per, base, scale, min_uv, max_uv, s_k, true)?;
-            let e = &mut out.entries_le[idx * 56..(idx + 1) * 56];
-            let hdr = 0x0303 | (u32::from(dom) << 16) | (w[1] & 0xff00_0000);
-            let w1 = [hdr, u32::from(op), min_uv, max_uv, step];
-            let w2 = [scale as u32, u32::from(src), per, 0xff, u32::MAX];
-            for j in 0..5 {
-                put(e, j * 4, w1[j]);
-                put(e, 24 + j * 4, w2[j]);
-            }
-            put(e, 20, base as u32);
-            crate::le::idx::put_u16(&mut out.switch_delay_us_le, idx * 2, (w[0] >> 16) as u16);
-            out.obj_mask |= 1u32 << idx;
+            on_entry(
+                idx,
+                &DecodedVoltPwmEntry {
+                    dom,
+                    op,
+                    flags_hi: w[1] & 0xff00_0000,
+                    switch_delay_us: (w[0] >> 16) as u16,
+                    min_uv,
+                    max_uv,
+                    base_uv: base,
+                    offset_scale_uv: scale,
+                    src,
+                    per,
+                    step,
+                },
+            );
+            count += 1;
         }
         Some(())
     })();
-    if ok.is_none() || s.failed || out.obj_mask == 0 {
+    ok.is_some() && !s.failed && count != 0
+}
+
+/// Reads the Voltage 3.x (`VOLT_DEVICE` 1.0) default `LOGIC` PWM scale with minimal stack
+/// usage (never allocates [`VbiosVoltDevices`]), returning [`VbiosVoltPwmV50`] for callers
+/// that only need `(min_uv, max_uv, base_uv, offset_scale_uv)`.
+#[inline(never)]
+pub fn read_prom_vbios_volt_pwm_3x_logic(
+    pri: bool,
+    rd: impl FnMut(u64) -> Option<u32>,
+) -> Option<VbiosVoltPwmV50> {
+    let mut logic_pwm: Option<VbiosVoltPwmV50> = None;
+    let ok = visit_prom_vbios_volt_devices(pri, rd, |_idx, entry| {
+        if entry.dom == 1 && entry.op == 1 {
+            logic_pwm = Some(VbiosVoltPwmV50 {
+                min_uv: entry.min_uv,
+                max_uv: entry.max_uv,
+                base_uv: entry.base_uv,
+                offset_scale_uv: entry.offset_scale_uv,
+            });
+        }
+    });
+    ok.then_some(logic_pwm).flatten()
+}
+
+/// Decodes VBIOS Voltage Device Table 1.0 PWM entries (`24..=31`-byte rows, `_nv000275rm` +
+/// `_nv060941rm` + `_nv060679rm`) after verifying the `_nv060808rm` rail/device/policy chain;
+/// resets `out` and fails closed on any unmodelled entry type/format, invalid field, or read fault.
+#[inline(never)]
+pub fn try_read_prom_vbios_volt_devices_into(
+    pri: bool,
+    rd: impl FnMut(u64) -> Option<u32>,
+    out: &mut VbiosVoltDevices,
+) -> bool {
+    out.reset();
+    let ok = visit_prom_vbios_volt_devices(pri, rd, |idx, entry| {
+        let e = &mut out.entries_le[idx * 56..(idx + 1) * 56];
+        let hdr = 0x0303 | (u32::from(entry.dom) << 16) | entry.flags_hi;
+        let w1 = [hdr, u32::from(entry.op), entry.min_uv, entry.max_uv, entry.step];
+        let w2 = [
+            entry.offset_scale_uv as u32,
+            u32::from(entry.src),
+            entry.per,
+            0xff,
+            u32::MAX,
+        ];
+        for j in 0..5 {
+            put(e, j * 4, w1[j]);
+            put(e, 24 + j * 4, w2[j]);
+        }
+        put(e, 20, entry.base_uv as u32);
+        crate::le::idx::put_u16(&mut out.switch_delay_us_le, idx * 2, entry.switch_delay_us);
+        out.obj_mask |= 1u32 << idx;
+    });
+    if !ok || out.obj_mask == 0 {
         out.reset();
         return false;
     }

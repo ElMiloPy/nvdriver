@@ -48475,6 +48475,25 @@ fn vbios_volt_devices_match_stock_tesla_p4_0x2080b205() {
         &mut tmp
     ));
     assert_eq!(word(&tmp.entries_le, 16), 6250);
+    let pos_pwm = crate::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_3x_logic(true, |a| {
+        read_at(&p4_rom, a)
+    })
+    .expect("Tesla P4 positive PWM 3.x LOGIC device");
+    assert_eq!(
+        (
+            pos_pwm.min_uv,
+            pos_pwm.max_uv,
+            pos_pwm.base_uv,
+            pos_pwm.offset_scale_uv
+        ),
+        (0x4_93e0, 0x13_d620, 300_000, 1_000_000)
+    );
+    let neg_rom = build_volt_device_prom(24, &neg_r, 1, true);
+    let neg_pwm = crate::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_3x_logic(true, |a| {
+        read_at(&neg_rom, a)
+    })
+    .expect("negative PWM 3.x LOGIC device");
+    assert_eq!((neg_pwm.base_uv, neg_pwm.offset_scale_uv), (1_300_000, -1_000_000));
     let bad = Some(0xbadf_0100);
     for (cut, flt) in [(0x30_0380, None), (0x30_0380, bad), (0x30_0648, None)] {
         assert!(decode(&p4_rom, &mut tmp));

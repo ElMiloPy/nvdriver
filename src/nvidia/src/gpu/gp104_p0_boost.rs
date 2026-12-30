@@ -152,16 +152,22 @@ pub fn apply_gp104_p0_boost<R: RegisterIo>(
     let cur_duty = pwm_1 & 0xfff;
     if let Some(vp) = vbios_pwm
         && period >= 32
-        && vp.offset_scale_uv > 0
+        && vp.offset_scale_uv != 0
         && vp.base_uv >= 0
     {
-        let base_uv = vp.base_uv as u32;
-        let scale_uv = vp.offset_scale_uv as u32;
         let ceiling_uv = vp.max_uv.min(MAX_VOLT_UV);
         let target_uv = TARGET_VOLT_UV.clamp(vp.min_uv, ceiling_uv);
-        let duty = (u64::from(target_uv.saturating_sub(base_uv)) * u64::from(period)
-            / u64::from(scale_uv.max(1))) as u32;
-        let duty = duty.min(period);
+        let duty = if vp.offset_scale_uv > 0 {
+            let eff = (i64::from(target_uv) - i64::from(vp.base_uv)).max(0) * i64::from(period)
+                / i64::from(vp.offset_scale_uv);
+            (eff as u32).min(period)
+        } else {
+            // Negative offset_scale_uv inverts raw duty: uv = base + (period - raw) * scale / period.
+            let mag = i64::from(vp.offset_scale_uv.unsigned_abs());
+            let eff = (i64::from(vp.base_uv) - i64::from(target_uv)).max(0) * i64::from(period)
+                / mag.max(1);
+            period.saturating_sub((eff as u32).min(period))
+        };
         if duty > cur_duty {
             let _ = io.write32(VID0_PWM_1, duty | VID_PWM_TRIGGER);
             delay_us(VR_SETTLE_US);
@@ -401,5 +407,35 @@ mod tests {
         regs.temp_c = 70;
         let g4 = step_gp104_thermal_guard(&mut regs, g3, out.gpc_ndiv, |_| {});
         assert_eq!(g4, out.gpc_ndiv);
+    }
+
+    #[test]
+    fn negative_offset_scale_raises_duty_to_target_and_restores() {
+        // Period = 160, base = 1.20 V, scale = -0.60 V:
+        // uv = 1.20 - (160 - raw) * 0.60 / 160 = 0.60 + raw * 0.60 / 160.
+        // raw = 60 -> 825 mV (boot); target 1025 mV -> raw = 114 (1027.5 mV).
+        let mut regs = MockRegs::gp104m_boot(false);
+        regs.pwm_1 = 60;
+        let neg_pwm = VbiosVoltPwmV50 {
+            min_uv: 600_000,
+            max_uv: 1_200_000,
+            base_uv: 1_200_000,
+            offset_scale_uv: -600_000,
+        };
+        let (baseline, out) =
+            apply_gp104_p0_boost(&mut regs, Some(neg_pwm), |_| {}).expect("boost succeeds");
+        assert!(out.volt_raised);
+        assert_eq!(out.gpc_ndiv, P0_RAISED_GPC_NDIV);
+        assert_eq!(regs.pwm_1 & 0xfff, 114);
+        assert_eq!(
+            neg_pwm.live_volt_uv(|off| match off {
+                0x2_0340 => regs.pwm_0,
+                0x2_0344 => regs.pwm_1,
+                _ => 0,
+            }),
+            Some(1_027_500)
+        );
+        restore_gp104_p0_baseline(&mut regs, &baseline, |_| {});
+        assert_eq!(regs.pwm_1, 60);
     }
 }

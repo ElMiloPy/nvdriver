@@ -8932,6 +8932,12 @@ unsafe fn read_vbios_facts_with_pwr_topology(
             if facts.vbios_volt3x_built == Some(true) {
                 facts.vbios_volt_rail_mask =
                     nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_volt_rail_mask(true, try_rd);
+                if facts.vbios_volt_pwm.is_none() {
+                    facts.vbios_volt_pwm =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_3x_logic(
+                            true, try_rd,
+                        );
+                }
             }
             facts.vbios_fan_cooler_built =
                 nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
@@ -9137,6 +9143,27 @@ unsafe fn read_vbios_facts_with_pwr_topology(
                                 )
                             })
                         };
+                        if facts.vbios_volt_pwm.is_none() {
+                            acpi_cache.clear_failed_page();
+                            let acpi_v3 = if acpi_volt3x == Some(true) {
+                                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_3x_logic(
+                                    false,
+                                    |addr| acpi_cache.read32_checked(addr, acpi_fetch),
+                                )
+                            } else {
+                                None
+                            };
+                            let v3_failed = acpi_cache.take_read_failure();
+                            facts.vbios_volt_pwm = if acpi_volt3x == Some(true) && !v3_failed {
+                                acpi_v3
+                            } else {
+                                acpi_v3.or_else(|| {
+                                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_3x_logic(
+                                        true, try_rd,
+                                    )
+                                })
+                            };
+                        }
                         acpi_cache.clear_failed_page();
                     }
                     if let Some(dev_slot) = thermal_device.as_deref_mut() {
@@ -9269,6 +9296,12 @@ unsafe fn read_vbios_facts_with_pwr_topology(
                         nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_volt_rail_mask(
                             true, try_rd,
                         );
+                    if facts.vbios_volt_pwm.is_none() {
+                        facts.vbios_volt_pwm =
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_3x_logic(
+                                true, try_rd,
+                            );
+                    }
                 }
                 facts.vbios_fan_cooler_built =
                     nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
