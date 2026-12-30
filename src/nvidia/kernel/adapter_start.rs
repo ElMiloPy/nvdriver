@@ -2213,6 +2213,8 @@ fn run_legacy_park_loop(
     pci: *mut core::ffi::c_void,
     chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     pmu_i2c: &mut Option<crate::gp104_pmu_i2c::Session>,
+    #[cfg(not(nv_rs_edu_guest))]
+    gp104_live_pmu: &mut Option<crate::devinit_bringup::Gp104LivePmu>,
     legacy_ina3221: &mut Option<nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221>,
     pascal_ecc_mask: u16,
     #[cfg(not(nv_rs_edu_guest))] gp102_events_started: bool,
@@ -2234,18 +2236,43 @@ fn run_legacy_park_loop(
                 crate::rmapi_engine::notify_gr_reset_complete(pci);
             }
             2 => {
-                let telemetry_power = if let Some(session) = pmu_i2c.as_mut() {
-                    if let Some(cfg) = *legacy_ina3221 {
-                        poll_parked_pmu_power_with(
-                            // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` while parked.
-                            || unsafe { ApiGuard::try_acquire() },
-                            || session.poll_power_mw(lease, cfg),
-                        )
+                let telemetry_power = {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    let live = gp104_live_pmu.as_mut();
+                    #[cfg(nv_rs_edu_guest)]
+                    let live: Option<&mut ()> = None;
+                    if let Some(pmu) = live {
+                        if let Some(cfg) = *legacy_ina3221 {
+                            poll_parked_pmu_power_with(
+                                // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` while parked.
+                                || unsafe { ApiGuard::try_acquire() },
+                                || {
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    {
+                                        pmu.poll_power_mw(lease, cfg)
+                                    }
+                                    #[cfg(nv_rs_edu_guest)]
+                                    {
+                                        None
+                                    }
+                                },
+                            )
+                        } else {
+                            Some(None)
+                        }
+                    } else if let Some(session) = pmu_i2c.as_mut() {
+                        if let Some(cfg) = *legacy_ina3221 {
+                            poll_parked_pmu_power_with(
+                                // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` while parked.
+                                || unsafe { ApiGuard::try_acquire() },
+                                || session.poll_power_mw(lease, cfg),
+                            )
+                        } else {
+                            Some(None)
+                        }
                     } else {
-                        Some(None)
+                        Some(poll_cpu_board_power(lease, chip, legacy_ina3221, false))
                     }
-                } else {
-                    Some(poll_cpu_board_power(lease, chip, legacy_ina3221, false))
                 };
                 if let Some(hw_power_mw) = telemetry_power {
                     // SAFETY: `pci` is valid for this runtime worker; telemetry update stores scalars.
@@ -2297,6 +2324,8 @@ unsafe fn run_legacy_runtime_body(
     pci: *mut core::ffi::c_void,
     profile: &nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     gp104_runtime_fw: &Option<Result<LoadedPack, crate::firmware_pack::Error>>,
+    #[cfg(not(nv_rs_edu_guest))]
+    gp104_live_pmu: &mut Option<crate::devinit_bringup::Gp104LivePmu>,
     probed_vram_bytes: Option<u64>,
     vram_bytes: u64,
     #[cfg(not(nv_rs_edu_guest))] gm107_elcg_mode: nv_rs_core::gpu::maxwell_elcg::ElcgMode,
@@ -2308,8 +2337,12 @@ unsafe fn run_legacy_runtime_body(
     // SAFETY: Caller holds `ApiGuard` (`nv_rs_rm_api_lock`) and owns the live `GpuLease` / `pci`.
     unsafe {
         let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
-        let (mut pmu_i2c, pmu_i2c_err) = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
-            (Some(_), Some(fw)) => {
+        #[cfg(not(nv_rs_edu_guest))]
+        let has_live_pmu = gp104_live_pmu.is_some();
+        #[cfg(nv_rs_edu_guest)]
+        let has_live_pmu = false;
+        let (mut pmu_i2c, pmu_i2c_err) = match (has_live_pmu, legacy_ina3221, gp104_runtime_fw.as_ref()) {
+            (false, Some(_), Some(fw)) => {
                 start_gp104_pmu_i2c_session(lease, pci, fw, probed_vram_bytes, vram_bytes)
             }
             _ => (None, None),
@@ -2336,7 +2369,24 @@ unsafe fn run_legacy_runtime_body(
                     None
                 }
                 Some(cfg) => {
-                    if let Some(session) = pmu_i2c.as_mut() {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    let live = gp104_live_pmu.as_mut();
+                    #[cfg(nv_rs_edu_guest)]
+                    let live: Option<&mut ()> = None;
+                    if let Some(pmu) = live {
+                        let hdr =
+                            (u32::from(cfg.port) << 24) | (u32::from(cfg.addr_7bit) << 16);
+                        #[cfg(not(nv_rs_edu_guest))]
+                        let mw = pmu.poll_power_mw(lease, cfg);
+                        #[cfg(nv_rs_edu_guest)]
+                        let mw: Option<u32> = None;
+                        nv_rs_bringup_note(
+                            pci,
+                            NOTE_LEGACY_INA3221,
+                            hdr | if mw.is_some() { 0 } else { 0x0500 },
+                        );
+                        mw
+                    } else if let Some(session) = pmu_i2c.as_mut() {
                         let hdr =
                             (u32::from(cfg.port) << 24) | (u32::from(cfg.addr_7bit) << 16);
                         let mw = session.poll_power_mw(lease, cfg);
@@ -2438,6 +2488,8 @@ unsafe fn run_legacy_runtime_body(
                     pci,
                     profile.id,
                     &mut pmu_i2c,
+                    #[cfg(not(nv_rs_edu_guest))]
+                    gp104_live_pmu,
                     &mut legacy_ina3221,
                     pascal_ecc_mask,
                     #[cfg(not(nv_rs_edu_guest))]
@@ -3971,6 +4023,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     // What ACR answered, or `None` when it did not run.
     let mut acr: Option<Result<u32, i32>> = None;
+    #[cfg(not(nv_rs_edu_guest))]
+    let mut gp104_live_pmu: Option<crate::devinit_bringup::Gp104LivePmu> = None;
     let mut fault_intr_on = false;
     let init_res: Result<_, i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
@@ -4027,7 +4081,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                         &pack,
                                         vram_bytes.unwrap_or(eligible_bytes),
                                     );
-                                    acr = Some(result.map(|()| 0));
+                                    acr = Some(match result {
+                                        Ok(pmu) => {
+                                            gp104_live_pmu = pmu;
+                                            Ok(0)
+                                        }
+                                        Err(e) => Err(e),
+                                    });
                                     gp10x_acr_ran = true;
                                 }
                                 #[cfg(nv_rs_edu_guest)]
@@ -4279,6 +4339,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 pci,
                 profile,
                 &gp104_runtime_fw,
+                #[cfg(not(nv_rs_edu_guest))]
+                &mut gp104_live_pmu,
                 probed_vram_bytes,
                 vram_bytes,
                 #[cfg(not(nv_rs_edu_guest))]
