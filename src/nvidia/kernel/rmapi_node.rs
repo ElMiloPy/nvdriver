@@ -10590,6 +10590,37 @@ fn the_shared_pwm_pair_is_a_fan_speed_on_every_chip_but_gv100() {
     }
 }
 
+/// Returns the VBIOS-discovered v5.0 PWM voltage table for `pci`, acquiring
+/// `nv_rs_rmapi_node_lock` (after the caller's `nv_rs_rm_api_lock`).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn legacy_volt_pwm_config(
+    pci: *mut core::ffi::c_void,
+) -> Option<nv_rs_core::rmapi::nvml_ctrl::VbiosVoltPwmV50> {
+    // SAFETY: A non-null PCI handle is live by contract. The caller holds the RM API lock
+    // and the node lock protects the facts read.
+    unsafe {
+        if pci.is_null() {
+            return None;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return None;
+        }
+        nv_rs_rmapi_node_lock();
+        let cfg = if RMAPI_NODE_PTR.is_null() {
+            None
+        } else {
+            (*RMAPI_NODE_PTR)
+                .gpus
+                .facts(gpu_id)
+                .and_then(|f| f.vbios_volt_pwm)
+        };
+        nv_rs_rmapi_node_unlock();
+        cfg
+    }
+}
+
 /// Returns the VBIOS-discovered INA3221 configuration for `pci`, acquiring
 /// `nv_rs_rmapi_node_lock` (after the caller's `nv_rs_rm_api_lock`) so concurrent
 /// GPU removal cannot race with reading `node.gpus`.

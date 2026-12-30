@@ -6143,3 +6143,13 @@ Existing entries keep their original numbers.
 - **Suspect it when:** Cursor motion triggers extra primary-plane flips or slightly higher Wayland CPU usage on Maxwell/Pascal EVO GPUs.
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_setup_kms_objects`, comment `stock divergence SD-4962`).
 - **Status:** open.
+
+### SD-4963: GP104 open-loop P0 core-clock boost and host thermal guard
+
+- **Stock:** 580.178.04 runs closed-loop Boost 3.0 frequency/voltage control inside the LS PMU falcon.
+- **nvdriver:** `gp104_p0_boost` snapshots `VID0_PWM_0/1` and `XBAR`/`SYS`/`GPC` NAFLL request words, optionally raises `VID0_PWM_1` up to `1.025 V` (when `VbiosVoltPwmV50` is available and writable), ramps the three NAFLL domains in open-loop `SW_OVERRIDE_NDIV` mode (`1771/1670/1670 MHz` raised, `1468/1417/1417 MHz` if PRIV-locked), steps down on die temperature (`78/84 °C`), and restores clocks before voltage on teardown. `NAFLL_NVD` (`0x136658`) is untouched because it reads `0xbadf_5040` on GP104M.
+- **Why:** Full GP104 LS PMU Boost 3.0 (`RM_PMU_UNIT_PERF`/`CLK`/`VOLT`) is not yet wired on GP104M; leaving GP104M at P8 boot clocks (`607 MHz`) caps FP32 compute at ~32% of stock.
+- **Stock's likely reason:** Closed-loop PMU regulation tracks silicon droop and power limits with sub-millisecond latency.
+- **Suspect it when:** GP104M core clocks hold fixed at `1468`/`1771 MHz` under load or step down in coarse thermal tiers (`78/84 °C`) instead of continuous Boost 3.0 curves.
+- **Code:** `src/nvidia/src/gpu/gp104_p0_boost.rs` (comment `stock divergence SD-4963`), `src/nvidia/kernel/adapter_start.rs`.
+- **Status:** open.

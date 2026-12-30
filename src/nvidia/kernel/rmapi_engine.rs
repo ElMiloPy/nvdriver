@@ -12766,6 +12766,7 @@ impl LiveEngine {
                             }
                         }
                         if out.status == NvStatus::OK {
+                            self.gr_golden_ready = true;
                             self.arm_pgraph_irq();
                         }
                     }

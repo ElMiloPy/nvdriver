@@ -2117,33 +2117,110 @@ fn apply_legacy_pcie_gen_for_chip(
     guard: &mut LockedGpuRegisters,
 ) {
     let explicit_gen = effective_force_pcie_gen(pci);
-    let target_gen = if explicit_gen == 0 && chip == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
-    {
-        3
-    } else {
-        explicit_gen
-    };
+    if chip == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
+        let target_gen = if explicit_gen == 0 { 3 } else { explicit_gen };
+        // SAFETY: `pci` is valid for the duration of the GPU lease.
+        let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
+        let res = nv_rs_core::gpu::pcie_bif::apply_legacy_bif_pcie_gen_override_with_upstream(
+            nv_rs_core::gpu::pcie_bif::LegacyBifChip::Gp102ToGp104,
+            target_gen,
+            upstream_raw,
+            // SAFETY: `pci` is valid for the duration of the GPU lease.
+            || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
+            // SAFETY: `pci` is valid for the duration of the GPU lease.
+            |g| unsafe { nv_rs_pci_upstream_set_target_gen(pci, g) },
+            guard,
+            // SAFETY: `nv_rs_os_busy_us` performs a bounded microsecond busy wait.
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        );
+        let code = match res {
+            Ok(Some((b, t, a))) => ((b as u32) << 8) | ((t as u32) << 4) | (a as u32),
+            Ok(None) => 0,
+            Err(e) => 0x8000_0000 | e.status.0,
+        };
+        // SAFETY: `pci` is valid for the duration of the GPU lease; note logs scalars only.
+        unsafe { nv_rs_bringup_note(pci, 0x4449_0076, code) };
+        return;
+    }
     let _ = apply_pcie_gen_target(
         pci,
         guard,
-        target_gen,
+        explicit_gen,
         nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
         // SAFETY: `nv_rs_os_busy_us` performs a bounded microsecond busy wait with no pointer args.
         |us| unsafe { nv_rs_os_busy_us(us) },
     );
-    if chip == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
-        for (code, reg) in [
-            (0x4449_0070u32, 0x0002_0340u32), // VID0_PWM_0
-            (0x4449_0071u32, 0x0002_0344u32), // VID0_PWM_1
-            (0x4449_0072u32, 0x0013_2a58u32), // NAFLL_GPC_REQ
-            (0x4449_0073u32, 0x0013_6458u32), // NAFLL_XBAR_REQ
-            (0x4449_0074u32, 0x0013_6e58u32), // NAFLL_SYS_REQ
-            (0x4449_0075u32, 0x0013_6658u32), // NAFLL_NVD_REQ
-        ] {
-            let val = nv_rs_core::gpu::registers::RegisterIo::read32(guard, reg).unwrap_or(0);
-            // SAFETY: `pci` is valid for the duration of the GPU lease; `nv_rs_bringup_note` logs scalars.
-            unsafe { nv_rs_bringup_note(pci, code, val) };
-        }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn apply_gp104_p0_boost_if_eligible(
+    pci: *mut core::ffi::c_void,
+    chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    lease: &GpuLease,
+) -> Option<(nv_rs_core::gpu::gp104_p0_boost::Gp104P0Baseline, u16, u16)> {
+    if chip != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
+        return None;
+    }
+    // SAFETY: called under `ApiGuard` with a live `pci` handle.
+    let vbios_pwm = unsafe { crate::rmapi_node::legacy_volt_pwm_config(pci) };
+    // SAFETY: called in sleepable worker context with a valid `GpuLease`.
+    let mut guard = unsafe { lease.lock_register_io() }.ok()?;
+    let (baseline, out) = nv_rs_core::gpu::gp104_p0_boost::apply_gp104_p0_boost(
+        &mut guard,
+        vbios_pwm,
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded microsecond busy wait.
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    )?;
+    // SAFETY: `pci` is valid for the duration of the GPU lease; note logs scalars only.
+    unsafe {
+        nv_rs_bringup_note(
+            pci,
+            0x4449_0077,
+            (u32::from(out.volt_raised) << 16) | u32::from(out.gpc_ndiv),
+        );
+    }
+    Some((baseline, out.gpc_ndiv, out.gpc_ndiv))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn step_gp104_p0_thermal_if_active(
+    lease: &GpuLease,
+    state: &mut Option<(nv_rs_core::gpu::gp104_p0_boost::Gp104P0Baseline, u16, u16)>,
+) {
+    let Some((_, cur_gpc, max_gpc)) = state.as_mut() else {
+        return;
+    };
+    // SAFETY: called in sleepable worker context with a valid `GpuLease`.
+    if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
+        *cur_gpc = nv_rs_core::gpu::gp104_p0_boost::step_gp104_thermal_guard(
+            &mut guard,
+            *cur_gpc,
+            *max_gpc,
+            // SAFETY: `nv_rs_os_busy_us` performs a bounded microsecond busy wait.
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        );
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_gp104_p0_if_active(
+    lease: &GpuLease,
+    state: Option<(nv_rs_core::gpu::gp104_p0_boost::Gp104P0Baseline, u16, u16)>,
+) {
+    let Some((baseline, _, _)) = state else {
+        return;
+    };
+    // SAFETY: called in sleepable worker context with a valid `GpuLease`.
+    if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
+        nv_rs_core::gpu::gp104_p0_boost::restore_gp104_p0_baseline(
+            &mut guard,
+            &baseline,
+            // SAFETY: `nv_rs_os_busy_us` performs a bounded microsecond busy wait.
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        );
     }
 }
 
@@ -4035,6 +4112,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 };
                 #[cfg(nv_rs_edu_guest)]
                 let gm107_gddr5_err: Option<i32> = None;
+                #[cfg(not(nv_rs_edu_guest))]
+                let mut gp104_p0_state = apply_gp104_p0_boost_if_eligible(pci, profile.id, lease);
                 if let Some(err) = gm107_elcg_err.or(gm107_cg_err).or(gm107_gddr5_err) {
                     park_err = Some(err);
                 } else {
@@ -4088,6 +4167,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
                                 }
                                 #[cfg(not(nv_rs_edu_guest))]
+                                step_gp104_p0_thermal_if_active(lease, &mut gp104_p0_state);
+                                #[cfg(not(nv_rs_edu_guest))]
                                 if gp102_events_started {
                                     crate::gp102_events::recheck_parked_stall(pci);
                                 }
@@ -4102,6 +4183,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         }
                     }
                 }
+                #[cfg(not(nv_rs_edu_guest))]
+                restore_gp104_p0_if_active(lease, gp104_p0_state);
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Some((snap, slot_idx)) = gm107_gddr5_saved {
                     if let Err(err) = restore_gm107_gddr5_timings(pci, lease, &snap, slot_idx) {
