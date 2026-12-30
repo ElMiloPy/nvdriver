@@ -2293,15 +2293,19 @@ fn run_legacy_park_loop(
 unsafe fn run_legacy_runtime_body(
     lease: &GpuLease,
     pci: *mut core::ffi::c_void,
-    profile: nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    profile: &nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     gp104_runtime_fw: &Option<Result<LoadedPack, crate::firmware_pack::Error>>,
     probed_vram_bytes: Option<u64>,
     vram_bytes: u64,
-    #[cfg(not(nv_rs_edu_guest))] gm107_elcg_mode: nv_rs_core::gpu::gm107_clock_gating::Gm107ElcgMode,
+    #[cfg(not(nv_rs_edu_guest))] gm107_elcg_mode: nv_rs_core::gpu::maxwell_elcg::ElcgMode,
     #[cfg(not(nv_rs_edu_guest))] gm107_cg_mode: nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode,
     #[cfg(not(nv_rs_edu_guest))] gm107_gddr5_profile: nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile,
     #[cfg(not(nv_rs_edu_guest))] pci_device: u16,
 ) -> (Option<i32>, Option<i32>, u16) {
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    unsafe extern "C" {
+        fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
+    }
     // SAFETY: Caller holds `ApiGuard` (`nv_rs_rm_api_lock`) and owns the live `GpuLease` / `pci`.
     unsafe {
         let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
