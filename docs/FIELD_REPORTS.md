@@ -102,6 +102,15 @@ difference. For that comparison, repeat both runs with the same model hash and w
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
 
+## GeForce GTX 1080 Mobile (GP104M, `10de:1be0`, 2× 8 GiB), Debian 13 — [full report](FIELD-REPORT-gtx-1080-mobile-gp104m.md)
+
+Development branch `gp104m-gtx1080-mobile` (rebased on `upstream/master` `44f3b87d`, tested at `99a74ef0`) on
+bare-metal Debian 13 (`7.3.4+deb13-amd64`) with `580.196.11` userspace. Standalone `nvidia_rs_modeset` +
+`nvidia_rs_drm` drives EVO (`0x987d`) GNOME Wayland at `3840×2160@60Hz` on `HDMI-A-1` (`SD-4962` software
+cursor), with CUDA, OpenGL ES 3.2, Vulkan, and H.264 NVDEC/NVENC working alongside the live desktop (0 Xids).
+Paired CUDA Driver API benchmarks vs. proprietary `580.196.11` show `98.2%` launch submit parity (`1.69` vs.
+`1.66 µs`), while throughput remains bounded by P8 boot clocks (`607/405 MHz`, PCIe Gen 1) under load.
+
 ## GeForce RTX 4070 Ti SUPER (AD102, `10de:2689`, 16 GiB), Fedora 43 — [full report](FIELD-REPORT-rtx-4070-ti-super-ad102-fedora.md)
 
 Trial install next to RPM Fusion's 580.178.04 on kernel 7.2.11, with the two Fedora-specific steps it needed.
