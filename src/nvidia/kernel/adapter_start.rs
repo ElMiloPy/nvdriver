@@ -2204,6 +2204,79 @@ fn step_gp104_p0_thermal_if_active(
     }
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_legacy_park_loop(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    pmu_i2c: &mut Option<crate::gp104_pmu_i2c::Session>,
+    legacy_ina3221: &mut Option<nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221>,
+    pascal_ecc_mask: u32,
+    #[cfg(not(nv_rs_edu_guest))] gp102_events_started: bool,
+    #[cfg(not(nv_rs_edu_guest))] energy_gpu_id: u32,
+    #[cfg(not(nv_rs_edu_guest))] energy: &mut nv_rs_core::gpu::thermal_power::EnergyAccumulator,
+    #[cfg(not(nv_rs_edu_guest))] gp104_p0_state: &mut Option<(
+        nv_rs_core::gpu::gp104_p0_boost::Gp104P0Baseline,
+        u16,
+        u16,
+    )>,
+) -> Option<i32> {
+    loop {
+        // SAFETY: `pci` is valid for the duration of this runtime worker; park_wait releases `rm_api` while parked.
+        match unsafe { nv_rs_runtime_park_wait(pci) } {
+            0 => return None,
+            1 => {
+                // SAFETY: `pci` is valid for the duration of this runtime worker.
+                unsafe { nv_rs_runtime_gr_reset_complete(pci, -95) };
+                crate::rmapi_engine::notify_gr_reset_complete(pci);
+            }
+            2 => {
+                let telemetry_power = if let Some(session) = pmu_i2c.as_mut() {
+                    if let Some(cfg) = *legacy_ina3221 {
+                        poll_parked_pmu_power_with(
+                            // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` while parked.
+                            || ApiGuard::try_acquire(),
+                            || session.poll_power_mw(lease, cfg),
+                        )
+                    } else {
+                        Some(None)
+                    }
+                } else {
+                    Some(poll_cpu_board_power(lease, chip, legacy_ina3221, false))
+                };
+                if let Some(hw_power_mw) = telemetry_power {
+                    crate::rmapi_node::update_live_telemetry(pci, 0, None, hw_power_mw, None, false);
+                    #[cfg(not(nv_rs_edu_guest))]
+                    {
+                        let now_ns = crate::clock::LinuxClock.monotonic_ns();
+                        crate::rmapi_node::add_live_energy_mj(
+                            energy_gpu_id,
+                            energy.record(now_ns, hw_power_mw),
+                        );
+                    }
+                }
+                if pascal_ecc_mask != 0 {
+                    poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                step_gp104_p0_thermal_if_active(lease, gp104_p0_state);
+                #[cfg(not(nv_rs_edu_guest))]
+                if gp102_events_started {
+                    crate::gp102_events::recheck_parked_stall(pci);
+                }
+            }
+            3 => {
+                // SAFETY: `pci` is valid for the duration of this runtime worker.
+                unsafe { nv_rs_runtime_hshub_complete(pci, -95) };
+            }
+            rc => {
+                return if rc < 0 { Some(rc) } else { None };
+            }
+        }
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn restore_gp104_p0_if_active(
@@ -4117,71 +4190,22 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 if let Some(err) = gm107_elcg_err.or(gm107_cg_err).or(gm107_gddr5_err) {
                     park_err = Some(err);
                 } else {
-                    loop {
-                        match nv_rs_runtime_park_wait(pci) {
-                            0 => break,
-                            1 => {
-                                nv_rs_runtime_gr_reset_complete(pci, -95);
-                                crate::rmapi_engine::notify_gr_reset_complete(pci);
-                            }
-                            2 => {
-                                let telemetry_power = if let Some(session) = pmu_i2c.as_mut() {
-                                    if let Some(cfg) = legacy_ina3221 {
-                                        // Serialize PRAMIN window (`0x1700`) access against
-                                        // `rmapi_engine.rs`, which moves `0x1700` under `rm_api`
-                                        // without `lock_register_io()`. Skip this tick when `rm_api`
-                                        // is busy instead of racing or clearing the last reading.
-                                        poll_parked_pmu_power_with(
-                                            // SAFETY: `nv_rs_runtime_park_wait` released `rm_api`
-                                            // while parked; `ApiGuard` releases it on drop.
-                                            || ApiGuard::try_acquire(),
-                                            || session.poll_power_mw(lease, cfg),
-                                        )
-                                    } else {
-                                        Some(None)
-                                    }
-                                } else {
-                                    Some(poll_cpu_board_power(
-                                        lease,
-                                        profile.id,
-                                        &mut legacy_ina3221,
-                                        false,
-                                    ))
-                                };
-                                if let Some(hw_power_mw) = telemetry_power {
-                                    crate::rmapi_node::update_live_telemetry(
-                                        pci, 0, None, hw_power_mw, None, false,
-                                    );
-                                    #[cfg(not(nv_rs_edu_guest))]
-                                    {
-                                        // Integrate board energy from worker power readings
-                                        // (stock divergence SD-3278).
-                                        let now_ns = crate::clock::LinuxClock.monotonic_ns();
-                                        crate::rmapi_node::add_live_energy_mj(
-                                            energy_gpu_id,
-                                            energy.record(now_ns, hw_power_mw),
-                                        );
-                                    }
-                                }
-                                if pascal_ecc_mask != 0 {
-                                    poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
-                                }
-                                #[cfg(not(nv_rs_edu_guest))]
-                                step_gp104_p0_thermal_if_active(lease, &mut gp104_p0_state);
-                                #[cfg(not(nv_rs_edu_guest))]
-                                if gp102_events_started {
-                                    crate::gp102_events::recheck_parked_stall(pci);
-                                }
-                            }
-                            3 => nv_rs_runtime_hshub_complete(pci, -95),
-                            rc => {
-                                if rc < 0 {
-                                    park_err = Some(rc);
-                                }
-                                break;
-                            }
-                        }
-                    }
+                    park_err = run_legacy_park_loop(
+                        lease,
+                        pci,
+                        profile.id,
+                        &mut pmu_i2c,
+                        &mut legacy_ina3221,
+                        pascal_ecc_mask,
+                        #[cfg(not(nv_rs_edu_guest))]
+                        gp102_events_started,
+                        #[cfg(not(nv_rs_edu_guest))]
+                        energy_gpu_id,
+                        #[cfg(not(nv_rs_edu_guest))]
+                        &mut energy,
+                        #[cfg(not(nv_rs_edu_guest))]
+                        &mut gp104_p0_state,
+                    );
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 restore_gp104_p0_if_active(lease, gp104_p0_state);
