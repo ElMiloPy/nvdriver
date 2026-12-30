@@ -2079,6 +2079,37 @@ pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
     global
 }
 
+/// Applies an explicit PCIe link-speed target (`req_gen`), clamping to both the GPU's
+/// `device_max` and the upstream root port / bridge `PCI_EXP_LNKCAP` max speed.
+/// Returns `Some((before, target, after))` if a link speed transition was attempted and succeeded.
+#[inline(never)]
+pub(crate) fn apply_pcie_gen_target<R: nv_rs_core::gpu::registers::RegisterIo>(
+    pci: *mut core::ffi::c_void,
+    io: &mut R,
+    req_gen: u32,
+    device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    delay_us: impl FnMut(u32),
+) -> Option<(
+    nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    nv_rs_core::gpu::pcie_bif::PcieSpeed,
+)> {
+    // SAFETY: `pci` is valid for the duration of the GPU lease; the upstream bridge queries read
+    // and write only PCIe config-space LinkCap/LinkCtl2.
+    let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
+    nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
+        req_gen,
+        device_max,
+        upstream_raw,
+        // SAFETY: `pci` is valid for the duration of the GPU lease.
+        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
+        // SAFETY: `pci` is valid for the duration of the GPU lease.
+        |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+        io,
+        delay_us,
+    )
+}
+
 /// Applies the opt-in `force_pcie_gen` / `force_pcie_gen_map` override (#168), clamping to both
 /// the GPU's `device_max` and the upstream root port / bridge `PCI_EXP_LNKCAP` max speed.
 /// Returns `Some((before, target, after))` if a link speed transition was attempted and succeeded.
@@ -2093,17 +2124,7 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
     nv_rs_core::gpu::pcie_bif::PcieSpeed,
     nv_rs_core::gpu::pcie_bif::PcieSpeed,
 )> {
-    let req_gen = effective_force_pcie_gen(pci);
-    let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
-    nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
-        req_gen,
-        device_max,
-        upstream_raw,
-        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
-        |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
-        io,
-        delay_us,
-    )
+    apply_pcie_gen_target(pci, io, effective_force_pcie_gen(pci), device_max, delay_us)
 }
 
 #[inline(never)]
@@ -3445,11 +3466,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             return Err(errno);
         }
     };
-    // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
-    let _ = apply_opt_in_pcie_gen_override(
+    // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168),
+    // and automatic Gen3 target on GP104 when no explicit module override is supplied.
+    let explicit_gen = effective_force_pcie_gen(pci);
+    let target_gen = if explicit_gen == 0 && profile.id == ChipId::Gp104 {
+        3
+    } else {
+        explicit_gen
+    };
+    let _ = apply_pcie_gen_target(
         pci,
         &mut guard,
+        target_gen,
         nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded microsecond busy wait with no pointer args.
         |us| unsafe { nv_rs_os_busy_us(us) },
     );
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).

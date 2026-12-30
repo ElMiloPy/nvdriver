@@ -35997,6 +35997,7 @@ mod tests {
             nonstall,
             gpu_id: 1,
             host_trigger_pending: false,
+            action: 0,
         };
         assert_eq!(active_nonstall_slot_mask(&ev(35, true), true), Some(1 << 11));
         assert_eq!(active_nonstall_slot_mask(&ev(38, true), true), Some(1 << 12));

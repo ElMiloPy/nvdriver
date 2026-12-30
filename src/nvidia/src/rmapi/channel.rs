@@ -4667,12 +4667,7 @@ impl<A: RmAlloc> Table<A> {
         // GM107 and the Pascal chips advertise these classes, but have no supported video constructor.
         if matches!(
             request.class,
-            CLASS_NVDEC_GM107
-                | CLASS_NVENC_GM107
-                | CLASS_NVDEC_GP100
-                | CLASS_NVENC_GP100
-                | CLASS_NVDEC_GP104
-                | CLASS_NVENC_GP104
+            CLASS_NVDEC_GM107 | CLASS_NVENC_GM107 | CLASS_NVDEC_GP100 | CLASS_NVENC_GP100
         ) {
             return status::NOT_SUPPORTED;
         }

@@ -3985,29 +3985,10 @@ fn run_gp104_vpr_scrubber(
         }
     }
 
-    // Load DMEM at offset 0 without `copy_from_slice` / `memcpy`.
+    // Load DMEM at offset 0 via the shared `falcon_dmem` helper (#5030).
     if data_bytes != 0 {
-        let _ = guard.write(flcn::NVDEC_BASE + flcn::DMEMC, 0x0100_0000);
-        let (words, rest) = data_src.as_chunks::<4>();
-        for word in words {
-            let _ = guard.write(
-                flcn::NVDEC_BASE + flcn::DMEMD,
-                nv_rs_core::le::idx::u32(word, 0),
-            );
-        }
-        if !rest.is_empty() {
-            let mut last = [0u8; 4];
-            nv_rs_core::le::idx::put_u32(
-                &mut last,
-                0,
-                guard.read(flcn::NVDEC_BASE + flcn::DMEMD).unwrap_or(0),
-            );
-            nv_rs_core::le::idx::copy(&mut last[..rest.len()], rest);
-            let _ = guard.write(
-                flcn::NVDEC_BASE + flcn::DMEMD,
-                nv_rs_core::le::idx::u32(&last, 0),
-            );
-        }
+        let port = nv_rs_core::gpu::falcon_dmem::Port::plain(flcn::NVDEC_BASE);
+        let _ = nv_rs_core::gpu::falcon_dmem::write(guard, port, 0, data_src);
     }
 
     let _ = guard.write(flcn::NVDEC_BASE + flcn::BOOTVEC, 0);

@@ -570,6 +570,11 @@ impl RetiredPages {
 /// (7,781,760 KiB, reported as 7,599 MiB) [O].
 pub const STOCK_GP104_7680M_RESERVED_BYTES: u64 = 0x050a_0000;
 
+/// Top-of-VRAM reservation stock 580.196.11 takes on a non-ECC 8 GiB GP104
+/// (`10de:1be0`, GTX 1080 Mobile): stock CUDA `total_mem` on the headless GPU is
+/// 8,107 MiB = 8 GiB - `0x0550_0000` (85 MiB) [O].
+pub const STOCK_GP104_8G_RESERVED_BYTES: u64 = 0x0550_0000;
+
 /// Top-of-VRAM reservation stock 580.196.11 takes on a 6 GiB GP106 P106-090: stock CUDA
 /// `total_mem` / RM `FB_GET_INFO_V2` `HEAP_SIZE` is 6,362,824,704 B = 6 GiB - 0x04bf_0000 [O].
 pub const STOCK_GP106_6G_RESERVED_BYTES: u64 = 0x04bf_0000;
@@ -616,6 +621,8 @@ pub const fn legacy_internal_reserve_bytes(chip: ChipId, vram_bytes: u64) -> u64
     let gm107 = matches!(chip, ChipId::Gm107);
     if matches!(chip, ChipId::Gp104) && vram_bytes == 7680 * MIB {
         STOCK_GP104_7680M_RESERVED_BYTES
+    } else if matches!(chip, ChipId::Gp104) && vram_bytes == 8 * GIB {
+        STOCK_GP104_8G_RESERVED_BYTES
     } else if vram_bytes == 6 * GIB {
         STOCK_GP106_6G_RESERVED_BYTES
     } else if gm107 && vram_bytes == 8 * GIB {
@@ -1679,13 +1686,12 @@ mod tests {
             // The guard gives way, not the internal window.
             assert_eq!(cursor, floor + LEGACY_INTERNAL_WINDOW_MIN_BYTES);
             assert!(cursor < bytes);
-            // Measured on GM107 only: every other chip of that size keeps the heuristic.
+            // Measured on GM107 (and 8 GiB non-ECC GP104) only: other chips keep the heuristic.
             for chip in [
                 ChipId::Gm108,
                 ChipId::Gm200,
                 ChipId::Gm204,
                 ChipId::Gm206,
-                ChipId::Gp104,
                 ChipId::Gp106,
                 ChipId::Gp107,
             ] {
@@ -1732,6 +1738,14 @@ mod tests {
         // leaving >28 MiB above the 4 MiB GP104 PMU/ACR carveout at the top of VRAM.
         assert_eq!(cursor, floor + LEGACY_INTERNAL_WINDOW_MIN_BYTES);
         assert_eq!(usable - cursor, 0x020a_0000);
+        // Non-ECC 8 GiB GP104 (GTX 1080 Mobile, 10de:1be0): stock 580.196.11 total_mem = 8,107 MiB.
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let (cursor_8g, floor_8g, video_last_8g) = legacy_vram_window(ChipId::Gp104, 8 * GIB);
+        assert_eq!(floor_8g, 8107 * MIB);
+        assert_eq!(video_last_8g + 1, floor_8g);
+        assert_eq!(cursor_8g, floor_8g + LEGACY_INTERNAL_WINDOW_MIN_BYTES);
+        assert_eq!(8 * GIB - cursor_8g, 37 * MIB);
         // Measured on GP104 7,680 MiB only: other chips keep the 512 MiB heuristic.
         for chip in [
             ChipId::Gm107,
@@ -1755,7 +1769,7 @@ mod tests {
             (4u64 << 30, 512 << 20),
             (usable - (1 << 20), 512 << 20),
             (usable + (1 << 20), 512 << 20),
-            (8u64 << 30, 512 << 20),
+            (8u64 << 30, STOCK_GP104_8G_RESERVED_BYTES),
         ] {
             assert_eq!(
                 legacy_internal_reserve_bytes(ChipId::Gp104, bytes),
