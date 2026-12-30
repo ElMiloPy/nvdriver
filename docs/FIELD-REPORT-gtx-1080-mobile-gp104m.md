@@ -56,15 +56,17 @@ Measured on the same bare-metal hardware with an identical self-contained CUDA D
 `[A]` Host submission latency (`1.64–1.69 µs`), visible VRAM (`8,107 MiB`), and PCIe Gen 3 H2D/D2H throughput (`6.47 / 6.58 GB/s` vs. `6.48 / 6.59 GB/s`) are now at parity with the proprietary `580.196.11` driver. Open-loop NAFLL P0 boost (`SD-4963`) lifts FP32 compute from `2.81` to `6.80–6.84 TFLOPS` (`1468 MHz` at boot voltage). The remaining gaps are GDDR5X MCLK (`405 MHz` vs. `5005 MHz`), Pascal Voltage 3.x PWM scale decoding (for >`1468 MHz` up to `1771 MHz`), and `power.draw` telemetry (firmware-locked WPR1).
 
 ### Rough edges & stock divergences
-- **Open-loop P0 core boost capped at boot voltage (`SD-4963`) `[O]`:** `gp104_p0_boost` safely steps `XBAR`/`SYS`/`GPC` NAFLL domains to `1417/1417/1468 MHz` with a `78/84 °C` host thermal guard. Because Pascal uses Voltage 3.x rather than Maxwell v5.0 (`0x50`), `facts.vbios_volt_pwm` is `None` and boot voltage is never blindly raised; boosting to `1771 MHz` (`~8.2 TFLOPS`) awaits Voltage 3.x PWM scale decoding.
+- **Open-loop P0 core boost capped at boot voltage (`SD-4963`) `[O]`:** `gp104_p0_boost` safely steps `XBAR`/`SYS`/`GPC` NAFLL domains to `1417/1417/1468 MHz` with a `78/84 °C` host thermal guard. `read_prom_vbios_volt_pwm_3x_logic` now decodes the Voltage 3.x `LOGIC` PWM scale (`base = 300 mV`, `scale = +1,000 mV`), exposing exact live rail readings in `hwmon` (`706 mV` GPU 0, `693 mV` GPU 1 at boot duties `0x41`/`0x3f` of period `0xa0`). Writing `VID0_PWM_1` does not raise the rail above `1.00 V` on this board (PRIV-locked), so the driver safely stays at the boot-voltage `1468 MHz` target (`6.80–6.84 TFLOPS`).
 - **GDDR5X MCLK stays at `405 MHz` `[O]`:** Upstream `gp104_mclk.rs` / `gp104_mclk_latch.rs` cover Tesla P4 GDDR5 (`3003 MHz`) offline and are not yet wired for GP104M GDDR5X (`5005 MHz`) with EVO vblank synchronization on `HDMI-A-1`.
 - **`power.draw` telemetry `[O]`:** Reports `[N/A]` on both GPUs (`220.00 W` power limit is reported). Fixing nested PCIR container auditing in `rom_prom.rs` (`PCIR.blocks = 0x0148 > NPDE.next_blocks = 0x0079`) resolved `gp104_pmu_i2c` stage `0x12`, advancing both GPUs to stage `0x14` (`ExistingWpr::ForeignLocked`, `-EBUSY`), where the driver safely declines to tear down a pre-existing firmware-locked WPR1 region.
 - **EVO hardware cursor plane (`SD-4962`) `[O]/[A]`:** `nvidia_rs_drm` omits the cursor plane on EVO (`0x987d`) until Core cursor methods are implemented, so Wayland compositors cleanly composite the cursor onto the primary plane instead of displaying an invisible cursor.
 - **Internal eDP panel `[O]`:** Hardware-faulty prior to testing (external TCON fault); display testing covers `HDMI-A-1` only.
 
 ### Verification & hygiene
+- `vbios_volt_devices` unit tests: 2/2 PASS (including positive & negative `read_prom_vbios_volt_pwm_3x_logic`).
 - `rom_prom` unit tests: 10/10 PASS (including nested PCIR container positive & overflow-rejection tests).
-- `gp104_p0_boost` unit tests: 3/3 PASS.
+- `gp104_p0_boost` unit tests: 4/4 PASS.
 - `mmu::vram` unit tests: 25/25 PASS.
+- `check_rust_hygiene.py --diff-base upstream/master`: PASS (`HYGIENE_OK`).
 - `make modules` + `tools/check_kernel_module.py` (Debian 13 `7.3.4+deb13-amd64`): PASS (`largest_stack: 1016`, `ibt_gate_enforced: true`, 0 `memcpy`/`memset`/`memmove`, 0 GOT relocations, 0 SIMD/unwind).
 - Modeset offline tests (`test_modeset_{core_notifier_bind,display_session,offscreen_export,vblank_sem}.py`): 6/6 OK after scoping tiled `NO_SCANOUT` VRAM allocation to EVO (`0x927c`).

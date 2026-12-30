@@ -111,8 +111,8 @@ cursor), with CUDA, OpenGL ES 3.2, Vulkan, and H.264 NVDEC/NVENC working alongsi
 Paired CUDA Driver API benchmarks vs. proprietary `580.196.11` show `100%` VRAM match (`8,107 MiB`),
 `99.8%` PCIe Gen 3 H2D/D2H parity (`6.47 / 6.58` vs. `6.48 / 6.59 GB/s`), `~100%` launch submit/sync parity
 (`1.64–1.69 µs`), and `6.80–6.84 TFLOPS` FP32 FMA (`78.7%` of stock at safe boot-voltage `1468 MHz` P0,
-`SD-4963`). Remaining gaps: GDDR5X `405 -> 5005 MHz` MCLK, Voltage 3.x PWM scale for >`1468 MHz`, and
-`power.draw: [N/A]` (firmware-locked WPR1 `ExistingWpr::ForeignLocked`, stage `0x14`).
+`SD-4963`). Remaining gaps: GDDR5X `405 -> 5005 MHz` MCLK, PRIV-locked `VID0_PWM_1` (`706 / 693 mV` decoded via
+Voltage 3.x), and `power.draw: [N/A]` (firmware-locked WPR1 `ExistingWpr::ForeignLocked`, stage `0x14`).
 
 ## GeForce RTX 4070 Ti SUPER (AD102, `10de:2689`, 16 GiB), Fedora 43 — [full report](FIELD-REPORT-rtx-4070-ti-super-ad102-fedora.md)
 
