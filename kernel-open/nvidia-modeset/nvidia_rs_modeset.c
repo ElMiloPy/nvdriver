@@ -620,6 +620,9 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define EVO_FE_INTR_DISPATCH           0x10088U
 #define EVO_FE_INTR_AWAKEN             0x1008cU
 #define EVO_FE_INTR_SV                 0x100acU
+#define EVO_FE_INTR_HEAD_BASE          0x100bcU
+#define EVO_FE_INTR_HEAD_STRIDE        0x0800U
+#define EVO_FE_INTR_HEAD_VBLANK_BIT    0x00000001U
 #define EVO_FE_SUPERVISOR_MAIN         0x101d0U
 #define EVO_FE_DISPATCH_AWAKEN_BIT     (1U << 8)
 #define EVO_FE_DISPATCH_SV_BIT         (1U << 20)
@@ -11020,9 +11023,32 @@ core_modeset_done:
 						evo_hbase + EVO_HEAD_SET_PARAMS, evo_params);
 				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 						EVO_CORE_UPDATE, 0x0U);
+				if (!commit->tearing && dev->disp_fe && hs->hw_active) {
+					writel(EVO_FE_INTR_HEAD_VBLANK_BIT,
+					       dev->disp_fe + EVO_FE_INTR_HEAD_BASE +
+					       head * EVO_FE_INTR_HEAD_STRIDE);
+				}
 				nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
 				(void)evo_service_sv_and_wait_idle(dev, dev->disp_bar0,
 								   dev->core_put);
+				if (!commit->tearing && dev->disp_fe && hs->hw_active) {
+					void __iomem *vbl_reg = dev->disp_fe +
+								EVO_FE_INTR_HEAD_BASE +
+								head * EVO_FE_INTR_HEAD_STRIDE;
+					int vtries;
+
+					for (vtries = 0; vtries < 60; vtries++) {
+						u32 vstat = readl(vbl_reg);
+
+						if (vstat != ~0U &&
+						    (vstat & EVO_FE_INTR_HEAD_VBLANK_BIT)) {
+							writel(EVO_FE_INTR_HEAD_VBLANK_BIT,
+							       vbl_reg);
+							break;
+						}
+						usleep_range(300, 600);
+					}
+				}
 				hs->hw_win_off = false;
 				hs->hw_win_off_unconfirmed = false;
 			}

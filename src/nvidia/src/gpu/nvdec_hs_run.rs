@@ -62,6 +62,8 @@ pub const NVDEC_ENGINE: u32 = 0x8f99_e100;
 pub const NVDEC_TABLE: u32 = 0x8_4000;
 /// Bundle returned by the NVDEC function at +260 (_nv018230rm).
 pub const BUNDLE_260: u32 = 0x114_6eb0;
+/// Bundle returned by the NVDEC function at +260 (_nv018229rm) on GP102/GP104 (HAL 0x1e/0x1f).
+pub const BUNDLE_260_GP104: u32 = 0x114_6f18;
 /// Bundle returned by the NVDEC function at +270 (_nv018224rm), used when
 /// `MemorySystem::byte_8cc5` is set.
 pub const BUNDLE_270: u32 = 0x114_6be8;

@@ -6674,25 +6674,33 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 						     BIT(DRM_MODE_BLEND_PREMULTI));
 #endif
 
-		ret = drm_universal_plane_init(dev, &nv_dev->cursor_planes[i],
-					       crtc_mask, &nv_rs_plane_funcs,
-					       nv_rs_cursor_formats,
-					       ARRAY_SIZE(nv_rs_cursor_formats),
-					       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
-		if (ret)
-			goto err_cleanup;
-		drm_plane_helper_add(&nv_dev->cursor_planes[i],
-				     &nv_rs_cursor_plane_helper_funcs);
+		/* EVO (0x987d) does not program Core cursor methods yet; omit the hardware
+		 * cursor plane so Wayland compositors cleanly composite the cursor onto the
+		 * primary plane instead of rendering an invisible cursor. */
+		bool expose_cursor = nv_dev->caps.is_gsp_rm ||
+				     nv_dev->caps.core_channel_class != 0x987dU;
+
+		if (expose_cursor) {
+			ret = drm_universal_plane_init(dev, &nv_dev->cursor_planes[i],
+						       crtc_mask, &nv_rs_plane_funcs,
+						       nv_rs_cursor_formats,
+						       ARRAY_SIZE(nv_rs_cursor_formats),
+						       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
+			if (ret)
+				goto err_cleanup;
+			drm_plane_helper_add(&nv_dev->cursor_planes[i],
+					     &nv_rs_cursor_plane_helper_funcs);
 #ifdef DRM_MODE_BLEND_PREMULTI
-		drm_plane_create_blend_mode_property(&nv_dev->cursor_planes[i],
-						     BIT(DRM_MODE_BLEND_PREMULTI));
+			drm_plane_create_blend_mode_property(&nv_dev->cursor_planes[i],
+							     BIT(DRM_MODE_BLEND_PREMULTI));
 #endif
+		}
 
 		nv_dev->crtcs[i].head = i;
 		mutex_init(&nv_dev->crtcs[i].cursor_lock);
 		ret = drm_crtc_init_with_planes(dev, &nv_dev->crtcs[i].base,
 						&nv_dev->primary_planes[i],
-						&nv_dev->cursor_planes[i],
+						expose_cursor ? &nv_dev->cursor_planes[i] : NULL,
 						&nv_rs_crtc_funcs, NULL);
 		if (ret)
 			goto err_cleanup;

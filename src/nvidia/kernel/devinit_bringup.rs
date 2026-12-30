@@ -855,6 +855,7 @@ fn start_gp104_fecs_gpccs(guard: &mut LockedGpuRegisters, pci: *mut c_void) {
     let fecs_bootvec = guard.read(0x40_9104).unwrap_or(0);
     let gpccs_sctl = guard.read(0x41_a240).unwrap_or(0);
     let ctxsw_rst = guard.read(0x40_9614).unwrap_or(0);
+    // SAFETY: `nv_rs_bringup_note` takes only the valid device pointer and scalar integers.
     unsafe {
         nv_rs_bringup_note(pci, 0x4449_0022, wpr_start);
         nv_rs_bringup_note(pci, 0x4449_0023, wpr_end);
@@ -3730,6 +3731,225 @@ pub(crate) fn gp104_discover_fecs_ctx_size(guard: &mut LockedGpuRegisters) -> u6
     }
 }
 
+/// Run the GP104 NVDEC HS VPR scrubber (`_nv018229rm` bundle `0x1146f18`) when VPR is
+/// enabled (`VPR_INFO[2]` bit 4 = `IN_USE`), matching stock `_nv045404rm` / `_nv045174rm` /
+/// `_nv046026rm` / `_nv044383rm`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn run_gp104_vpr_scrubber(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    ws: &mut Workspace,
+    pci: *mut c_void,
+) {
+    use nv_rs_core::gpu::{falcon_imem, firmware_signature, firmware_unpack::Role};
+
+    struct NvdecIo<'a> {
+        guard: &'a mut LockedGpuRegisters,
+    }
+    impl RegisterIo for NvdecIo<'_> {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.guard
+                .read(flcn::NVDEC_BASE.wrapping_add(offset))
+                .map_err(|_| NvStatus(0x0f))
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.guard
+                .write(flcn::NVDEC_BASE.wrapping_add(offset), value)
+                .map_err(|_| NvStatus(0x0f))
+        }
+    }
+
+    let vpr_ctrl = guard
+        .write(flcn::VPR_INDEX, 2)
+        .and_then(|()| guard.read(flcn::VPR_INDEX))
+        .unwrap_or(0);
+    if (vpr_ctrl & 0x10) == 0 {
+        return;
+    }
+    let Some(image_rec) = pack.tagged(flcn::BUNDLE_260_GP104, 0x23) else {
+        return;
+    };
+    let Ok(alloc_bytes) = image_rec.header.allocation_size(Role::Primary) else {
+        return;
+    };
+    let Some(total) = alloc_bytes.checked_add(flcn::SCRATCH_TAIL_BYTES) else {
+        return;
+    };
+    let Some(mut image_buf) = HeapBuf::alloc(total) else {
+        return;
+    };
+    let slot_3d8 = guard.read(flcn::REG_21644).unwrap_or(0) & 1 == 0;
+    let Ok(Ok(prepared)) = flcn::prepare(
+        pack,
+        flcn::BUNDLE_260_GP104,
+        slot_3d8,
+        ws,
+        image_buf.as_mut_slice(),
+    ) else {
+        return;
+    };
+    let debug_fuse = (guard.read(flcn::REG_10AC08).unwrap_or(0) >> 20) & 1 != 0;
+    let sig_len = prepared.signature_bytes as usize;
+    let Some(prod_sig) = prepared.production_signature.get(..sig_len) else {
+        return;
+    };
+    let Some(dbg_sig) = prepared.debug_signature.get(..sig_len) else {
+        return;
+    };
+    if firmware_signature::apply(
+        prepared.image,
+        prod_sig,
+        dbg_sig,
+        firmware_signature::Policy {
+            debug_fuse,
+            signature_version: 0,
+            maximum_version: prepared.versions[0],
+            signature_count: prepared.signature_count,
+            signature_bytes: prepared.signature_bytes,
+            patch_location: prepared.patch_location,
+            patch_index: prepared.patch_index,
+        },
+    )
+    .is_err()
+    {
+        return;
+    }
+
+    // Wait for NVDEC scrub completion (`DMACTL` bits 2:1 clear, up to 100 ms).
+    for _ in 0..10_000u32 {
+        match guard.read(flcn::NVDEC_BASE + flcn::DMACTL) {
+            Ok(v) if (v & 6) == 0 => break,
+            _ => {
+                // SAFETY: `nv_rs_os_busy_us` takes a scalar microsecond delay.
+                unsafe { nv_rs_os_busy_us(10) };
+            }
+        }
+    }
+
+    let _ = guard.write(flcn::NVDEC_BASE + flcn::IRQMCLR, 0xffff_ffff);
+    if let Ok(v) = guard.read(flcn::NVDEC_BASE2 + flcn::BASE2_24) {
+        let _ = guard.write(flcn::NVDEC_BASE2 + flcn::BASE2_24, v | 0x80);
+    }
+    let _ = guard.write(flcn::NVDEC_BASE + flcn::DMACTL, 0);
+
+    let [code, code_bytes, data, data_bytes, _, secure, secure_bytes, ..] = prepared.layout.0;
+    let max_imem_words = guard
+        .read(flcn::NVDEC_BASE + 0x108)
+        .map(|hwcfg| (hwcfg & 0x1ff) << 6)
+        .unwrap_or(0);
+    let Some(code_src) = prepared
+        .image
+        .get((code & !3) as usize..)
+        .filter(|s| s.len() >= (code_bytes & !3) as usize)
+    else {
+        return;
+    };
+    let Some(secure_src) = prepared
+        .image
+        .get((secure & !3) as usize..)
+        .filter(|s| s.len() >= (secure_bytes & !3) as usize)
+    else {
+        return;
+    };
+    let Some(data_src) = prepared
+        .image
+        .get((data & !3) as usize..)
+        .and_then(|s| s.get(..data_bytes as usize))
+    else {
+        return;
+    };
+    {
+        let mut io = NvdecIo { guard };
+        if falcon_imem::load(
+            &mut io,
+            code_src,
+            falcon_imem::Transfer {
+                destination: 0,
+                bytes: code_bytes,
+                secure: 0,
+                tag: code,
+                port: 0,
+            },
+            max_imem_words,
+        )
+        .is_err()
+        {
+            return;
+        }
+        if falcon_imem::load(
+            &mut io,
+            secure_src,
+            falcon_imem::Transfer {
+                destination: code_bytes.wrapping_add(0xff) & !0xff,
+                bytes: secure_bytes,
+                secure: 1,
+                tag: secure,
+                port: 0,
+            },
+            max_imem_words,
+        )
+        .is_err()
+        {
+            return;
+        }
+    }
+
+    // Load DMEM at offset 0 without `copy_from_slice` / `memcpy`.
+    if data_bytes != 0 {
+        let _ = guard.write(flcn::NVDEC_BASE + flcn::DMEMC, 0x0100_0000);
+        let (words, rest) = data_src.as_chunks::<4>();
+        for word in words {
+            let _ = guard.write(flcn::NVDEC_BASE + flcn::DMEMD, u32::from_le_bytes(*word));
+        }
+        if !rest.is_empty() {
+            let mut last = guard
+                .read(flcn::NVDEC_BASE + flcn::DMEMD)
+                .unwrap_or(0)
+                .to_le_bytes();
+            for (dst, src) in last.iter_mut().zip(rest) {
+                *dst = core::hint::black_box(*src);
+            }
+            let _ = guard.write(flcn::NVDEC_BASE + flcn::DMEMD, u32::from_le_bytes(last));
+        }
+    }
+
+    let _ = guard.write(flcn::NVDEC_BASE + flcn::BOOTVEC, 0);
+    let cpuctl = guard.read(flcn::NVDEC_BASE + flcn::CPUCTL).unwrap_or(0);
+    if (cpuctl & flcn::CPUCTL_ALIAS_EN) != 0 {
+        let _ = guard.write(flcn::NVDEC_BASE + flcn::CPUCTL_ALIAS, flcn::CPUCTL_STARTCPU);
+    } else {
+        let _ = guard.write(flcn::NVDEC_BASE + flcn::CPUCTL, flcn::CPUCTL_STARTCPU);
+    }
+
+    for _ in 0..(flcn::HALT_TIMEOUT_US / 100) {
+        if let Ok(v) = guard.read(flcn::NVDEC_BASE + flcn::CPUCTL) {
+            if (v & flcn::CPUCTL_HALTED) != 0 {
+                break;
+            }
+        }
+        // SAFETY: `nv_rs_os_busy_us` takes a scalar microsecond delay.
+        unsafe { nv_rs_os_busy_us(100) };
+    }
+
+    let vpr_ctrl_after = guard
+        .write(flcn::VPR_INDEX, 2)
+        .and_then(|()| guard.read(flcn::VPR_INDEX))
+        .unwrap_or(0);
+    let mailbox0 = guard.read(flcn::NVDEC_BASE + flcn::MAILBOX0).unwrap_or(0);
+    // SAFETY: `nv_rs_bringup_note` takes only the valid device pointer and scalar integers.
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4449_002a, vpr_ctrl_after);
+        nv_rs_bringup_note(pci, 0x4449_002b, mailbox0);
+    }
+
+    // Match `_nv044383rm` / `nvdec_hs_run::vpr_range_write(io, None, 0)`.
+    let _ = guard.write(flcn::VPR_RANGE, 2);
+    let _ = guard.write(flcn::VPR_RANGE, 3);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 pub(crate) fn gp10x_acr_load(
     guard: &mut LockedGpuRegisters,
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
@@ -3788,6 +4008,10 @@ pub(crate) fn gp10x_acr_load(
     let _ = guard.read(0x40_9614);
     let _ = guard.write(0x40_9614, 0x770);
     let _ = guard.read(0x40_9614);
+    // Run the GP104 NVDEC HS VPR scrubber (`_nv018229rm` bundle `0x1146f18`, matching
+    // `_nv045404rm` / `_nv045174rm` / `_nv046026rm` / `_nv044383rm`) if VBIOS/UEFI left
+    // VPR enabled (bit 4 of `VPR_INFO[2]`), before staging WPR1.
+    run_gp104_vpr_scrubber(guard, pack, ws, pci);
     let wpr = stage_gp104_wpr_shadow(guard, pack, ws, vram_bytes);
     if let Some((region, nvdec_wpr_addr)) = wpr {
         if nv_rs_core::gpu::gp106_acr::records_present(pack)

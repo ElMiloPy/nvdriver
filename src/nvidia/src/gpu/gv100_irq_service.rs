@@ -2217,7 +2217,7 @@ impl StormGuardedServicer {
                                 exception: va_hi,
                                 gpc_detail: va_lo,
                                 warp_esr: info,
-                                current_ctx: inst,
+                                current_ctx: (inst & 0x0fff_ffff) | 0x8000_0000,
                                 ..PgraphExceptionSummary::default()
                             };
                             if outcome.fatal_xid == 0 {
@@ -6771,7 +6771,15 @@ mod tests {
         assert_eq!(outcome.fatal_inst_ptr, 0x0001_2345u64 << 12);
         assert_eq!(sink.len, 1);
         assert_eq!(sink.xids[0], XID_FIFO_MMU_FAULT);
-        assert_eq!(sink.ctxs[0], 0x0001_2345);
+        assert_eq!(sink.ctxs[0], 0x8001_2345);
+        assert_eq!(
+            PgraphExceptionSummary {
+                current_ctx: sink.ctxs[0],
+                ..PgraphExceptionSummary::default()
+            }
+            .faulting_inst_ptr(),
+            Some(0x0001_2345u64 << 12)
+        );
         assert_eq!(gpu.wrote_259c, 1 << 3);
         assert_eq!(gpu.inner.get(PFIFO_INTR_MMU_FAULT_ID), 0);
         assert!(!gpu.wrote_mmu_fault_to_pfifo_intr0);
