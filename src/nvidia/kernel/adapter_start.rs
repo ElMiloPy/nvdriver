@@ -2350,6 +2350,63 @@ fn run_legacy_park_loop(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn finish_legacy_runtime_stop(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    gm107_netlist_booted: bool,
+    park_err: Option<i32>,
+    stop_err: Option<i32>,
+) -> Result<(), i32> {
+    let mut restore_err: Option<i32> = None;
+    if chip.is_pascal() {
+        // SAFETY: `lease` keeps `pci` live and caller holds `_api`.
+        match unsafe { lease.lock_register_io() } {
+            Ok(mut g) => {
+                if let Some(base) = lease.gp100_hbm_baseline() {
+                    if restore_gp100_hbm_baseline(pci, &mut g, base) {
+                        lease.clear_gp100_hbm_baseline();
+                    } else {
+                        restore_err = Some(-5);
+                    }
+                }
+                if let Some(snap) = load_retained_gddr5x_baseline(pci) {
+                    if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap).is_ok() {
+                        clear_retained_gddr5x_baseline(pci);
+                    } else if restore_err.is_none() {
+                        restore_err = Some(-5);
+                    }
+                }
+                mask_pascal_fault_intr(&mut g);
+            }
+            Err(err) => {
+                if lease.gp100_hbm_baseline().is_some() {
+                    // SAFETY: `pci` is live; note logs scalar only.
+                    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32) };
+                    restore_err = Some(err);
+                }
+                if load_retained_gddr5x_baseline(pci).is_some() && restore_err.is_none() {
+                    restore_err = Some(err);
+                }
+            }
+        }
+    }
+    if chip == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+        crate::gp100_events::stop(pci);
+    }
+    // SAFETY: caller holds `_api` and `pci` is live.
+    let retired = unsafe { crate::rmapi_node::deactivate_runtime(pci) };
+    if let Err(err) =
+        // SAFETY: caller holds `_api` and `lease`/`pci` are live.
+        unsafe { unload_gm107_netlist_fecs(lease, pci, gm107_netlist_booted, retired.is_ok()) }
+    {
+        restore_err = restore_err.or(Some(err));
+    }
+    stop_err.or(restore_err).or(park_err).map_or(retired, Err)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 struct LegacyRuntimeCtx<'a> {
     profile: &'a nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     gp104_runtime_fw: &'a Option<Result<LoadedPack, crate::firmware_pack::Error>>,
@@ -4393,52 +4450,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             if pascal_ecc_mask != 0 {
                 crate::rmapi_node::clear_live_ecc(pci);
             }
-            let mut restore_err: Option<i32> = None;
-            if profile.id.is_pascal() {
-                match lease.lock_register_io() {
-                    Ok(mut g) => {
-                        if let Some(base) = lease.gp100_hbm_baseline() {
-                            if restore_gp100_hbm_baseline(pci, &mut g, base) {
-                                lease.clear_gp100_hbm_baseline();
-                            } else {
-                                restore_err = Some(-5);
-                            }
-                        }
-                        if let Some(snap) = load_retained_gddr5x_baseline(pci) {
-                            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap)
-                                .is_ok()
-                            {
-                                clear_retained_gddr5x_baseline(pci);
-                            } else if restore_err.is_none() {
-                                restore_err = Some(-5);
-                            }
-                        }
-                        mask_pascal_fault_intr(&mut g);
-                    }
-                    Err(err) => {
-                        if lease.gp100_hbm_baseline().is_some() {
-                            nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32);
-                            restore_err = Some(err);
-                        }
-                        if load_retained_gddr5x_baseline(pci).is_some() && restore_err.is_none() {
-                            restore_err = Some(err);
-                        }
-                    }
-                }
-            }
-            #[cfg(not(nv_rs_edu_guest))]
-            if profile.id == ChipId::Gp100 {
-                crate::gp100_events::stop(pci);
-            }
-            let retired = crate::rmapi_node::deactivate_runtime(pci);
-            // Only reset PGRAPH to unload the netlist Falcons after RMAPI confirms engines
-            // retired; otherwise leave active work undisturbed as master does.
-            if let Err(err) =
-                unload_gm107_netlist_fecs(lease, pci, gm107_netlist_booted, retired.is_ok())
-            {
-                restore_err = restore_err.or(Some(err));
-            }
-            return stop_err.or(restore_err).or(park_err).map_or(retired, Err);
+            return finish_legacy_runtime_stop(
+                lease,
+                pci,
+                profile.id,
+                gm107_netlist_booted,
+                park_err,
+                stop_err,
+            );
         }
     }
 
