@@ -2236,7 +2236,7 @@ fn run_legacy_park_loop(
                     if let Some(cfg) = *legacy_ina3221 {
                         poll_parked_pmu_power_with(
                             // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` while parked.
-                            || ApiGuard::try_acquire(),
+                            || unsafe { ApiGuard::try_acquire() },
                             || session.poll_power_mw(lease, cfg),
                         )
                     } else {
@@ -2246,7 +2246,17 @@ fn run_legacy_park_loop(
                     Some(poll_cpu_board_power(lease, chip, legacy_ina3221, false))
                 };
                 if let Some(hw_power_mw) = telemetry_power {
-                    crate::rmapi_node::update_live_telemetry(pci, 0, None, hw_power_mw, None, false);
+                    // SAFETY: `pci` is valid for this runtime worker; telemetry update stores scalars.
+                    unsafe {
+                        crate::rmapi_node::update_live_telemetry(
+                            pci,
+                            0,
+                            None,
+                            hw_power_mw,
+                            None,
+                            false,
+                        );
+                    }
                     #[cfg(not(nv_rs_edu_guest))]
                     {
                         let now_ns = crate::clock::LinuxClock.monotonic_ns();
