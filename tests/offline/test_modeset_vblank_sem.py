@@ -118,6 +118,9 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define kms_fail(rc, ...) (rc)
+struct nv_rs_kms_device;
+static bool kms_is_evo(const struct nv_rs_kms_device *d) { (void)d; return false; }
+static bool evo_service_sv_and_wait_idle(struct nv_rs_kms_device *d, void *c, u32 p) { (void)d; (void)c; (void)p; return false; }
 #define __user
 
 #define GFP_KERNEL 0

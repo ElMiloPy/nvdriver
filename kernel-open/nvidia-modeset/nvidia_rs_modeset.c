@@ -2339,6 +2339,23 @@ static inline void __iomem *kms_win_ctrl(const struct nv_rs_kms_device *dev, u32
 	       head * NV_UDISP_CHANNEL_STRIDE;
 }
 
+static bool kms_init_evo_core_channel(struct nv_rs_kms_device *dev, u32 h_client)
+{
+	u32 bind_st = nv_rs_modeset_gsp_bind_ctxdma(
+		dev->gpu_id, h_client, NV_KMS_H_CORE_CH, NV_KMS_H_SYNC_PB_CTX);
+	if (bind_st == 0) {
+		u32 *pb = (u32 *)dev->core_pb.cpu_va;
+
+		pb[0] = 0x00000000U; /* EVO NOP */
+		dev->core_put = 4U;
+		wmb();
+		writel(dev->core_put, dev->disp_bar0 + 0x000U);
+		return nvdisp_pb_wait_idle(dev->disp_bar0, dev->core_put);
+	}
+	pr_warn("nvidia_rs_modeset: EVO core notifier bind failed rc=0x%x\n", bind_st);
+	return false;
+}
+
 /* Service EVO SV1/SV2/SV3 supervisor and awaken interrupts while polling a DMA channel until GET == target_put. */
 static bool evo_service_sv_and_wait_idle(struct nv_rs_kms_device *dev,
 					 void __iomem *ch_ctrl,
@@ -2732,25 +2749,11 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 							&dev->core_put, 208U)) {
 					u32 b;
 					bool notifier_ok = true;
+					bool evo_init_ok = false;
 
 					if (kms_is_evo(dev)) {
-						u32 bind_st = nv_rs_modeset_gsp_bind_ctxdma(
-							dev->gpu_id, h_client,
-							NV_KMS_H_CORE_CH,
-							NV_KMS_H_SYNC_PB_CTX);
-						if (bind_st == 0) {
-							u32 *pb = (u32 *)dev->core_pb.cpu_va;
-
-							pb[0] = 0x00000000U; /* EVO NOP */
-							dev->core_put = 4U;
-							wmb();
-							writel(dev->core_put, dev->disp_bar0 + 0x000U);
-							core_init_ok = nvdisp_pb_wait_idle(
-								dev->disp_bar0, dev->core_put);
-						} else {
-							pr_warn("nvidia_rs_modeset: EVO core notifier bind failed rc=0x%x\n",
-								bind_st);
-						}
+						evo_init_ok = kms_init_evo_core_channel(dev, h_client);
+						notifier_ok = false;
 					} else if (!nvdisp_core_is_c9_plus(dev)) {
 						u32 bind_st = nv_rs_modeset_gsp_bind_ctxdma(
 							dev->gpu_id, h_client,
@@ -2770,7 +2773,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 					} else {
 						kms_push_notifier_addr_c9(dev, dev->notify_pb.dma_addr);
 					}
-					if (!kms_is_evo(dev) && notifier_ok) {
+					if (notifier_ok) {
 						for (b = 0; b < 8U; b++) {
 							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 									NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF + b * 0x80U,
@@ -2786,6 +2789,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 						core_init_ok = nvdisp_pb_wait_idle(dev->disp_bar0,
 										  dev->core_put);
 					}
+					core_init_ok |= evo_init_ok;
 				}
 				if (!core_init_ok) {
 					KMS_STEP_FAILED("core channel init", 0, 0);
@@ -5249,8 +5253,10 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	 * object in Node's RM handle table, falling back to `nv_rs_modeset_vram_alloc` or
 	 * page-backed sysmem.
 	 */
+	bool evo_tiled_no_scanout = (dev->caps.window_channel_class == 0x927cU) && block_linear;
+
 	if (dev->rm_disp_ready && dev->h_client != 0 && dev->caps.bar1_phys != 0 &&
-	    !(flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM)) {
+	    !(flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) && (!(flags & 1U) || evo_tiled_no_scanout)) {
 		int slot_id = ida_alloc_range(&dev->fb_slot_ida, 1, 0xffff, GFP_KERNEL);
 
 		if (slot_id >= 0) {
@@ -5429,7 +5435,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	}
 
 	if (dev->rm_open && dev->caps.bar1_phys != 0 &&
-	    !(flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM)) {
+	    !(flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) && (!(flags & 1U) || evo_tiled_no_scanout)) {
 		struct nv_rs_modeset_vram_alloc va;
 
 		memset(&va, 0, sizeof(va));

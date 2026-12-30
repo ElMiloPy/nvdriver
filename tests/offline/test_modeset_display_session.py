@@ -47,7 +47,7 @@ struct nv_rs_kms_device {
     u32 gpu_id, h_client, num_heads, boot_display_mask, core_put;
     struct {
         u32 core_channel_class, window_channel_class, cursor_channel_class;
-        u32 display_present, disp_class, sf_user_class, max_heads;
+        u32 display_present, disp_class, sf_user_class, max_heads, is_gsp_rm;
     } caps;
     u8 *disp_bar0;
     struct nv_rs_modeset_dma_buf notify_pb, core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
@@ -76,6 +76,9 @@ static u32 registers, ctxdmas, channels, pushes, kicks, last_mem;
 static u8 pages[32][4096];
 static u32 page_n;
 static u32 readl(const u8 *p) { u32 v; memcpy(&v, p, sizeof(v)); return v; }
+static bool kms_is_evo(const struct nv_rs_kms_device *d) { return d && !d->caps.is_gsp_rm && d->caps.core_channel_class == 0x987dU; }
+static u8 *kms_win_ctrl(const struct nv_rs_kms_device *d, u32 h) { return d->disp_bar0 + (kms_is_evo(d) ? 0x1000U : 0x10000U) + h * 0x1000U; }
+static bool kms_init_evo_core_channel(struct nv_rs_kms_device *d, u32 c) { (void)d; (void)c; return true; }
 static u32 kms_find_device_instance(u32 g) { (void)g; return 0; }
 static void kms_restore_disp_instmem(struct nv_rs_kms_device *d) { (void)d; }
 static u32 kms_rm_alloc_root(u32 *c) { *c = 0xc1d00000U; return 0; }
