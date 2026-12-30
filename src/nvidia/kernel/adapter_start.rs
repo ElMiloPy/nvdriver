@@ -2288,6 +2288,212 @@ fn run_legacy_park_loop(
     }
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_legacy_runtime_body(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    profile: nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    gp104_runtime_fw: &Option<Result<LoadedPack, crate::firmware_pack::Error>>,
+    probed_vram_bytes: Option<u64>,
+    vram_bytes: u64,
+    #[cfg(not(nv_rs_edu_guest))] gm107_elcg_mode: nv_rs_core::gpu::gm107_clock_gating::Gm107ElcgMode,
+    #[cfg(not(nv_rs_edu_guest))] gm107_cg_mode: nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode,
+    #[cfg(not(nv_rs_edu_guest))] gm107_gddr5_profile: nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile,
+    #[cfg(not(nv_rs_edu_guest))] pci_device: u16,
+) -> (Option<i32>, Option<i32>, u16) {
+    // SAFETY: Caller holds `ApiGuard` (`nv_rs_rm_api_lock`) and owns the live `GpuLease` / `pci`.
+    unsafe {
+        let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
+        let (mut pmu_i2c, pmu_i2c_err) = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
+            (Some(_), Some(fw)) => {
+                start_gp104_pmu_i2c_session(lease, pci, fw, probed_vram_bytes, vram_bytes)
+            }
+            _ => (None, None),
+        };
+        let mut park_err: Option<i32> = pmu_i2c_err;
+        let pascal_ecc_mask = if profile.id.is_pascal() {
+            crate::rmapi_node::gpu_ecc_partition_mask(pci)
+        } else {
+            0
+        };
+        #[cfg(not(nv_rs_edu_guest))]
+        let mut gp102_events_started = false;
+        if park_err.is_none() {
+            #[cfg(not(nv_rs_edu_guest))]
+            let energy_gpu_id = nv_rs_pci_gpu_id(pci);
+            #[cfg(not(nv_rs_edu_guest))]
+            let energy_start_ns = crate::clock::LinuxClock.monotonic_ns();
+            #[cfg(not(nv_rs_edu_guest))]
+            // Integrated energy resets to 0 on a new runtime worker (stock divergence SD-3278).
+            crate::rmapi_node::reset_live_energy_mj(energy_gpu_id);
+            let init_power_mw = match legacy_ina3221 {
+                None => {
+                    nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, 0xff00_0000);
+                    None
+                }
+                Some(cfg) => {
+                    if let Some(session) = pmu_i2c.as_mut() {
+                        let hdr =
+                            (u32::from(cfg.port) << 24) | (u32::from(cfg.addr_7bit) << 16);
+                        let mw = session.poll_power_mw(lease, cfg);
+                        nv_rs_bringup_note(
+                            pci,
+                            NOTE_LEGACY_INA3221,
+                            hdr | if mw.is_some() { 0 } else { 0x0500 },
+                        );
+                        mw
+                    } else {
+                        poll_cpu_board_power(lease, profile.id, &mut legacy_ina3221, true)
+                    }
+                }
+            };
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None, true);
+            #[cfg(not(nv_rs_edu_guest))]
+            let mut energy = nv_rs_core::gpu::thermal_power::EnergyAccumulator::new(
+                energy_start_ns,
+                init_power_mw,
+            );
+            if pascal_ecc_mask != 0 {
+                poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
+            }
+            nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+            if let Some(what) = profile.id.no_compute_log() {
+                nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 {
+                crate::gp102_events::start(pci, &mut |op| {
+                    // SAFETY: `_api` holds `nv_rs_rm_api_lock` and no other locks are held here.
+                    crate::rmapi_node::with_rmapi_node_lock_from_api(op);
+                });
+                gp102_events_started = true;
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            if profile.id == ChipId::Gp100 {
+                crate::gp100_events::start(pci);
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                let now_ns = crate::clock::LinuxClock.monotonic_ns();
+                crate::rmapi_node::add_live_energy_mj(
+                    energy_gpu_id,
+                    energy.record_startup_interval(now_ns),
+                );
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            let (gm107_elcg_saved, gm107_elcg_err) = if profile.id == ChipId::Gm107 {
+                match apply_gm107_elcg(pci, lease, pci_device, gm107_elcg_mode) {
+                    Ok(saved) => (saved, None),
+                    Err(err) => (None, Some(err)),
+                }
+            } else {
+                (None, None)
+            };
+            #[cfg(nv_rs_edu_guest)]
+            let gm107_elcg_err: Option<i32> = None;
+            #[cfg(not(nv_rs_edu_guest))]
+            let (gm107_cg_saved, gm107_cg_err) = if profile.id == ChipId::Gm107 {
+                let effective_cg_mode = if gm107_elcg_err.is_some() {
+                    nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode::Off
+                } else {
+                    gm107_cg_mode
+                };
+                match apply_gm107_cg(pci, lease, pci_device, effective_cg_mode) {
+                    Ok(saved) => (saved, None),
+                    Err(err) => (None, Some(err)),
+                }
+            } else {
+                (None, None)
+            };
+            #[cfg(nv_rs_edu_guest)]
+            let gm107_cg_err: Option<i32> = None;
+            #[cfg(not(nv_rs_edu_guest))]
+            let (gm107_gddr5_saved, gm107_gddr5_err) = if profile.id == ChipId::Gm107 {
+                let effective_gddr5_profile =
+                    if gm107_elcg_err.is_some() || gm107_cg_err.is_some() {
+                        nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::Stock
+                    } else {
+                        gm107_gddr5_profile
+                    };
+                match apply_gm107_gddr5_timings(pci, lease, pci_device, effective_gddr5_profile) {
+                    Ok(saved) => (saved, None),
+                    Err(err) => (None, Some(err)),
+                }
+            } else {
+                (None, None)
+            };
+            #[cfg(nv_rs_edu_guest)]
+            let gm107_gddr5_err: Option<i32> = None;
+            #[cfg(not(nv_rs_edu_guest))]
+            let mut gp104_p0_state = apply_gp104_p0_boost_if_eligible(pci, profile.id, lease);
+            if let Some(err) = gm107_elcg_err.or(gm107_cg_err).or(gm107_gddr5_err) {
+                park_err = Some(err);
+            } else {
+                park_err = run_legacy_park_loop(
+                    lease,
+                    pci,
+                    profile.id,
+                    &mut pmu_i2c,
+                    &mut legacy_ina3221,
+                    pascal_ecc_mask,
+                    #[cfg(not(nv_rs_edu_guest))]
+                    gp102_events_started,
+                    #[cfg(not(nv_rs_edu_guest))]
+                    energy_gpu_id,
+                    #[cfg(not(nv_rs_edu_guest))]
+                    &mut energy,
+                    #[cfg(not(nv_rs_edu_guest))]
+                    &mut gp104_p0_state,
+                );
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            restore_gp104_p0_if_active(lease, gp104_p0_state);
+            #[cfg(not(nv_rs_edu_guest))]
+            if let Some((snap, slot_idx)) = gm107_gddr5_saved {
+                if let Err(err) = restore_gm107_gddr5_timings(pci, lease, &snap, slot_idx) {
+                    park_err = park_err.or(Some(err));
+                }
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            if let Some((saved, saved_len, slot_idx)) = gm107_cg_saved {
+                if let Err(err) = restore_gm107_cg(pci, lease, saved, saved_len, slot_idx) {
+                    park_err = park_err.or(Some(err));
+                }
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            if let Some(slot_idx) = gm107_elcg_saved {
+                if let Err(err) = restore_gm107_elcg(pci, lease, slot_idx) {
+                    park_err = park_err.or(Some(err));
+                }
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        let events_stop_err = if gp102_events_started {
+            let abandoned = nv_rs_pci_is_removed(pci);
+            crate::gp102_events::stop(pci, abandoned, &mut |op| {
+                // SAFETY: `_api` holds `nv_rs_rm_api_lock` and no other locks are held here.
+                crate::rmapi_node::with_rmapi_node_lock_from_api(op);
+            })
+            .err()
+        } else {
+            None
+        };
+        let stop_err = if let Some(session) = pmu_i2c.take() {
+            let pack_ref = gp104_runtime_fw
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .and_then(|l| l.pack().ok());
+            session.stop(lease, pack_ref.as_ref()).err()
+        } else {
+            None
+        };
+        #[cfg(not(nv_rs_edu_guest))]
+        let stop_err = events_stop_err.or(stop_err);
+        (park_err, stop_err, pascal_ecc_mask)
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn restore_gp104_p0_if_active(
@@ -4068,199 +4274,22 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
             let _ = gp104_regions;
             drop(gp104_golden);
-            let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
-            let (mut pmu_i2c, pmu_i2c_err) = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
-                (Some(_), Some(fw)) => {
-                    start_gp104_pmu_i2c_session(lease, pci, fw, probed_vram_bytes, vram_bytes)
-                }
-                _ => (None, None),
-            };
-            let mut park_err: Option<i32> = pmu_i2c_err;
-            let pascal_ecc_mask = if profile.id.is_pascal() {
-                crate::rmapi_node::gpu_ecc_partition_mask(pci)
-            } else {
-                0
-            };
-            #[cfg(not(nv_rs_edu_guest))]
-            let mut gp102_events_started = false;
-            if park_err.is_none() {
+            let (park_err, stop_err, pascal_ecc_mask) = run_legacy_runtime_body(
+                lease,
+                pci,
+                profile,
+                &gp104_runtime_fw,
+                probed_vram_bytes,
+                vram_bytes,
                 #[cfg(not(nv_rs_edu_guest))]
-                let energy_gpu_id = nv_rs_pci_gpu_id(pci);
+                gm107_elcg_mode,
                 #[cfg(not(nv_rs_edu_guest))]
-                let energy_start_ns = crate::clock::LinuxClock.monotonic_ns();
+                gm107_cg_mode,
                 #[cfg(not(nv_rs_edu_guest))]
-                // Integrated energy resets to 0 on a new runtime worker (stock divergence SD-3278).
-                crate::rmapi_node::reset_live_energy_mj(energy_gpu_id);
-                let init_power_mw = match legacy_ina3221 {
-                    None => {
-                        nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, 0xff00_0000);
-                        None
-                    }
-                    Some(cfg) => {
-                        if let Some(session) = pmu_i2c.as_mut() {
-                            let hdr =
-                                (u32::from(cfg.port) << 24) | (u32::from(cfg.addr_7bit) << 16);
-                            let mw = session.poll_power_mw(lease, cfg);
-                            nv_rs_bringup_note(
-                                pci,
-                                NOTE_LEGACY_INA3221,
-                                hdr | if mw.is_some() { 0 } else { 0x0500 },
-                            );
-                            mw
-                        } else {
-                            poll_cpu_board_power(lease, profile.id, &mut legacy_ina3221, true)
-                        }
-                    }
-                };
-                crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None, true);
+                gm107_gddr5_profile,
                 #[cfg(not(nv_rs_edu_guest))]
-                let mut energy = nv_rs_core::gpu::thermal_power::EnergyAccumulator::new(
-                    energy_start_ns,
-                    init_power_mw,
-                );
-                if pascal_ecc_mask != 0 {
-                    poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
-                }
-                nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-                if let Some(what) = profile.id.no_compute_log() {
-                    nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 {
-                    crate::gp102_events::start(pci, &mut |op| {
-                        // SAFETY: `_api` holds `nv_rs_rm_api_lock` and no other locks are held here.
-                        crate::rmapi_node::with_rmapi_node_lock_from_api(op);
-                    });
-                    gp102_events_started = true;
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                if profile.id == ChipId::Gp100 {
-                    // GP100 runtime interrupts (`gp100_events`): take an MSI vector of the GPU's
-                    // own so non-stall engine interrupts become the RM events libcuda waits on.
-                    crate::gp100_events::start(pci);
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                {
-                    let now_ns = crate::clock::LinuxClock.monotonic_ns();
-                    crate::rmapi_node::add_live_energy_mj(
-                        energy_gpu_id,
-                        energy.record_startup_interval(now_ns),
-                    );
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                let (gm107_elcg_saved, gm107_elcg_err) = if profile.id == ChipId::Gm107 {
-                    match apply_gm107_elcg(pci, lease, pci_device, gm107_elcg_mode) {
-                        Ok(saved) => (saved, None),
-                        Err(err) => (None, Some(err)),
-                    }
-                } else {
-                    (None, None)
-                };
-                #[cfg(nv_rs_edu_guest)]
-                let gm107_elcg_err: Option<i32> = None;
-                #[cfg(not(nv_rs_edu_guest))]
-                let (gm107_cg_saved, gm107_cg_err) = if profile.id == ChipId::Gm107 {
-                    let effective_cg_mode = if gm107_elcg_err.is_some() {
-                        nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode::Off
-                    } else {
-                        gm107_cg_mode
-                    };
-                    match apply_gm107_cg(pci, lease, pci_device, effective_cg_mode) {
-                        Ok(saved) => (saved, None),
-                        Err(err) => (None, Some(err)),
-                    }
-                } else {
-                    (None, None)
-                };
-                #[cfg(nv_rs_edu_guest)]
-                let gm107_cg_err: Option<i32> = None;
-                #[cfg(not(nv_rs_edu_guest))]
-                let (gm107_gddr5_saved, gm107_gddr5_err) = if profile.id == ChipId::Gm107 {
-                    let effective_gddr5_profile =
-                        if gm107_elcg_err.is_some() || gm107_cg_err.is_some() {
-                            nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::Stock
-                        } else {
-                            gm107_gddr5_profile
-                        };
-                    match apply_gm107_gddr5_timings(
-                        pci,
-                        lease,
-                        pci_device,
-                        effective_gddr5_profile,
-                    ) {
-                        Ok(saved) => (saved, None),
-                        Err(err) => (None, Some(err)),
-                    }
-                } else {
-                    (None, None)
-                };
-                #[cfg(nv_rs_edu_guest)]
-                let gm107_gddr5_err: Option<i32> = None;
-                #[cfg(not(nv_rs_edu_guest))]
-                let mut gp104_p0_state = apply_gp104_p0_boost_if_eligible(pci, profile.id, lease);
-                if let Some(err) = gm107_elcg_err.or(gm107_cg_err).or(gm107_gddr5_err) {
-                    park_err = Some(err);
-                } else {
-                    park_err = run_legacy_park_loop(
-                        lease,
-                        pci,
-                        profile.id,
-                        &mut pmu_i2c,
-                        &mut legacy_ina3221,
-                        pascal_ecc_mask,
-                        #[cfg(not(nv_rs_edu_guest))]
-                        gp102_events_started,
-                        #[cfg(not(nv_rs_edu_guest))]
-                        energy_gpu_id,
-                        #[cfg(not(nv_rs_edu_guest))]
-                        &mut energy,
-                        #[cfg(not(nv_rs_edu_guest))]
-                        &mut gp104_p0_state,
-                    );
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                restore_gp104_p0_if_active(lease, gp104_p0_state);
-                #[cfg(not(nv_rs_edu_guest))]
-                if let Some((snap, slot_idx)) = gm107_gddr5_saved {
-                    if let Err(err) = restore_gm107_gddr5_timings(pci, lease, &snap, slot_idx) {
-                        park_err = park_err.or(Some(err));
-                    }
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                if let Some((saved, saved_len, slot_idx)) = gm107_cg_saved {
-                    if let Err(err) = restore_gm107_cg(pci, lease, saved, saved_len, slot_idx) {
-                        park_err = park_err.or(Some(err));
-                    }
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                if let Some(slot_idx) = gm107_elcg_saved {
-                    if let Err(err) = restore_gm107_elcg(pci, lease, slot_idx) {
-                        park_err = park_err.or(Some(err));
-                    }
-                }
-            }
-            #[cfg(not(nv_rs_edu_guest))]
-            let events_stop_err = if gp102_events_started {
-                let abandoned = nv_rs_pci_is_removed(pci);
-                crate::gp102_events::stop(pci, abandoned, &mut |op| {
-                    // SAFETY: `_api` holds `nv_rs_rm_api_lock` and no other locks are held here.
-                    crate::rmapi_node::with_rmapi_node_lock_from_api(op);
-                })
-                .err()
-            } else {
-                None
-            };
-            let stop_err = if let Some(session) = pmu_i2c.take() {
-                let pack_ref = gp104_runtime_fw
-                    .as_ref()
-                    .and_then(|r| r.as_ref().ok())
-                    .and_then(|l| l.pack().ok());
-                session.stop(lease, pack_ref.as_ref()).err()
-            } else {
-                None
-            };
-            #[cfg(not(nv_rs_edu_guest))]
-            let stop_err = events_stop_err.or(stop_err);
+                pci_device,
+            );
             // Invalidate live power and volatile ECC telemetry on legacy runtime retirement so a
             // stopped producer never leaves stale readings or baselines in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
