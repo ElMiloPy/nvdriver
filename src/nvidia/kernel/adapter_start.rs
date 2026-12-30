@@ -2349,22 +2349,35 @@ fn run_legacy_park_loop(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+struct LegacyRuntimeCtx<'a> {
+    profile: &'a nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    gp104_runtime_fw: &'a Option<Result<LoadedPack, crate::firmware_pack::Error>>,
+    gp104_live_pmu: &'a mut Option<crate::devinit_bringup::Gp104LivePmu>,
+    probed_vram_bytes: Option<u64>,
+    vram_bytes: u64,
+    gm107_elcg_mode: nv_rs_core::gpu::maxwell_elcg::ElcgMode,
+    gm107_cg_mode: nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode,
+    gm107_gddr5_profile: nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile,
+    pci_device: u16,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 unsafe fn run_legacy_runtime_body(
     lease: &GpuLease,
     pci: *mut core::ffi::c_void,
-    profile: &nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
-    gp104_runtime_fw: &Option<Result<LoadedPack, crate::firmware_pack::Error>>,
-    #[cfg(not(nv_rs_edu_guest))]
-    gp104_live_pmu: &mut Option<crate::devinit_bringup::Gp104LivePmu>,
-    probed_vram_bytes: Option<u64>,
-    vram_bytes: u64,
-    #[cfg(not(nv_rs_edu_guest))] gm107_elcg_mode: nv_rs_core::gpu::maxwell_elcg::ElcgMode,
-    #[cfg(not(nv_rs_edu_guest))] gm107_cg_mode: nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode,
-    #[cfg(not(nv_rs_edu_guest))] gm107_gddr5_profile: nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile,
-    #[cfg(not(nv_rs_edu_guest))] pci_device: u16,
+    ctx: &mut LegacyRuntimeCtx<'_>,
 ) -> (Option<i32>, Option<i32>, u16) {
+    let profile = ctx.profile;
+    let gp104_runtime_fw = ctx.gp104_runtime_fw;
+    let gp104_live_pmu = &mut *ctx.gp104_live_pmu;
+    let probed_vram_bytes = ctx.probed_vram_bytes;
+    let vram_bytes = ctx.vram_bytes;
+    let gm107_elcg_mode = ctx.gm107_elcg_mode;
+    let gm107_cg_mode = ctx.gm107_cg_mode;
+    let gm107_gddr5_profile = ctx.gm107_gddr5_profile;
+    let pci_device = ctx.pci_device;
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     // SAFETY: Caller holds `ApiGuard` (`nv_rs_rm_api_lock`) and owns the live `GpuLease` / `pci`.
     unsafe {
@@ -4359,24 +4372,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
             let _ = gp104_regions;
             drop(gp104_golden);
-            let (park_err, stop_err, pascal_ecc_mask) = run_legacy_runtime_body(
-                lease,
-                pci,
+            let mut runtime_ctx = LegacyRuntimeCtx {
                 profile,
-                &gp104_runtime_fw,
-                #[cfg(not(nv_rs_edu_guest))]
-                &mut gp104_live_pmu,
+                gp104_runtime_fw: &gp104_runtime_fw,
+                gp104_live_pmu: &mut gp104_live_pmu,
                 probed_vram_bytes,
                 vram_bytes,
-                #[cfg(not(nv_rs_edu_guest))]
                 gm107_elcg_mode,
-                #[cfg(not(nv_rs_edu_guest))]
                 gm107_cg_mode,
-                #[cfg(not(nv_rs_edu_guest))]
                 gm107_gddr5_profile,
-                #[cfg(not(nv_rs_edu_guest))]
                 pci_device,
-            );
+            };
+            let (park_err, stop_err, pascal_ecc_mask) =
+                run_legacy_runtime_body(lease, pci, &mut runtime_ctx);
             // Invalidate live power and volatile ECC telemetry on legacy runtime retirement so a
             // stopped producer never leaves stale readings or baselines in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
