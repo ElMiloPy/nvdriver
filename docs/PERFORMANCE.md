@@ -85,25 +85,27 @@ Measured on the same physical RTX 4060 (`10de:2882`, `8 GiB` GDDR6, 115 W limit)
 
 ## GeForce GTX 1080 Mobile (`GP104M`, Pascal) — Head-to-Head vs. Proprietary `580.196.11`
 
-Measured on the same bare-metal ASUS ROG GX800VHK (dual GTX 1080 Mobile `GP104M`, `10de:1be0`, 8 GiB GDDR5X each, Debian 13 `7.3.4+deb13-amd64`, userspace `580.196.11`) on development branch `gp104m-gtx1080-mobile` (`99a74ef0`, rebased on `upstream/master` `44f3b87d`; full notes in [FIELD-REPORT-gtx-1080-mobile-gp104m.md](FIELD-REPORT-gtx-1080-mobile-gp104m.md)):
+Measured on the same bare-metal ASUS ROG GX800VHK (dual GTX 1080 Mobile `GP104M`, `10de:1be0`, 8 GiB GDDR5X each, Debian 13 `7.3.4+deb13-amd64`, userspace `580.196.11`) on development branch `gp104m-gtx1080-mobile` (`fa83adbb`, rebased on `upstream/master` `665d159f`; full notes in [FIELD-REPORT-gtx-1080-mobile-gp104m.md](FIELD-REPORT-gtx-1080-mobile-gp104m.md)):
 
-| Benchmark | Proprietary `580.196.11` | `nvidia_rs` (`99a74ef0`, P8 boot clocks) | Note |
-|---|---:|---:|---|
-| **Idle Clocks (`gr / mem`)** — GPU 0 / GPU 1 | `202/405` · `215/405 MHz` (P8) | `607/405` · `607/405 MHz` (P8) | `nvidia_rs` stays in P8 under load |
-| **Cold CUDA Init** (GPU 0, median of 3) | `119.65 ms` | `199.16 ms` | `1.66×` |
-| **Visible CUDA VRAM** — GPU 0 / GPU 1 | `8,073 / 8,107 MiB` | `7,680 / 7,680 MiB` | `95.1% / 94.7%` |
-| **Kernel Launch Submit / Sync** — GPU 0 | `1.66 / 1.66 µs` | **`1.69 / 2.39 µs`** | **`98.2%` submit parity** |
-| **Kernel Launch Submit / Sync** — GPU 1 | `1.66 / 1.67 µs` | **`1.72 / 2.38 µs`** | **`96.5%` submit parity** |
-| **Pinned H2D / D2H** (256 MiB) — GPU 0 | `6.48 / 6.59 GB/s` | `1.65 / 1.67 GB/s` | P8 PCIe Gen 1 |
-| **VRAM D2D / Memset** (256 MiB) — GPU 0 | `117.98 / 245.08 GB/s` | `9.45 / 19.08 GB/s` | P8 `405 MHz` GDDR5X |
-| **FP32 FMA (`sm_61` PTX)** — GPU 0 / GPU 1 | `8.64 / 8.66 TFLOPS` | `2.81 / 2.80 TFLOPS` | P8 `607 MHz` core (`32.5%` of P0) |
+| Benchmark | Proprietary `580.196.11` | `nvidia_rs` (`99a74ef0`) | `nvidia_rs` (`fa83adbb`) | Note |
+|---|---:|---:|---:|---|
+| **Clocks (`gr / mem`)** — GPU 0 / GPU 1 | `202/405` · `215/405 MHz` (idle P8) | `607/405` · `607/405 MHz` (P8) | **`1468/405` · `1468/405 MHz` (P0)** | Safe boot-voltage NAFLL P0 (`SD-4963`) |
+| **PCIe Link Gen** — GPU 0 / GPU 1 | `Gen 3` (`x8`) | `Gen 1` (`x8`) | **`Gen 3` (`3/3`)** | Pascal XP Gen 3 retrain (`0x8c040`) |
+| **Cold CUDA Init** (GPU 0, median of 3) | `119.65 ms` | `199.16 ms` | **`134.75 ms`** | `1.13×` (`-32%` vs. baseline) |
+| **Visible CUDA VRAM** — GPU 0 / GPU 1 | `8,073 / 8,107 MiB` | `7,680 / 7,680 MiB` | **`8,107 / 8,107 MiB`** | `100%` headless match (`0x0550_0000`) |
+| **Kernel Launch Submit / Sync** — GPU 0 | `1.66 / 1.66 µs` | `1.69 / 2.39 µs` | **`1.64 / 1.64 µs`** (med `1.68 / 1.68 µs`) | **`~100%` parity** |
+| **Kernel Launch Submit / Sync** — GPU 1 | `1.66 / 1.67 µs` | `1.72 / 2.38 µs` | **`1.65 / 1.65 µs`** (med `1.66 / 1.67 µs`) | **`~100%` parity** |
+| **Pinned H2D / D2H** (256 MiB) — GPU 0 | `6.48 / 6.59 GB/s` | `1.65 / 1.67 GB/s` | **`6.47 / 6.58 GB/s`** | **`99.8%` parity** (`3.92×` vs. baseline) |
+| **Pinned H2D / D2H** (256 MiB) — GPU 1 | `6.42 / 6.59 GB/s` | `1.64 / 1.67 GB/s` | **`6.42 / 6.58 GB/s`** | **`99.9%` parity** (`3.91×` vs. baseline) |
+| **VRAM D2D / Memset** (256 MiB) — GPU 0 | `117.98 / 245.08 GB/s` | `9.45 / 19.08 GB/s` | `9.43 / 18.94 GB/s` | Remaining gap: `405 MHz` GDDR5X MCLK |
+| **FP32 FMA (`sm_61` PTX)** — GPU 0 / GPU 1 | `8.64 / 8.66 TFLOPS` | `2.81 / 2.80 TFLOPS` | **`6.80 / 6.80 TFLOPS`** | **`78.7%` of stock** (`2.42×` vs. baseline) |
 
 ## Cross-Architecture Verified Performance Highlights
 
 | GPU & Architecture | Measured Capability / Benchmark vs. Proprietary | Provenance |
 |---|---|---|
 | **Tesla P100** (`GP100`, 2× PCIe 16GB) | `p100_hbm_ndiv=62` (`837 MHz` HBM2): **+22% copy bandwidth** and **+7% 27B `llama.cpp` tok/s** vs. stock `580.178.04` (0/130 token diffs) | [#1](https://github.com/nvdriver/nvdriver/issues/1), [#141](https://github.com/nvdriver/nvdriver/issues/141) |
-| **GTX 1080 Mobile** (`GP104M`, 2× 8GB, branch `gp104m-gtx1080-mobile`) | **`98.2%` launch submit parity** (`1.69` vs. `1.66 µs` stock `580.196.11`), bare-metal EVO 4K60 Wayland + 3D + H.264; compute/BW bounded by P8 boot clocks (`607/405 MHz`, PCIe Gen 1) | [field report](FIELD-REPORT-gtx-1080-mobile-gp104m.md) |
+| **GTX 1080 Mobile** (`GP104M`, 2× 8GB, branch `gp104m-gtx1080-mobile`) | **`99.8%` PCIe Gen 3 H2D/D2H** (`6.47/6.58` vs. `6.48/6.59 GB/s`), **`8,107 MiB` VRAM match**, **`~100%` launch parity** (`1.64–1.69 µs`), **`6.80–6.84 TFLOPS`** FP32 (`1468 MHz` P0, `78.7%` of stock `580.196.11`); remaining gap: `405 MHz` GDDR5X MCLK | [field report](FIELD-REPORT-gtx-1080-mobile-gp104m.md) |
 | **GTX 1650** (`TU117`, 4GB, VFIO `master`) | `25/25` CUDA parity digests equal to stock `580.178.04`/`580.196.07`, H.264/HEVC NVENC/NVDEC functional passes, `3 GiB` CE-scrubbed `cuMemAlloc` in **`26 ms`** *(stock `26–28 ms`)*, 10/10 reloads | [field report](FIELD-REPORT-gtx1650-tu117-vfio.md) |
 | **RTX A4500** (`GA102GL`, 20GB, bare metal) | `llama.cpp` vs. stock `620.73.04`: Qwen3.8-27B **`1,064.87 / 32.73 tok/s`** (`+2.5% / +1.3%`), gemma-4-26B **`3,497.15 / 105.09 tok/s`** (`+1.2% / +0.8%`) | [field report](FIELD-REPORT-rtx-a4500-ga102gl.md) |
 | **RTX 3080 Ti** (`GA102`, bare metal) | Dual-4K@60Hz GNOME Wayland desktop (`DP-2` + `HDMI-1`), OpenGL `Xonotic` **`250 fps`**, Vulkan + sparse `Counter-Strike 2` *(Stage 1 modeset bridge)* | [#383](https://github.com/nvdriver/nvdriver/pull/383) |

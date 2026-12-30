@@ -39,6 +39,8 @@ unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
     fn nv_rs_legacy_fw_log(pci: *mut core::ffi::c_void, what: *const u8, err: i32);
     fn nv_rs_legacy_no_compute_log(
         pci: *mut core::ffi::c_void,
@@ -2303,9 +2305,6 @@ unsafe fn run_legacy_runtime_body(
     #[cfg(not(nv_rs_edu_guest))] pci_device: u16,
 ) -> (Option<i32>, Option<i32>, u16) {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
-    unsafe extern "C" {
-        fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
-    }
     // SAFETY: Caller holds `ApiGuard` (`nv_rs_rm_api_lock`) and owns the live `GpuLease` / `pci`.
     unsafe {
         let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
@@ -4160,9 +4159,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
         let vram_bytes = vram_bytes.ok_or(-5)?;
-        unsafe extern "C" {
-            fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
-        }
         // SAFETY: `lease` keeps `pci` live. ApiGuard holds the RM API lock for activation,
         // initial telemetry and retirement. Parked ticks use the non-blocking node lock.
         unsafe {

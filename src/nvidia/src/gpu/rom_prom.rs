@@ -523,7 +523,15 @@ struct AuditCapture {
 }
 
 impl AuditCapture {
-    fn record(&mut self, at: u32, word: u32, offset: u32, header: u32, code_type: u8, npde: &NpdeInfo) {
+    fn record(
+        &mut self,
+        at: u32,
+        word: u32,
+        offset: u32,
+        header: u32,
+        code_type: u8,
+        npde: &NpdeInfo,
+    ) {
         if at == offset {
             self.img_sig = word & 0xffff;
         } else if at == offset + 0x14 {
@@ -1087,9 +1095,7 @@ mod tests {
         rom[b1 + 0x58..b1 + 0x5c].copy_from_slice(b"ISBN");
         rom[b1 + 0x62..b1 + 0x64].copy_from_slice(b"BV");
 
-        let sum = rom[..0xfff]
-            .iter()
-            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        let sum = rom[..0xfff].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
         rom[0xfff] = 0u8.wrapping_sub(sum);
 
         struct BufIo {
@@ -1129,9 +1135,7 @@ mod tests {
         // checksummed_end), it must NOT be marked checksummed.
         rom[b1 + 0x50..b1 + 0x52].copy_from_slice(&6u16.to_le_bytes());
         rom[0xfff] = 0;
-        let sum2 = rom[..0xfff]
-            .iter()
-            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        let sum2 = rom[..0xfff].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
         rom[0xfff] = 0u8.wrapping_sub(sum2);
 
         let mut io2 = BufIo { rom };
