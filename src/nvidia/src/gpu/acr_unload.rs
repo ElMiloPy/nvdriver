@@ -743,9 +743,7 @@ fn build_pmu_vaspace(
     {
         return Err(Error::Layout);
     }
-    for byte in storage.iter_mut() {
-        *byte = core::hint::black_box(0);
-    }
+    crate::le::idx::zero(storage);
     let address = |index: usize| tables_bus + (index as u64) * 0x1000;
     crate::le::set::u64(storage, 0x208, PMU_VASPACE_LIMIT);
     let pdb = crate::mmu::ramin::encode_pdb(

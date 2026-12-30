@@ -6674,9 +6674,9 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 						     BIT(DRM_MODE_BLEND_PREMULTI));
 #endif
 
-		/* EVO (0x987d) does not program Core cursor methods yet; omit the hardware
-		 * cursor plane so Wayland compositors cleanly composite the cursor onto the
-		 * primary plane instead of rendering an invisible cursor. */
+		/* stock divergence SD-4962: EVO (0x987d) does not program Core cursor methods yet;
+		 * omit the hardware cursor plane so Wayland compositors cleanly composite the cursor
+		 * onto the primary plane instead of rendering an invisible cursor. */
 		bool expose_cursor = nv_dev->caps.is_gsp_rm ||
 				     nv_dev->caps.core_channel_class != 0x987dU;
 

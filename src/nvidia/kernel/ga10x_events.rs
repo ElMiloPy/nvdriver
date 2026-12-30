@@ -3365,6 +3365,7 @@ unsafe extern "C" fn chain_top(ctx: *mut c_void, vector: u32) -> u32 {
 }
 
 unsafe extern "C" fn chain_thread(ctx: *mut c_void, vector: u32) {
+    // SAFETY: `ctx` is the live `Gv100` owner registered with this IRQ chain callback.
     unsafe {
         let e = &*ctx.cast::<Gv100>();
         if e.inner_woke.swap(false, Ordering::AcqRel) {

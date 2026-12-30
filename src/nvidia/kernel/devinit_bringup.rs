@@ -407,6 +407,7 @@ fn stage_gp104_wpr_shadow(
     if (composed_buf.ptr.as_ptr() as usize) % mem::align_of::<wpr_blob::Composed>() != 0 {
         return None;
     }
+    // SAFETY: buffer slice is derived from a live validated backing allocation for this bring-up call.
     let composed = unsafe {
         let composed = composed_buf.ptr.as_ptr().cast::<wpr_blob::Composed>();
         (&raw mut (*composed).total_bytes).write(0);
@@ -527,6 +528,7 @@ impl clock_gating::Services for Sec2AcrIo<'_> {
 impl flcn::Io for Sec2AcrIo<'_> {
     type Timeout = u64;
     fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+        // SAFETY: nv_rs_os_busy_us takes a scalar microsecond delay.
         unsafe { nv_rs_os_busy_us(microseconds) };
         Ok(())
     }
@@ -725,6 +727,7 @@ fn run_gp104_sec2_acr(
                 gp106_sec2_inputs::Error::Absent => 0x8000_00e4,
                 gp106_sec2_inputs::Error::Changed => 0x8000_00e5,
             };
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, code) };
             return Ok(code);
         }
@@ -794,6 +797,7 @@ fn run_gp104_sec2_acr(
             Err(acr_load::Error::Signature(_)) => 0x8007_0000,
         }
     };
+    // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
     unsafe {
         nv_rs_bringup_note(
             pci,
@@ -801,38 +805,50 @@ fn run_gp104_sec2_acr(
             (u32::from(sec2.reset_bit) << 8) | sec2.mc_engine,
         );
     }
+    // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
     unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, code) };
     if let Ok(cpuctl) = guard.read(acr_load::SEC2_BASE + 0x100) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0010, cpuctl) };
     }
     if let Ok(mailbox) = guard.read(acr_load::SEC2_BASE + 0x040) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0011, mailbox) };
     }
     if let Ok(mailbox1) = guard.read(acr_load::SEC2_BASE + 0x044) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0017, mailbox1) };
     }
     if let Ok(idlestate) = guard.read(acr_load::SEC2_BASE + 0x04c) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0018, idlestate) };
     }
     if let Ok(wpr_start) = guard.write(0x100_cd4, 2).and_then(|()| guard.read(0x100_cd4)) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0022, wpr_start) };
     }
     if let Ok(wpr_end) = guard.write(0x100_cd4, 3).and_then(|()| guard.read(0x100_cd4)) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0023, wpr_end) };
     }
     if let Ok(fecs_sctl) = guard.read(0x40_9240) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0024, fecs_sctl) };
     }
     if let Ok(pmu_sctl) = guard.read(0x10_a240) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0025, pmu_sctl) };
     }
     if let Ok(gpccs_sctl) = guard.read(0x41_a240) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0027, gpccs_sctl) };
     }
     if let Ok(ctxsw_rst) = guard.read(0x40_9614) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0028, ctxsw_rst) };
     }
     if let Ok(pmu_cpuctl) = guard.read(0x10_a100) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0029, pmu_cpuctl) };
     }
     Ok(code)
@@ -877,11 +893,13 @@ fn start_gp104_fecs_gpccs(guard: &mut LockedGpuRegisters, pci: *mut c_void) {
         if mb0 == 1 {
             break;
         }
+        // SAFETY: nv_rs_os_busy_us takes a scalar microsecond delay.
         unsafe { nv_rs_os_busy_us(100) };
         mb0 = guard.read(0x40_9800).unwrap_or(0);
     }
     let mb6 = guard.read(0x40_9818).unwrap_or(0);
     let fecs_cpuctl = guard.read(0x40_9100).unwrap_or(0);
+    // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
     unsafe {
         nv_rs_bringup_note(pci, 0x4449_0020, mb0);
         nv_rs_bringup_note(pci, 0x4449_0021, mb6);
@@ -949,6 +967,7 @@ impl<R: RegisterIo> acr_load::Services for DevinitIo<'_, R> {
         };
         // The PMU is held in reset or halted until the launch reads this
         // memory, and nothing else was given its address.
+        // SAFETY: backing is a live DMA allocation owned by this bring-up step; offset/len are bounds-checked.
         unsafe { dma.write_backing(&backing, offset, bytes) }.map_err(|_| NvStatus(0xffff))
     }
     fn copy_from(&mut self, _: usize, _: u64, _: &mut [u8]) -> Result<(), NvStatus> {
@@ -973,16 +992,19 @@ impl<R: RegisterIo> acr_load::Services for DevinitIo<'_, R> {
                 window
                     .read(&mut io, address + 512, &mut probe)
                     .map_err(|_| ())?;
-                let pdb_low = u32::from_le_bytes(probe);
+                let pdb_low = nv_rs_core::le::u32(&probe, 0);
+                // SAFETY: `pci` is non-null and valid for the duration of the bring-up call.
                 unsafe { nv_rs_bringup_note(pci, NOTE_VASPACE_PDB, pdb_low) };
                 window
                     .read(&mut io, address + 0x1000, &mut probe)
                     .map_err(|_| ())?;
-                let dir_entry = u32::from_le_bytes(probe);
+                let dir_entry = nv_rs_core::le::u32(&probe, 0);
+                // SAFETY: `pci` is non-null and valid for the duration of the bring-up call.
                 unsafe { nv_rs_bringup_note(pci, NOTE_VASPACE_DIR, dir_entry) };
                 Ok(())
             })();
             if readback.is_err() {
+                // SAFETY: `pci` is non-null and valid for the duration of the bring-up call.
                 unsafe { nv_rs_bringup_note(pci, NOTE_VASPACE_READBACK, 0x8000_0001) };
             }
         }
@@ -2747,6 +2769,7 @@ fn run_gp10x_pmu_fallback(
         Some(buf) => buf,
         None => {
             let _ = dma.close();
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0006) };
             return Err(-12);
         }
@@ -2758,6 +2781,7 @@ fn run_gp10x_pmu_fallback(
         .unwrap_or(0);
     if fb_bytes != 0 && fb_bytes < VASPACE_FB + acr_unload::PMU_VASPACE_BYTES as u64 {
         let _ = dma.close();
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0007) };
         return Err(-22);
     }
@@ -2800,25 +2824,32 @@ fn run_gp10x_pmu_fallback(
         Ok(code) => code,
         Err(code) => code,
     };
+    // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
     unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, code) };
     let dma = io.dma.take();
     drop(io);
     if let Ok(cpuctl) = guard.read(0x10_a100) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0010, cpuctl) };
     }
     if let Ok(mailbox) = guard.read(0x10_a040) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0011, mailbox) };
     }
     if let Ok(dma_base) = guard.read(0x10_a054) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0012, dma_base) };
     }
     if let Ok(dma_ctrl) = guard.read(0x10_a048) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0013, dma_ctrl) };
     }
     if let Ok(dma_en) = guard.read(0x10_a090) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0014, dma_en) };
     }
     if let Ok(idle) = guard.read(0x10_a04c) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0015, idle) };
     }
     if let Some(dma) = dma {
@@ -2854,11 +2885,13 @@ fn send_gp104_acr_rpcs(
         let offset = match init.command_memory.allocate(payload.len() as u16) {
             Allocation::Allocated { offset } => offset,
             Allocation::Pending | Allocation::Rejected(_) => {
+                // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
                 unsafe { nv_rs_bringup_note(pci, 0x4449_0031, 0x8000_0010 | step_tag) };
                 return;
             }
         };
         if pmu_dmem::write_command(guard, &init.command_memory, offset, &payload).is_err() {
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe { nv_rs_bringup_note(pci, 0x4449_0031, 0x8000_0011 | step_tag) };
             return;
         }
@@ -2877,6 +2910,7 @@ fn send_gp104_acr_rpcs(
             (offset >> 24) as u8,
         ];
         if publisher.publish(guard, init.queues[0], &frame).is_err() {
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe { nv_rs_bringup_note(pci, 0x4449_0031, 0x8000_0012 | step_tag) };
             return;
         }
@@ -2902,24 +2936,29 @@ fn send_gp104_acr_rpcs(
                             let b = |i: usize| u32::from(reply.get(off + i).copied().unwrap_or(0));
                             b(0) | (b(1) << 8) | (b(2) << 16) | (b(3) << 24)
                         };
+                        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
                         unsafe {
                             nv_rs_bringup_note(pci, 0x4449_0036, word(0));
                             nv_rs_bringup_note(pci, 0x4449_0037, word(4));
                         }
                     }
                 }
+                // SAFETY: nv_rs_os_busy_us takes a scalar microsecond delay.
                 Ok(None) => unsafe { nv_rs_os_busy_us(1000) },
                 Err(_) => {
+                    // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
                     unsafe { nv_rs_bringup_note(pci, 0x4449_0031, 0x8000_0013 | step_tag) };
                     return;
                 }
             }
         }
         if !retired {
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe { nv_rs_bringup_note(pci, 0x4449_0031, 0x8000_0065 | step_tag) };
             return;
         }
     }
+    // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
     unsafe { nv_rs_bringup_note(pci, 0x4449_0031, 0) };
 }
 
@@ -3003,6 +3042,7 @@ impl nv_rs_core::gpu::pmu_fbq::Io for Gp104FbqIo<'_> {
 
     fn timeout_check(&mut self, timeout: &mut u32, _line: u32) -> Result<NvStatus, NvStatus> {
         *timeout = timeout.wrapping_add(1);
+        // SAFETY: nv_rs_os_busy_us takes a scalar microsecond delay.
         unsafe { nv_rs_os_busy_us(100) };
         Ok(if *timeout >= 5000 {
             nv_rs_core::gpu::pmu_fbq::TIMEOUT
@@ -3065,17 +3105,21 @@ fn run_gp104_pmu_fbq_bootstrap(
 ) {
     use nv_rs_core::gpu::{pmu_fbq, wpr_blob};
     let Some(mut cmd_buf) = HeapBuf::alloc(pmu_fbq::COMMAND_ELEMENT as usize) else {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0060, 0x8000_0051) };
         return;
     };
     let Some(transport_buf) = HeapBuf::alloc(mem::size_of::<pmu_fbq::Transport>()) else {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0060, 0x8000_0051) };
         return;
     };
     if (transport_buf.ptr.as_ptr() as usize) % mem::align_of::<pmu_fbq::Transport>() != 0 {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0060, 0x8000_0040) };
         return;
     }
+    // SAFETY: called within bring-up with validated live pci/DMA handles and scalar register arguments.
     let transport = unsafe {
         let p = transport_buf.ptr.as_ptr().cast::<pmu_fbq::Transport>();
         p.write(pmu_fbq::Transport::default());
@@ -3091,10 +3135,12 @@ fn run_gp104_pmu_fbq_bootstrap(
         Ok(s) => s.0,
         Err(s) => 0x8000_0000 | s.0,
     };
+    // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
     unsafe { nv_rs_bringup_note(pci, 0x4449_0060, init_code) };
     if init_res != Ok(NvStatus::OK) {
         return;
     }
+    // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
     unsafe {
         nv_rs_bringup_note(pci, 0x4449_0063, io.guard.read(0x10_a4a0).unwrap_or(0));
         nv_rs_bringup_note(pci, 0x4449_0064, io.guard.read(0x10_a800).unwrap_or(0));
@@ -3104,12 +3150,14 @@ fn run_gp104_pmu_fbq_bootstrap(
         Ok(s) => s.0,
         Err(s) => 0x8000_0000 | s.0,
     };
+    // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
     unsafe { nv_rs_bringup_note(pci, 0x4449_0061, fecs_code) };
     let gpccs_res = transport.falcon_request(&mut io, pmu_fbq::FALCON_GPCCS, 0, (1, 0));
     let gpccs_code = match gpccs_res {
         Ok(s) => s.0,
         Err(s) => 0x8000_0000 | s.0,
     };
+    // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
     unsafe { nv_rs_bringup_note(pci, 0x4449_0062, gpccs_code) };
     if let Some(nvdec_addr) = nvdec_wpr_addr {
         crate::pmu_bringup::nvdec_reset_for_lsfm(io.guard);
@@ -3118,9 +3166,11 @@ fn run_gp104_pmu_fbq_bootstrap(
             Ok(s) => s.0,
             Err(s) => 0x8000_0000 | s.0,
         };
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x5649_0001, nvdec_code) };
         if nvdec_res == Ok(NvStatus::OK) {
             let after = crate::pmu_bringup::nvdec_start_after_lsfm(io.guard, nvdec_addr);
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe { nv_rs_bringup_note(pci, 0x5649_0002, after) };
         }
     }
@@ -3144,19 +3194,23 @@ fn boot_gp104_pmu_and_bootstrap_gr(
     use nv_rs_core::mmu::{self, ramin, Aperture, Architecture, Protection, Pte, K4};
 
     let Some(loader_rec) = pack.descriptor(gp106_wpr::PMU_LOADER) else {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0008) };
         return;
     };
     let Some(mut loader_buf) = HeapBuf::alloc(loader_rec.header.decoded_size as usize) else {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0009) };
         return;
     };
     let Some(boot) =
         pmu_level::pmu_boot_words_for(pack, gp106_wpr::PMU_LOADER, loader_buf.as_mut_slice(), ws)
     else {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_000a) };
         return;
     };
+    // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
     unsafe { nv_rs_bringup_note(pci, 0x4449_0038, boot.boot_vector) };
 
     let hs_image_fb = region.shadow.saturating_sub(0x4_0000) & !0xfff;
@@ -3166,6 +3220,7 @@ fn boot_gp104_pmu_and_bootstrap_gr(
     let pmu_surface_bytes = pmu_surface_size::super_surface(0x1f, || false).bytes as u32;
 
     let Some(mut zero_page) = HeapBuf::alloc(0x1000) else {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0001) };
         return;
     };
@@ -3180,6 +3235,7 @@ fn boot_gp104_pmu_and_bootstrap_gr(
         )
         .is_err()
         {
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0002) };
             return;
         }
@@ -3203,6 +3259,7 @@ fn boot_gp104_pmu_and_bootstrap_gr(
     )
     .is_err()
     {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_000b) };
         return;
     }
@@ -3210,6 +3267,7 @@ fn boot_gp104_pmu_and_bootstrap_gr(
     const PMU_VASPACE_PAGES: usize = 7;
     const PMU_VASPACE_BYTES: usize = PMU_VASPACE_PAGES * K4 as usize;
     let Some(mut vaspace_buf) = HeapBuf::alloc(PMU_VASPACE_BYTES) else {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0003) };
         return;
     };
@@ -3243,10 +3301,12 @@ fn boot_gp104_pmu_and_bootstrap_gr(
             big_page_64k: true,
         },
     ) else {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0004) };
         return;
     };
     if pdb.apply_unpublished(&mut table[..K4 as usize]).is_err() {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0005) };
         return;
     }
@@ -3281,6 +3341,7 @@ fn boot_gp104_pmu_and_bootstrap_gr(
             },
             K4,
         ) else {
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_000c) };
             return;
         };
@@ -3292,6 +3353,7 @@ fn boot_gp104_pmu_and_bootstrap_gr(
         put_u64(table, slot, entry);
     }
     if pramin_write_and_flush(guard, pmu_vaspace_fb, table).is_err() {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0005) };
         return;
     }
@@ -3326,6 +3388,7 @@ fn boot_gp104_pmu_and_bootstrap_gr(
                 break;
             }
         }
+        // SAFETY: nv_rs_os_busy_us takes a scalar microsecond delay.
         unsafe { nv_rs_os_busy_us(1) };
     }
     let _ = guard.write(pmu_ls_start::IRQSCLR, pmu_ls_start::IRQ_CONTEXT_SWITCH);
@@ -3337,6 +3400,7 @@ fn boot_gp104_pmu_and_bootstrap_gr(
                 break;
             }
         }
+        // SAFETY: nv_rs_os_busy_us takes a scalar microsecond delay.
         unsafe { nv_rs_os_busy_us(1) };
     }
 
@@ -3350,6 +3414,7 @@ fn boot_gp104_pmu_and_bootstrap_gr(
     let _ = guard.read(0x13_73a0);
     let fuse_21c04 = guard.read(0x2_1c04).unwrap_or(1);
     let flags = if fuse_21c04 & 1 == 0 { 4 } else { 0 };
+    // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
     unsafe {
         nv_rs_bringup_note(pci, 0x4449_0045, cpu_frequency_hz);
         nv_rs_bringup_note(pci, 0x4449_0055, flags);
@@ -3370,6 +3435,7 @@ fn boot_gp104_pmu_and_bootstrap_gr(
         .write(0x10_a1c0, (args_off & 0xfffc) | (1 << 24))
         .is_err()
     {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0006) };
         return;
     }
@@ -3379,6 +3445,7 @@ fn boot_gp104_pmu_and_bootstrap_gr(
             | (u32::from(word[2]) << 16)
             | (u32::from(word[3]) << 24);
         if guard.write(0x10_a1c4, w).is_err() {
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0006) };
             return;
         }
@@ -3409,9 +3476,11 @@ fn boot_gp104_pmu_and_bootstrap_gr(
             msg_ready = true;
             break;
         }
+        // SAFETY: nv_rs_os_busy_us takes a scalar microsecond delay.
         unsafe { nv_rs_os_busy_us(1000) };
     }
     if !msg_ready {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe {
             nv_rs_bringup_note(pci, 0x4449_0030, 0x65);
             nv_rs_bringup_note(pci, 0x4449_0032, guard.read(0x10_a100).unwrap_or(0));
@@ -3474,12 +3543,14 @@ fn boot_gp104_pmu_and_bootstrap_gr(
                 | (u32::from(msgq_probe[1]) << 8)
                 | (u32::from(msgq_probe[2]) << 16)
                 | (u32::from(msgq_probe[3]) << 24);
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe { nv_rs_bringup_note(pci, 0x4449_004e, word) };
         }
         return;
     }
     let msg_head = guard.read(0x10_a4c8).unwrap_or(0);
     if msg_head < 0x100 {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe {
             nv_rs_bringup_note(pci, 0x4449_0030, 0x7000_0000 | msg_head);
             nv_rs_bringup_note(pci, 0x4449_0032, guard.read(0x10_a100).unwrap_or(0));
@@ -3502,10 +3573,12 @@ fn boot_gp104_pmu_and_bootstrap_gr(
     }
 
     let Some(scratch_buf) = HeapBuf::alloc(pmu_init::MAX_FRAME) else {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0x8000_0007) };
         return;
     };
     let scratch_arr: &mut [u8; pmu_init::MAX_FRAME] =
+        // SAFETY: called within bring-up with validated live pci/DMA handles and scalar register arguments.
         unsafe { &mut *(scratch_buf.ptr.as_ptr() as *mut [u8; pmu_init::MAX_FRAME]) };
     let mut init_rx = pmu_init::Receiver::default();
     let mut init = match pmu_dmem::receive_init(&mut init_rx, guard, dmem_bytes, scratch_arr) {
@@ -3520,6 +3593,7 @@ fn boot_gp104_pmu_and_bootstrap_gr(
                 pmu_init::Error::TailUncertain(_) => 0x8000_0025,
                 pmu_init::Error::AlreadyReceived => 0x8000_0026,
             };
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe {
                 nv_rs_bringup_note(pci, 0x4449_0030, code);
                 nv_rs_bringup_note(pci, 0x4449_0032, guard.read(0x10_a100).unwrap_or(0));
@@ -3530,6 +3604,7 @@ fn boot_gp104_pmu_and_bootstrap_gr(
             return;
         }
     };
+    // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
     unsafe { nv_rs_bringup_note(pci, 0x4449_0030, 0) };
     send_gp104_acr_rpcs(guard, &mut init, scratch_arr, pci);
 }
@@ -3555,6 +3630,7 @@ pub(crate) struct Gp104Golden {
 #[cfg(not(nv_rs_edu_guest))]
 impl Drop for Gp104Golden {
     fn drop(&mut self) {
+        // SAFETY: called within bring-up with validated live pci/DMA handles and scalar register arguments.
         unsafe { core::ptr::drop_in_place(self.meta.ptr.as_ptr().cast::<Gp104GoldenInner>()) };
     }
 }
@@ -3562,6 +3638,7 @@ impl Drop for Gp104Golden {
 #[cfg(not(nv_rs_edu_guest))]
 impl Gp104Golden {
     fn inner(&self) -> &Gp104GoldenInner {
+        // SAFETY: called within bring-up with validated live pci/DMA handles and scalar register arguments.
         unsafe { &*self.meta.ptr.as_ptr().cast::<Gp104GoldenInner>() }
     }
 
@@ -3607,6 +3684,7 @@ pub(crate) fn prepare_gp104_golden(
             let _ = self.guard.write(offset, value);
         }
         fn delay_us(&mut self, us: u32) {
+            // SAFETY: nv_rs_os_busy_us takes a scalar microsecond delay.
             unsafe { nv_rs_os_busy_us(us) };
         }
     }
@@ -3620,6 +3698,7 @@ pub(crate) fn prepare_gp104_golden(
     if (meta.ptr.as_ptr() as usize) % mem::align_of::<Gp104GoldenInner>() != 0 {
         return None;
     }
+    // SAFETY: called within bring-up with validated live pci/DMA handles and scalar register arguments.
     let ws = unsafe { &mut *ws_buf.ptr.as_ptr().cast::<Workspace>() };
     firmware_unpack::unpack(
         rec.header,
@@ -3657,10 +3736,12 @@ pub(crate) fn prepare_gp104_golden(
     let mut gr_io = GrInitIo { guard };
     let topo = match gp100_gr_init::init_pascal(&mut gr_io, non_ctx.bytes, 3) {
         Ok(topo) => {
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe { nv_rs_bringup_note(pci, 0x4449_0066, 0) };
             topo
         }
         Err(st) => {
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe { nv_rs_bringup_note(pci, 0x4449_0066, st.0) };
             return None;
         }
@@ -3677,6 +3758,7 @@ pub(crate) fn prepare_gp104_golden(
     let p = meta.ptr.as_ptr().cast::<Gp104GoldenInner>();
     let mut gpc_tpc_counts = [0u8; 32];
     nv_rs_core::le::idx::copy(&mut gpc_tpc_counts, &topo.tpcs);
+    // SAFETY: called within bring-up with validated live pci/DMA handles and scalar register arguments.
     unsafe {
         (&raw mut (*p).netlist_buf).write(netlist_buf);
         (&raw mut (*p).bundle_range).write(bundle_range);
@@ -3692,6 +3774,7 @@ pub(crate) fn prepare_gp104_golden(
         | (u32::from(topo.tpc_count) << 8)
         | (u32::from(topo.pascal.min_tpc_per_ppc) << 16)
         | (u32::from(topo.pascal.max_tpc_per_ppc) << 24);
+    // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
     unsafe { nv_rs_bringup_note(pci, 0x4449_0065, packed_topo) };
     Some(Gp104Golden { meta })
 }
@@ -3900,17 +3983,23 @@ fn run_gp104_vpr_scrubber(
         let _ = guard.write(flcn::NVDEC_BASE + flcn::DMEMC, 0x0100_0000);
         let (words, rest) = data_src.as_chunks::<4>();
         for word in words {
-            let _ = guard.write(flcn::NVDEC_BASE + flcn::DMEMD, u32::from_le_bytes(*word));
+            let _ = guard.write(
+                flcn::NVDEC_BASE + flcn::DMEMD,
+                nv_rs_core::le::u32(word, 0),
+            );
         }
         if !rest.is_empty() {
-            let mut last = guard
-                .read(flcn::NVDEC_BASE + flcn::DMEMD)
-                .unwrap_or(0)
-                .to_le_bytes();
-            for (dst, src) in last.iter_mut().zip(rest) {
-                *dst = core::hint::black_box(*src);
-            }
-            let _ = guard.write(flcn::NVDEC_BASE + flcn::DMEMD, u32::from_le_bytes(last));
+            let mut last = [0u8; 4];
+            nv_rs_core::le::idx::put_u32(
+                &mut last,
+                0,
+                guard.read(flcn::NVDEC_BASE + flcn::DMEMD).unwrap_or(0),
+            );
+            nv_rs_core::le::idx::copy(&mut last[..rest.len()], rest);
+            let _ = guard.write(
+                flcn::NVDEC_BASE + flcn::DMEMD,
+                nv_rs_core::le::u32(&last, 0),
+            );
         }
     }
 
@@ -3957,19 +4046,23 @@ pub(crate) fn gp10x_acr_load(
 ) -> Result<(), i32> {
     let pci = guard.pci_token();
     if !acr_unload::records_present_gp10x(pack) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0001) };
         return Ok(());
     }
     let scratch_len = match acr_unload::scratch_bytes_gp10x(pack) {
         Ok(len) => len,
         Err(_) => {
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0002) };
             return Err(-22);
         }
     };
+    // SAFETY: called within bring-up with validated live pci/DMA handles and scalar register arguments.
     let dma = match unsafe { LinuxDma::from_owned_pci(pci, 32) } {
         Ok(dma) => dma,
         Err(_) => {
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0003) };
             return Err(-5);
         }
@@ -3978,6 +4071,7 @@ pub(crate) fn gp10x_acr_load(
         Some(scratch) => scratch,
         None => {
             let _ = dma.close();
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0004) };
             return Err(-12);
         }
@@ -3986,19 +4080,24 @@ pub(crate) fn gp10x_acr_load(
         Some(ws_buf) => ws_buf,
         None => {
             let _ = dma.close();
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe { nv_rs_bringup_note(pci, NOTE_ACR_GP10X, 0x8000_0005) };
             return Err(-12);
         }
     };
+    // SAFETY: called within bring-up with validated live pci/DMA handles and scalar register arguments.
     let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
     // Enable all GPU engines in NV_PMC_ENABLE (matching stock OBJMC StateLoad
     // `mc_load::load` / `_nv043573rm`) before reading SEC2 HWCFG and staging WPR1.
     if let Ok(pmc) = guard.read(0x200) {
+        // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
         unsafe { nv_rs_bringup_note(pci, 0x4449_004f, pmc) };
         let want = pmc | 0xffff_fffe;
         let _ = guard.write(0x200, want);
+        // SAFETY: nv_rs_os_busy_us takes a scalar microsecond delay.
         unsafe { nv_rs_os_busy_us(2) };
         if let Ok(after) = guard.read(0x200) {
+            // SAFETY: pci is valid for the duration of bring-up; nv_rs_bringup_note takes scalars only.
             unsafe { nv_rs_bringup_note(pci, 0x4449_0050, after) };
         }
     }

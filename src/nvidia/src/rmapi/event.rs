@@ -456,6 +456,14 @@ impl<A: RmAlloc> Table<A> {
         if event == 0xb || event > 0xc5 {
             return status::INVALID_ARGUMENT;
         }
+        if !self
+            .events
+            .iter()
+            .flatten()
+            .any(|e| e.client == client && e.source == source && e.notify_index == event)
+        {
+            return status::INVALID_STATE;
+        }
         match action {
             0 => {
                 for e in self.events.iter_mut().flatten() {

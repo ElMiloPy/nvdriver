@@ -11497,6 +11497,7 @@ impl LiveEngine {
         let mut gr_idle_clean = true;
         if self.active && !self.pci.is_null() {
             if self.arch_mode.is_pascal() && self.used_runlists != 0 {
+                // SAFETY: `self.pci` is live while `self.active` holds; notes take scalars.
                 unsafe {
                     nv_rs_bringup_note(self.pci, 0x4c47_00e0, self.rd32(0x2100));
                     nv_rs_bringup_note(self.pci, 0x4c47_00e1, self.rd32(0x259c));
@@ -12751,6 +12752,7 @@ impl LiveEngine {
                             pascal,
                             &global_cbs,
                         );
+                        // SAFETY: `pci` is valid for the duration of activation; notes take scalars.
                         unsafe {
                             nv_rs_bringup_note(pci, NOTE_GOLDEN, out.status.0);
                             nv_rs_bringup_note(pci, NOTE_GOLDEN_STEP, out.step);

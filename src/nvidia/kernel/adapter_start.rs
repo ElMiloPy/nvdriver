@@ -1528,6 +1528,7 @@ impl<'a> StageOwner<'a> {
             let pre_devinit = guard.read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED);
             // Diagnostic: the cold-POST gate inputs, so a guest log can
             // tell a posted GPU from a PRI-error read suppressing POST.
+            // SAFETY: `self.pci_token` is valid during pre-init; `nv_rs_bringup_note` takes scalars.
             unsafe {
                 nv_rs_bringup_note(
                     self.pci_token,
@@ -3579,6 +3580,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     plan.falcon_base,
                                 );
                                 if let Ok(mb0) = result {
+                                    // SAFETY: `pci` is valid for the duration of bring-up; note takes scalars.
                                     unsafe {
                                         nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0)
                                     };

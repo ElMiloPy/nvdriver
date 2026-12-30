@@ -6133,3 +6133,13 @@ Existing entries keep their original numbers.
 - **Suspect it when:** ZCULL-dependent Vulkan/OpenGL rendering corrupts across concurrent graphics context switches on pre-GSP GPUs.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`ctrl_ext6::CMD_GR_1208` arm, comment `stock divergence SD-279`).
 - **Status:** open.
+
+### SD-4962: EVO (`0x987d`) omits the DRM hardware cursor plane
+
+- **Stock:** 580.178.04 exposes a hardware cursor plane on EVO Core (`0x987d`) heads and updates cursor position/image through `CursorImm` (`0x917a`) and Core cursor methods.
+- **nvdriver:** `nv_rs_setup_kms_objects` (`kernel-open/nvidia-drm/nvidia_rs_drm.c`) passes `NULL` as the CRTC cursor plane when `!nv_dev->caps.is_gsp_rm && nv_dev->caps.core_channel_class == 0x987dU`.
+- **Why:** The EVO Core cursor methods are not programmed yet; exposing a hardware cursor plane caused Wayland compositors (GNOME Mutter on GP104M) to draw the pointer to an unprogrammed plane, making the cursor invisible. Omitting the plane lets compositors cleanly software-composite the cursor onto the primary scanout plane.
+- **Stock's likely reason:** Hardware cursor planes avoid primary-plane redraws on pointer motion.
+- **Suspect it when:** Cursor motion triggers extra primary-plane flips or slightly higher Wayland CPU usage on Maxwell/Pascal EVO GPUs.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_setup_kms_objects`, comment `stock divergence SD-4962`).
+- **Status:** open.

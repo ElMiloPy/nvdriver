@@ -174,6 +174,7 @@ impl LoadedPack {
             ChipId::Gm107 | ChipId::Gm108 | ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206 => GM20X,
             ChipId::Gp100 => GP100,
             ChipId::Gp104 => {
+                // SAFETY: `pci` is a live PCI device pointer and `GP104_RUNTIME` is a static C string.
                 match unsafe { Self::request_named(pci, GP104_RUNTIME) } {
                     Ok(pack) => return Ok(pack),
                     Err(Error::Request(-2)) => GP10X,

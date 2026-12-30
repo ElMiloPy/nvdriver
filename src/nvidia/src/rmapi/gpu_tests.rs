@@ -50700,8 +50700,8 @@ fn gp104_ce_caps_v2() {
     assert_eq!(rc2, 0);
     assert_eq!(c2[0] & 0x01, 0);
     assert_ne!(c2[1] & 0x03, 0);
-    // GRAPHICS (1) is not a copy engine -> INVALID_ARGUMENT (0x1f).
-    assert_eq!(call(&mut sub, 1).0, 0x1f);
+    // GRAPHICS (1) is not a copy engine -> NOT_SUPPORTED (0x56, matching upstream `ce_caps_v2`).
+    assert_eq!(call(&mut sub, 1).0, status::NOT_SUPPORTED.0);
 }
 
 #[test]

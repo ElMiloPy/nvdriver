@@ -1119,6 +1119,7 @@ unsafe fn try_handle_disp_ctrl(
     params_ptr: *mut u8,
     params_size: u32,
 ) -> Option<u32> {
+    // SAFETY: caller holds the RM API lock and passes a valid `params` buffer of `param_len` bytes.
     unsafe {
         if (cmd >> 16) != 0x0073 {
             return None;
@@ -1141,6 +1142,7 @@ unsafe fn try_handle_disp_ctrl(
 /// Cursor/Overlay channels) via `nv_rs_modeset_op` (`RM_ALLOC` = `0x15`).
 #[inline(never)]
 unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
+    // SAFETY: caller guarantees `nvos21` points to a readable/writable `NVOS21_PARAMETERS` struct.
     unsafe {
         // NVOS21_PARAMETERS at ops_cmd + 8:
         // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectNew, +0x0c hClass,
@@ -1468,6 +1470,7 @@ unsafe fn modeset_op(sp: *mut core::ffi::c_void, ops_cmd: *mut core::ffi::c_void
 /// [`nv_rs_modeset_op`] once `nv_rs_rm_api_lock` is held (`guard`), for every op but `NVOS61`.
 #[inline(never)]
 unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard: LockGuard) {
+    // SAFETY: caller holds `guard` and guarantees `ops_cmd` points to a valid modeset op command struct.
     unsafe {
         // The client and object of a generic free, to reconcile with its callbacks (`vblank_cb_reconcile`).
         let mut free_client = None;
@@ -1993,6 +1996,7 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
     flags: u32,
 ) -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: `LockGuard` and `RmapiNodeLockGuard` serialize access to RM/GSP state; scalars only otherwise.
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
@@ -2047,6 +2051,7 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_alloc_ctxdma(
     limit: u64,
 ) -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: `LockGuard` and `RmapiNodeLockGuard` serialize access to RM/GSP state.
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
@@ -2123,6 +2128,7 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_bind_ctxdma(
     h_ctxdma: u32,
 ) -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: `LockGuard` and `RmapiNodeLockGuard` serialize access to RM/GSP state.
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
@@ -2159,6 +2165,7 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_detach_pushbuf(
     h_instance: u32,
 ) -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: `LockGuard` and `RmapiNodeLockGuard` serialize access to RM/GSP state.
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();

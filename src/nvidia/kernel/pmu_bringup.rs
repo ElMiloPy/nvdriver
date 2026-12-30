@@ -2576,6 +2576,7 @@ pub(crate) fn nvdec_reset_for_lsfm(regs: &mut LockedGpuRegisters) {
 #[inline(never)]
 pub(crate) fn nvdec_start_after_lsfm(regs: &mut LockedGpuRegisters, nvdec_wpr_addr: u64) -> u32 {
     let base = flcn::NVDEC_BASE; // 0x84000
+    // SAFETY: `nv_rs_os_busy_us` takes a scalar microsecond delay.
     unsafe { nv_rs_os_busy_us(1) };
     let _ = RegisterIo::write32(regs, base + ls::IRQMSET, 0xffd2);
     let _ = RegisterIo::write32(regs, base + ls::IRQDEST, 0xfff2);
