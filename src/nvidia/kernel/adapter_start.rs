@@ -2212,7 +2212,7 @@ fn run_legacy_park_loop(
     chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     pmu_i2c: &mut Option<crate::gp104_pmu_i2c::Session>,
     legacy_ina3221: &mut Option<nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221>,
-    pascal_ecc_mask: u32,
+    pascal_ecc_mask: u16,
     #[cfg(not(nv_rs_edu_guest))] gp102_events_started: bool,
     #[cfg(not(nv_rs_edu_guest))] energy_gpu_id: u32,
     #[cfg(not(nv_rs_edu_guest))] energy: &mut nv_rs_core::gpu::thermal_power::EnergyAccumulator,
@@ -2257,7 +2257,8 @@ fn run_legacy_park_loop(
                     }
                 }
                 if pascal_ecc_mask != 0 {
-                    poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
+                    // SAFETY: `pci` and `lease` are valid for this runtime worker; called under `ApiGuard`.
+                    unsafe { poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask) };
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 step_gp104_p0_thermal_if_active(lease, gp104_p0_state);
