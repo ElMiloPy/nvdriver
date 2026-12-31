@@ -3121,10 +3121,587 @@ pub(crate) struct Gp104LivePmu {
     transport_buf: HeapBuf,
     cmd_buf: HeapBuf,
     i2c_fail_streak: u8,
+    volt_loaded: bool,
+    boot_logic_uv: u32,
+    boot_sram_uv: u32,
+    cur_uv: u32,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn decode_gp104_pwm_uv(
+    vp: nv_rs_core::rmapi::nvml_ctrl::VbiosVoltPwmV50,
+    pwm0: u32,
+    pwm1: u32,
+) -> Option<u32> {
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(pwm0)
+        || nv_rs_core::gpu::bar0_poll::is_pri_fault_word(pwm1)
+    {
+        return None;
+    }
+    let period = pwm0 & 0x0fff;
+    let duty = pwm1 & 0x0fff;
+    if period < 32 || duty > period {
+        return None;
+    }
+    let eff = if vp.offset_scale_uv < 0 {
+        period - duty
+    } else {
+        duty
+    };
+    let delta = (i64::from(eff) * i64::from(vp.offset_scale_uv)) / i64::from(period);
+    let uv = i64::from(vp.base_uv).checked_add(delta)?;
+    (uv > 0 && uv <= 1_500_000).then_some(uv as u32)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn exec_gp104_volt_rpc(
+    guard: &mut LockedGpuRegisters,
+    surface_fb: u64,
+    cmd_buf: &mut [u8],
+    transport: &mut nv_rs_core::gpu::pmu_fbq::Transport,
+    rpc: &mut [u8],
+    scratch_bytes: usize,
+    fixed_surface: Option<nv_rs_core::gpu::pmu_fbq::FixedSurface>,
+) -> u32 {
+    use nv_rs_core::gpu::pmu_fbq;
+    let mut io = Gp104FbqIo {
+        guard,
+        surface_fb,
+        cmd_buf,
+    };
+    let outcome = transport.execute_with_scratch_outcome(
+        &mut io,
+        pmu_fbq::Queue::Low,
+        rpc,
+        scratch_bytes,
+        fixed_surface,
+    );
+    let reply = pmu_fbq::classify_pmu_fan_load_reply(outcome, transport.has_failed());
+    match outcome.status {
+        Ok(NvStatus::OK) if reply == pmu_fbq::PmuFanLoadReply::AckOk => 0,
+        Ok(NvStatus::OK) => 0x0000_00c0,
+        Ok(s) | Err(s) => s.0,
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp104_stage_two_single_rail_policies(
+    guard: &mut LockedGpuRegisters,
+    surface_fb: u64,
+    cmd_buf: &mut [u8],
+    ss: &mut [u8],
+    transport: &mut nv_rs_core::gpu::pmu_fbq::Transport,
+    active_rail_idx: u8,
+) -> Result<(), u32> {
+    use nv_rs_core::gpu::{pmu_fbq, pmu_volt};
+    let pol_len = pmu_volt::SS_SIZE_VOLT_POLICY_SET as usize;
+    nv_rs_core::le::idx::zero(&mut ss[..pol_len]);
+    let Some(pol_hdr) = ss[..pmu_volt::VOLT_POLICY_HDR_BYTES]
+        .first_chunk_mut::<{ pmu_volt::VOLT_POLICY_HDR_BYTES }>()
+    else {
+        return Err(0x1401);
+    };
+    pmu_volt::write_volt_policy_grp_hdr(pol_hdr, 0x03, active_rail_idx);
+    let Some(pol0) = ss[0x10..].first_chunk_mut::<{ pmu_volt::VOLT_POLICY_ENTRY_BYTES }>() else {
+        return Err(0x1401);
+    };
+    pmu_volt::write_volt_policy_single_rail_entry(pol0, 0x00);
+    let Some(pol1) = ss[0x30..].first_chunk_mut::<{ pmu_volt::VOLT_POLICY_ENTRY_BYTES }>() else {
+        return Err(0x1401);
+    };
+    pmu_volt::write_volt_policy_single_rail_entry(pol1, 0x01);
+    if pramin_write_and_flush(
+        guard,
+        surface_fb.wrapping_add(u64::from(pmu_volt::SS_OFF_VOLT_POLICY_SET)),
+        &ss[..pol_len],
+    )
+    .is_err()
+    {
+        return Err(0x1401);
+    }
+    let mut rpc_pol = pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_POLICY);
+    let st = exec_gp104_volt_rpc(
+        guard,
+        surface_fb,
+        cmd_buf,
+        transport,
+        &mut rpc_pol,
+        pmu_volt::VOLT_POLICY_ENTRY_BYTES,
+        pmu_fbq::FixedSurface::of_group_set(pmu_volt::UNIT_VOLT, pmu_volt::CLASS_VOLT_POLICY),
+    );
+    if st != 0 {
+        return Err(0x1400 | (st & 0xff));
+    }
+    Ok(())
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp104_set_single_rail_step(
+    guard: &mut LockedGpuRegisters,
+    surface_fb: u64,
+    cmd_buf: &mut [u8],
+    ss: &mut [u8],
+    transport: &mut nv_rs_core::gpu::pmu_fbq::Transport,
+    rpc_buf: &mut [u8; nv_rs_core::gpu::pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE],
+    rail_idx: u8,
+    target_uv: u32,
+) -> Result<(), u32> {
+    use nv_rs_core::gpu::pmu_volt;
+    gp104_stage_two_single_rail_policies(guard, surface_fb, cmd_buf, ss, transport, rail_idx)?;
+    pmu_volt::init_volt_set_voltage_rpc(
+        rpc_buf,
+        pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ,
+        rail_idx,
+        target_uv,
+    );
+    let st = exec_gp104_volt_rpc(guard, surface_fb, cmd_buf, transport, rpc_buf, 0, None);
+    if st != 0 {
+        return Err(0x0200 | (st & 0xff));
+    }
+    // SAFETY: `nv_rs_os_busy_us` performs a bounded microsecond busy wait.
+    unsafe { nv_rs_os_busy_us(2_000) };
+    Ok(())
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 impl Gp104LivePmu {
+    /// Initializes 2-rail (`LOGIC` + `SRAM`) `RM_PMU_UNIT_VOLT` on the already-booted
+    /// LS PMU and steps both rails in lockstep to `target_uv` (capped at `1.00 V`).
+    /// Returns `Some(final_logic_uv)` only when both `VID0_PWM_1` and `VID1_PWM_1`
+    /// physically reach the target within 25 mV and stay within 25 mV of each other.
+    #[inline(never)]
+    pub(crate) fn try_raise_volt_uv(
+        &mut self,
+        lease: &crate::gpu::GpuLease,
+        vp: nv_rs_core::rmapi::nvml_ctrl::VbiosVoltPwmV50,
+        target_uv: u32,
+    ) -> Option<u32> {
+        use nv_rs_core::gpu::gv100_p0_boost::{VID0_PWM_0, VID0_PWM_1};
+        use nv_rs_core::gpu::{pmu_fbq, pmu_volt};
+        const VID1_PWM_0: u32 = 0x2_0348;
+        const VID1_PWM_1: u32 = 0x2_034c;
+        const GP104_MAX_UV: u32 = 1_000_000;
+        const STEP_UV: u32 = 25_000;
+
+        let pci = lease.pci_token();
+        let note = |tag: u32, val: u32| {
+            // SAFETY: `pci` is valid for this GPU lease; note logs scalars only.
+            unsafe { nv_rs_bringup_note(pci, tag, val) };
+        };
+
+        let mut ss_buf = HeapBuf::alloc(pmu_volt::SS_SIZE_VOLT_RAIL_SET as usize)?;
+        let mut rpc_heap = HeapBuf::alloc(pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE)?;
+        // SAFETY: called in sleepable worker context with a valid `GpuLease`.
+        let mut guard = unsafe { lease.lock_register_io() }.ok()?;
+        let pwm0_l = guard.read(VID0_PWM_0).ok()?;
+        let pwm1_l = guard.read(VID0_PWM_1).ok()?;
+        let pwm0_s = guard.read(VID1_PWM_0).ok()?;
+        let pwm1_s = guard.read(VID1_PWM_1).ok()?;
+        let boot_logic_uv = decode_gp104_pwm_uv(vp, pwm0_l, pwm1_l)?;
+        let boot_sram_uv = decode_gp104_pwm_uv(vp, pwm0_s, pwm1_s)?;
+        let period_l = pwm0_l & 0x0fff;
+        let period_s = pwm0_s & 0x0fff;
+
+        // SAFETY: `run_gp104_pmu_fbq_bootstrap` verified alignment and initialized `Transport`.
+        let transport = unsafe {
+            &mut *self
+                .transport_buf
+                .ptr
+                .as_ptr()
+                .cast::<pmu_fbq::Transport>()
+        };
+        let ss = ss_buf.as_mut_slice();
+        let rpc_buf: &mut [u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE] =
+            rpc_heap.as_mut_slice().first_chunk_mut()?;
+
+        let mut stage_err: u32 = 0;
+        let out = with_saved_pramin_window(&mut guard, |guard| {
+            let cmd_buf = self.cmd_buf.as_mut_slice();
+            let bounds = (pmu_volt::MIN_SAFE_VOLT_UV, GP104_MAX_UV);
+
+            // 1. VOLT_DEVICE: device 0 = VID0 (LOGIC, 0x04), device 1 = VID1 (SRAM, 0x05).
+            let dev_len = pmu_volt::SS_SIZE_VOLT_DEVICE_SET as usize;
+            nv_rs_core::le::idx::zero(&mut ss[..dev_len]);
+            let dev_hdr: &mut [u8; pmu_volt::VOLT_DEVICE_HDR_BYTES] =
+                ss[..pmu_volt::VOLT_DEVICE_HDR_BYTES].first_chunk_mut()?;
+            pmu_volt::write_volt_device_grp_hdr(dev_hdr, 0x03);
+            let dev0: &mut [u8; pmu_volt::VOLT_DEVICE_ENTRY_BYTES] = ss[0x10..].first_chunk_mut()?;
+            pmu_volt::write_volt_device_pwm_entry_with_source(
+                dev0,
+                period_l,
+                vp.base_uv,
+                vp.offset_scale_uv,
+                bounds,
+                0x04,
+            );
+            let dev1: &mut [u8; pmu_volt::VOLT_DEVICE_ENTRY_BYTES] = ss[0x50..].first_chunk_mut()?;
+            pmu_volt::write_volt_device_pwm_entry_with_source(
+                dev1,
+                period_s,
+                vp.base_uv,
+                vp.offset_scale_uv,
+                bounds,
+                0x05,
+            );
+            if pramin_write_and_flush(
+                guard,
+                self.surface_fb.wrapping_add(u64::from(pmu_volt::SS_OFF_VOLT_DEVICE_SET)),
+                &ss[..dev_len],
+            )
+            .is_err()
+            {
+                stage_err = 0x1301 << 16;
+                return None;
+            }
+            let mut rpc_grp = pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_DEVICE);
+            let st = exec_gp104_volt_rpc(
+                guard,
+                self.surface_fb,
+                cmd_buf,
+                transport,
+                &mut rpc_grp,
+                pmu_volt::VOLT_DEVICE_ENTRY_BYTES,
+                pmu_fbq::FixedSurface::of_group_set(
+                    pmu_volt::UNIT_VOLT,
+                    pmu_volt::CLASS_VOLT_DEVICE,
+                ),
+            );
+            if st != 0 {
+                stage_err = (0x1302 << 16) | (st & 0xffff);
+                return None;
+            }
+
+            // 2. VOLT_RAIL: rail 0 = LOGIC (dev 0), rail 1 = SRAM (dev 1). Sent twice.
+            let rail_len = pmu_volt::SS_SIZE_VOLT_RAIL_SET as usize;
+            nv_rs_core::le::idx::zero(&mut ss[..rail_len]);
+            let rail_hdr: &mut [u8; pmu_volt::VOLT_RAIL_HDR_BYTES] =
+                ss[..pmu_volt::VOLT_RAIL_HDR_BYTES].first_chunk_mut()?;
+            pmu_volt::write_volt_rail_grp_hdr(rail_hdr, 0x03, 0x01);
+            let rail0: &mut [u8; pmu_volt::VOLT_RAIL_ENTRY_BYTES] = ss[0x20..].first_chunk_mut()?;
+            pmu_volt::write_volt_rail_entry(
+                rail0,
+                boot_logic_uv,
+                &pmu_volt::VoltRailEquations::NONE,
+                0x01,
+                0x00,
+            );
+            let rail1: &mut [u8; pmu_volt::VOLT_RAIL_ENTRY_BYTES] = ss[0x70..].first_chunk_mut()?;
+            pmu_volt::write_volt_rail_entry(
+                rail1,
+                boot_sram_uv,
+                &pmu_volt::VoltRailEquations::NONE,
+                0x02,
+                0x01,
+            );
+            if pramin_write_and_flush(
+                guard,
+                self.surface_fb.wrapping_add(u64::from(pmu_volt::SS_OFF_VOLT_RAIL_SET)),
+                &ss[..rail_len],
+            )
+            .is_err()
+            {
+                stage_err = 0x1201 << 16;
+                return None;
+            }
+            for pass in 0u32..2 {
+                let mut rpc_rail =
+                    pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_RAIL);
+                let st = exec_gp104_volt_rpc(
+                    guard,
+                    self.surface_fb,
+                    cmd_buf,
+                    transport,
+                    &mut rpc_rail,
+                    pmu_volt::VOLT_RAIL_ENTRY_BYTES,
+                    pmu_fbq::FixedSurface::of_group_set(
+                        pmu_volt::UNIT_VOLT,
+                        pmu_volt::CLASS_VOLT_RAIL,
+                    ),
+                );
+                if st != 0 {
+                    stage_err = ((0x1202 + pass) << 16) | (st & 0xffff);
+                    return None;
+                }
+            }
+
+            // 3. VOLT_POLICY: two SINGLE_RAIL policies (0 = LOGIC rail 0, 1 = SRAM rail 1).
+            if let Err(st) = gp104_stage_two_single_rail_policies(
+                guard,
+                self.surface_fb,
+                cmd_buf,
+                ss,
+                transport,
+                0x00,
+            ) {
+                stage_err = (0x1402 << 16) | (st & 0xffff);
+                return None;
+            }
+
+            // 4. VOLT_LOAD.
+            let mut rpc_load = pmu_volt::build_volt_load_rpc();
+            let st = exec_gp104_volt_rpc(
+                guard,
+                self.surface_fb,
+                cmd_buf,
+                transport,
+                &mut rpc_load,
+                0,
+                None,
+            );
+            if st != 0 {
+                stage_err = (0x0301 << 16) | (st & 0xffff);
+                return None;
+            }
+
+            // 5. Verify both rails respond with plausible live voltage.
+            let mut rpc_get0 = pmu_volt::build_volt_rail_get_voltage_rpc(0);
+            let st0 = exec_gp104_volt_rpc(
+                guard,
+                self.surface_fb,
+                cmd_buf,
+                transport,
+                &mut rpc_get0,
+                0,
+                None,
+            );
+            if st0 != 0 {
+                stage_err = (0x0401 << 16) | (st0 & 0xffff);
+                return None;
+            }
+            let mut rpc_get1 = pmu_volt::build_volt_rail_get_voltage_rpc(1);
+            let st1 = exec_gp104_volt_rpc(
+                guard,
+                self.surface_fb,
+                cmd_buf,
+                transport,
+                &mut rpc_get1,
+                0,
+                None,
+            );
+            if st1 != 0 {
+                stage_err = (0x0402 << 16) | (st1 & 0xffff);
+                return None;
+            }
+            let get0 = pmu_volt::parse_volt_rail_get_voltage_reply(&rpc_get0);
+            let get1 = pmu_volt::parse_volt_rail_get_voltage_reply(&rpc_get1);
+            if !(500_000..=1_050_000).contains(&get0) || !(500_000..=1_050_000).contains(&get1) {
+                stage_err = 0x0403 << 16;
+                return None;
+            }
+
+            self.volt_loaded = true;
+            self.boot_logic_uv = boot_logic_uv;
+            self.boot_sram_uv = boot_sram_uv;
+            let mut cur = boot_logic_uv.max(boot_sram_uv);
+            self.cur_uv = cur;
+
+            // 6. Step both rails up in lockstep: SRAM (1) FIRST, then LOGIC (0).
+            let clamped = target_uv.clamp(pmu_volt::MIN_SAFE_VOLT_UV, GP104_MAX_UV);
+            while cur < clamped {
+                let next = cur.saturating_add(STEP_UV).min(clamped);
+                if let Err(st) = gp104_set_single_rail_step(
+                    guard,
+                    self.surface_fb,
+                    cmd_buf,
+                    ss,
+                    transport,
+                    rpc_buf,
+                    1,
+                    next,
+                )
+                .and_then(|()| {
+                    gp104_set_single_rail_step(
+                        guard,
+                        self.surface_fb,
+                        cmd_buf,
+                        ss,
+                        transport,
+                        rpc_buf,
+                        0,
+                        next,
+                    )
+                }) {
+                    stage_err = (0x0201 << 16) | (st & 0xffff);
+                    break;
+                }
+                cur = next;
+                self.cur_uv = cur;
+            }
+
+            // 7. Read back both physical PWM registers and enforce lockstep gate.
+            let final_l = guard
+                .read(VID0_PWM_1)
+                .ok()
+                .and_then(|d| decode_gp104_pwm_uv(vp, pwm0_l, d))
+                .unwrap_or(0);
+            let final_s = guard
+                .read(VID1_PWM_1)
+                .ok()
+                .and_then(|d| decode_gp104_pwm_uv(vp, pwm0_s, d))
+                .unwrap_or(0);
+            note(0x4449_007a, final_l);
+            note(0x4449_007b, final_s);
+
+            if stage_err == 0
+                && final_l >= clamped.saturating_sub(STEP_UV)
+                && final_s >= clamped.saturating_sub(STEP_UV)
+                && final_l.abs_diff(final_s) <= STEP_UV
+            {
+                return Some(final_l);
+            }
+
+            // Lockstep or RPC check failed: roll LOGIC (0) DOWN first, then SRAM (1).
+            if stage_err == 0 {
+                stage_err = 0x0202 << 16;
+            }
+            let boot_max = boot_logic_uv.max(boot_sram_uv);
+            let mut down = cur;
+            while down > boot_max {
+                down = down.saturating_sub(STEP_UV).max(boot_max);
+                let _ = gp104_set_single_rail_step(
+                    guard,
+                    self.surface_fb,
+                    cmd_buf,
+                    ss,
+                    transport,
+                    rpc_buf,
+                    0,
+                    down,
+                );
+                let _ = gp104_set_single_rail_step(
+                    guard,
+                    self.surface_fb,
+                    cmd_buf,
+                    ss,
+                    transport,
+                    rpc_buf,
+                    1,
+                    down,
+                );
+            }
+            let _ = gp104_set_single_rail_step(
+                guard,
+                self.surface_fb,
+                cmd_buf,
+                ss,
+                transport,
+                rpc_buf,
+                0,
+                boot_logic_uv,
+            );
+            let _ = gp104_set_single_rail_step(
+                guard,
+                self.surface_fb,
+                cmd_buf,
+                ss,
+                transport,
+                rpc_buf,
+                1,
+                boot_sram_uv,
+            );
+            self.cur_uv = boot_max;
+            None
+        })?;
+        if stage_err != 0 {
+            note(0x4449_0078, stage_err);
+        }
+        out
+    }
+
+    /// Steps both `LOGIC` and `SRAM` rails back down to boot voltage on teardown.
+    #[inline(never)]
+    pub(crate) fn restore_boot_volt(&mut self, lease: &crate::gpu::GpuLease) {
+        use nv_rs_core::gpu::{pmu_fbq, pmu_volt};
+        const STEP_UV: u32 = 25_000;
+        let boot_max = self.boot_logic_uv.max(self.boot_sram_uv);
+        if !self.volt_loaded || self.cur_uv <= boot_max {
+            return;
+        }
+        let Some(mut ss_buf) = HeapBuf::alloc(pmu_volt::SS_SIZE_VOLT_POLICY_SET as usize) else {
+            return;
+        };
+        let Some(mut rpc_heap) = HeapBuf::alloc(pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE) else {
+            return;
+        };
+        let Some(rpc_buf) = rpc_heap
+            .as_mut_slice()
+            .first_chunk_mut::<{ pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE }>()
+        else {
+            return;
+        };
+        // SAFETY: called in sleepable worker context with a valid `GpuLease`.
+        let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+            return;
+        };
+        // SAFETY: `run_gp104_pmu_fbq_bootstrap` verified alignment and initialized `Transport`.
+        let transport = unsafe {
+            &mut *self
+                .transport_buf
+                .ptr
+                .as_ptr()
+                .cast::<pmu_fbq::Transport>()
+        };
+        let ss = ss_buf.as_mut_slice();
+        let _ = with_saved_pramin_window(&mut guard, |guard| {
+            let cmd_buf = self.cmd_buf.as_mut_slice();
+            let mut down = self.cur_uv;
+            while down > boot_max {
+                down = down.saturating_sub(STEP_UV).max(boot_max);
+                if gp104_set_single_rail_step(
+                    guard,
+                    self.surface_fb,
+                    cmd_buf,
+                    ss,
+                    transport,
+                    rpc_buf,
+                    0,
+                    down,
+                )
+                .and_then(|()| {
+                    gp104_set_single_rail_step(
+                        guard,
+                        self.surface_fb,
+                        cmd_buf,
+                        ss,
+                        transport,
+                        rpc_buf,
+                        1,
+                        down,
+                    )
+                })
+                .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = gp104_set_single_rail_step(
+                guard,
+                self.surface_fb,
+                cmd_buf,
+                ss,
+                transport,
+                rpc_buf,
+                0,
+                self.boot_logic_uv,
+            );
+            let _ = gp104_set_single_rail_step(
+                guard,
+                self.surface_fb,
+                cmd_buf,
+                ss,
+                transport,
+                rpc_buf,
+                1,
+                self.boot_sram_uv,
+            );
+            self.cur_uv = boot_max;
+        });
+    }
+
     /// Polls board power in milliwatts through the already-booted LS PMU FBQ session.
     #[inline(never)]
     pub(crate) fn poll_power_mw(
@@ -3294,6 +3871,10 @@ fn run_gp104_pmu_fbq_bootstrap(
         transport_buf,
         cmd_buf,
         i2c_fail_streak: 0,
+        volt_loaded: false,
+        boot_logic_uv: 0,
+        boot_sram_uv: 0,
+        cur_uv: 0,
     })
 }
 

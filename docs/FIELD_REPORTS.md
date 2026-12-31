@@ -110,11 +110,9 @@ bare-metal Debian 13 (`7.3.4+deb13-amd64`) with `580.196.11` userspace. Standalo
 cursor), with CUDA, OpenGL ES 3.2, Vulkan, and H.264 NVDEC/NVENC working alongside the live desktop (0 Xids).
 Paired CUDA Driver API benchmarks vs. proprietary `580.196.11` show `100%` VRAM match (`8,107 MiB`),
 `99.8%` PCIe Gen 3 H2D/D2H parity (`6.47 / 6.58` vs. `6.48 / 6.59 GB/s`), `~100%` launch submit/sync parity
-(`1.68–1.69 µs`), `6.80 TFLOPS` FP32 FMA (`78.7%` of stock at safe boot-voltage `1468 MHz` P0, `SD-4963`),
-exact Voltage 3.x `hwmon` rail readout (`706 / 693 mV`), and live INA3221 `power.draw` (`46.94 / 46.78 W` idle,
-`85.68 W` peak load on GPU 1) via `Gp104LivePmu` reuse. Remaining gaps: GDDR5X `405 -> 5005 MHz` MCLK and
-split-rail Boost 3.0 voltage scaling above `1468 MHz` (`VID1_PWM_0/1` `0x20348/0x2034c` also sits at
-`0x00a0/0x0041` / `0x003f`; raising `VID0` alone triggers `NV_PGRAPH_EXCEPTION_GPC`).
+(`1.63–1.68 µs`), **`8.25 TFLOPS`** FP32 FMA (`95.3–95.5%` of stock via lockstep `LOGIC`+`SRAM` `950 mV` / `1771 MHz` P0, `SD-4963`),
+exact Voltage 3.x `hwmon` rail readout (`706 / 693 mV` boot, `950 / 950 mV` raised), and live INA3221 `power.draw` (`88.86–94.17 W` at P0)
+via `Gp104LivePmu` reuse. Remaining gap: GDDR5X MCLK (`405 -> 5005 MHz`).
 
 ## GeForce RTX 4070 Ti SUPER (AD102, `10de:2689`, 16 GiB), Fedora 43 — [full report](FIELD-REPORT-rtx-4070-ti-super-ad102-fedora.md)
 

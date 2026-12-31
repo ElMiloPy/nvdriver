@@ -1349,7 +1349,28 @@ pub fn write_volt_device_pwm_entry(
     raw_period: u32,
     volt_base_uv: i32,
     volt_offset_scale_uv: i32,
+    volt_bounds: (u32, u32),
+) {
+    write_volt_device_pwm_entry_with_source(
+        buf,
+        raw_period,
+        volt_base_uv,
+        volt_offset_scale_uv,
+        volt_bounds,
+        0x04,
+    );
+}
+
+/// Serializes GV100/GP10x `RM_PMU_VOLT_VOLT_DEVICE_PWM_BOARDOBJ_SET` (`0x40` bytes)
+/// for an explicit PWM source (`0x04` = `THERM_VID_PWM_0` LOGIC,
+/// `0x05` = `THERM_VID_PWM_1` SRAM).
+pub fn write_volt_device_pwm_entry_with_source(
+    buf: &mut [u8; VOLT_DEVICE_ENTRY_BYTES],
+    raw_period: u32,
+    volt_base_uv: i32,
+    volt_offset_scale_uv: i32,
     (volt_min_uv, volt_max_uv): (u32, u32),
+    source: u32,
 ) {
     le::idx::zero(buf);
     buf[0x00] = 0x03; // super.type = VOLT_DEVICE_TYPE_PWM (_nv018080rm)
@@ -1361,12 +1382,12 @@ pub fn write_volt_device_pwm_entry(
     le::set::u32(buf, 0x10, volt_max_uv);
     le::set::u32(buf, 0x14, VOLT_STEP_UV);
     // VOLT_DEVICE_PWM (_nv016576rm): +0x1c rawPeriod, +0x20 voltageBaseuV,
-    // +0x24 voltageOffsetScaleuV, +0x28 source (THERM_VID_PWM_0 = 4), +0x2c gpioPin,
+    // +0x24 voltageOffsetScaleuV, +0x28 source, +0x2c gpioPin,
     // +0x30 hiOffset, +0x34 sourceLo, +0x38 bTrigger, +0x3c reserved.
     le::set::u32(buf, 0x1c, raw_period);
     le::set::u32(buf, 0x20, volt_base_uv as u32);
     le::set::u32(buf, 0x24, volt_offset_scale_uv as u32);
-    le::set::u32(buf, 0x28, 0x04);
+    le::set::u32(buf, 0x28, source);
     buf[0x2c] = 0xff; // gpioPin = INVALID
     le::set::u32(buf, 0x30, 0xffff_ffff); // hiOffset = INVALID (non-IPC)
     le::set::u32(buf, 0x34, 0x0000_0000); // sourceLo
@@ -1425,6 +1446,18 @@ pub fn write_volt_rail_logic_entry(
     boot_uv: u32,
     equations: &VoltRailEquations,
 ) {
+    write_volt_rail_entry(buf, boot_uv, equations, 0x01, 0x00);
+}
+
+/// Serializes GV100/GP10x `RM_PMU_VOLT_VOLT_RAIL_BOARDOBJ_SET` (`0x50` bytes)
+/// for an explicit rail domain (`0x01` = LOGIC, `0x02` = SRAM) and device index.
+pub fn write_volt_rail_entry(
+    buf: &mut [u8; VOLT_RAIL_ENTRY_BYTES],
+    boot_uv: u32,
+    equations: &VoltRailEquations,
+    volt_domain: u8,
+    volt_dev_idx: u8,
+) {
     le::idx::zero(buf);
     buf[0x00] = 0x02; // super.type = VOLT_RAIL (0x02 accepted by PMU 0x25c82)
                       // Five u16 VFE equation indices (+0x06..+0x0f), 0xffff = none.
@@ -1435,17 +1468,17 @@ pub fn write_volt_rail_logic_entry(
     le::set::u16(buf, 0x0c, equations.minimum);
     le::set::u16(buf, 0x0e, equations.margin);
     buf[0x10] = equations.leakage; // [obj + 0x09]
-    buf[0x11] = 0x00; // voltDevIdxDefault = 0 ([obj + 0x0b], looked up by VOLT_LOAD 0x24d34)
+    buf[0x11] = volt_dev_idx; // voltDevIdxDefault ([obj + 0x0b], looked up by VOLT_LOAD 0x24d34)
     buf[0x12] = 0xff; // voltDevIdxIpcVmin = INVALID ([obj + 0x0c])
     buf[0x13] = equations.dynamic; // [obj + 0x0a], 0xff = none
 
     // _nv060754rm (`0x9cebf4..0x9cec40`) + PMU `voltRailConstruct_0x25b92` (`0x25c1d`):
-    // +0x14 clkDomainsProgMask = 0, +0x18 voltDevMask = bit 0 (imported into [pRail+0x10]),
+    // +0x14 clkDomainsProgMask = 0, +0x18 voltDevMask,
     // +0x1c clkDomainsMask = 0, +0x20..+0x38 voltDeltauV[6] = 0.
-    le::set::u32(buf, 0x18, 0x0000_0001); // voltDevMask = bit 0
+    le::set::u32(buf, 0x18, 1u32 << volt_dev_idx);
     le::set::u32(buf, 0x38, boot_uv); // bootVoltageuV
-    buf[0x3c] = 0x01; // voltDomain = LOGIC
-    buf[0x3d] = 0x00; // voltDevIdx = 0
+    buf[0x3c] = volt_domain; // voltDomain: 0x01 = LOGIC, 0x02 = SRAM
+    buf[0x3d] = volt_dev_idx;
     buf[0x3e] = 0x00;
     // VOLT_RAIL_3X (_nv060752rm): +0x44/+0x48 masks = 0, +0x4c adcDevIdx = INVALID.
     le::set::u16(buf, 0x4c, 0xffff);
@@ -1469,6 +1502,27 @@ pub fn write_volt_policy_single_rail_entry(buf: &mut [u8; VOLT_POLICY_ENTRY_BYTE
     // stock divergence SD-292: single-rail policy type 1 instead of stock's multi-step type 4.
     buf[0x00] = 0x01; // super.type = VOLT_POLICY_TYPE_SINGLE_RAIL (_nv018080rm)
     buf[0x06] = rail_idx; // railIdx (_nv060721rm: 0x6(%r12), PMU 0x25f39: ld.b [r13 + 6])
+}
+
+/// Serializes GP10x `RM_PMU_VOLT_VOLT_POLICY_SPLIT_RAIL_MULTI_STEP_BOARDOBJ_SET` (`0x20` bytes,
+/// `_nv060722rm` + `_nv016626rm` `pmuDataInit`).
+pub fn write_volt_policy_split_rail_multi_step_entry(
+    buf: &mut [u8; VOLT_POLICY_ENTRY_BYTES],
+    master_rail_idx: u8,
+    slave_rail_idx: u8,
+    offset_delta_min_uv: i32,
+    offset_delta_max_uv: i32,
+    inter_switch_delay_us: u16,
+) {
+    le::idx::zero(buf);
+    buf[0x00] = 0x02; // super.type = VOLT_POLICY_TYPE_SPLIT_RAIL_MULTI_STEP
+    buf[0x06] = master_rail_idx;
+    buf[0x07] = slave_rail_idx;
+    le::set::u16(buf, 0x08, 0xffff); // deltaMinVfeEquIdx = INVALID
+    le::set::u16(buf, 0x0a, 0xffff); // deltaMaxVfeEquIdx = INVALID
+    le::set::u32(buf, 0x0c, offset_delta_min_uv as u32);
+    le::set::u32(buf, 0x10, offset_delta_max_uv as u32);
+    le::set::u16(buf, 0x14, inter_switch_delay_us);
 }
 
 /// Builds a `BOARDOBJ_GRP_CMD` RPC (`_nv012207rm`, `0x14` bytes) for any PMU unit
@@ -1578,6 +1632,33 @@ pub fn init_volt_set_voltage_rpc(
     rpc[0x18] = rail_idx;
     le::set::u32(rpc, 0x1c, clamped_uv);
     le::set::u32(rpc, 0x20, clamped_uv);
+}
+
+/// Initializes a `RM_PMU_RPC_ID_VOLT_VOLT_SET_VOLTAGE` RPC (`0xd8` bytes) targeting both
+/// `LOGIC` (rail 0) and `SRAM` (rail 1) in lockstep with strict safety clamping.
+pub fn init_volt_set_voltage_two_rails_rpc(
+    rpc: &mut [u8; RPC_SIZE_VOLT_SET_VOLTAGE],
+    logic_uv: u32,
+    sram_uv: u32,
+) {
+    le::idx::zero(rpc);
+    let clamped_logic = clamp_safe_volt_uv(logic_uv);
+    let clamped_sram = clamp_safe_volt_uv(sram_uv);
+    rpc[1] = UNIT_VOLT;
+    rpc[2] = FUNC_VOLT_SET_VOLTAGE;
+    rpc[0x10] = VOLT_CLIENT_PERF_CORE_VF_SEQ;
+    rpc[0x14] = 2;
+    rpc[0x18] = 0;
+    le::set::u32(rpc, 0x1c, clamped_logic);
+    le::set::u32(rpc, 0x20, clamped_logic);
+    rpc[0x30] = 1;
+    le::set::u32(rpc, 0x34, clamped_sram);
+    le::set::u32(rpc, 0x38, clamped_sram);
+    let mut i = 2usize;
+    while i < 8 {
+        rpc[0x18 + i * 0x18] = 0xff;
+        i += 1;
+    }
 }
 
 /// VBIOS `BIT 'P'` (`0x50`) Performance Table pointers parsed from a GPU's VBIOS ROM

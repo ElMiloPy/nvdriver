@@ -2160,17 +2160,23 @@ fn apply_gp104_p0_boost_if_eligible(
     pci: *mut core::ffi::c_void,
     chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     lease: &GpuLease,
+    gp104_live_pmu: &mut Option<crate::devinit_bringup::Gp104LivePmu>,
 ) -> Option<(nv_rs_core::gpu::gp104_p0_boost::Gp104P0Baseline, u16, u16)> {
     if chip != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
         return None;
     }
     // SAFETY: called under `ApiGuard` with a live `pci` handle.
     let vbios_pwm = unsafe { crate::rmapi_node::legacy_volt_pwm_config(pci) };
+    let pmu_volt_raised = match (vbios_pwm, gp104_live_pmu.as_mut()) {
+        (Some(vp), Some(pmu)) => pmu.try_raise_volt_uv(lease, vp, 950_000).is_some(),
+        _ => false,
+    };
     // SAFETY: called in sleepable worker context with a valid `GpuLease`.
     let mut guard = unsafe { lease.lock_register_io() }.ok()?;
-    let (baseline, out) = nv_rs_core::gpu::gp104_p0_boost::apply_gp104_p0_boost(
+    let (baseline, out) = nv_rs_core::gpu::gp104_p0_boost::apply_gp104_p0_boost_with_volt_raised(
         &mut guard,
         vbios_pwm,
+        pmu_volt_raised,
         // SAFETY: `nv_rs_os_busy_us` performs a bounded microsecond busy wait.
         |us| unsafe { nv_rs_os_busy_us(us) },
     )?;
@@ -2602,7 +2608,8 @@ unsafe fn run_legacy_runtime_body(
             #[cfg(nv_rs_edu_guest)]
             let gm107_gddr5_err: Option<i32> = None;
             #[cfg(not(nv_rs_edu_guest))]
-            let mut gp104_p0_state = apply_gp104_p0_boost_if_eligible(pci, profile.id, lease);
+            let mut gp104_p0_state =
+                apply_gp104_p0_boost_if_eligible(pci, profile.id, lease, gp104_live_pmu);
             if let Some(err) = gm107_elcg_err.or(gm107_cg_err).or(gm107_gddr5_err) {
                 park_err = Some(err);
             } else {
@@ -2626,7 +2633,12 @@ unsafe fn run_legacy_runtime_body(
                 );
             }
             #[cfg(not(nv_rs_edu_guest))]
-            restore_gp104_p0_if_active(lease, gp104_p0_state);
+            {
+                restore_gp104_p0_if_active(lease, gp104_p0_state);
+                if let Some(pmu) = gp104_live_pmu.as_mut() {
+                    pmu.restore_boot_volt(lease);
+                }
+            }
             #[cfg(not(nv_rs_edu_guest))]
             if let Some((snap, slot_idx)) = gm107_gddr5_saved {
                 if let Err(err) = restore_gm107_gddr5_timings(pci, lease, &snap, slot_idx) {

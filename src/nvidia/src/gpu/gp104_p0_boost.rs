@@ -24,10 +24,12 @@ use crate::rmapi::nvml_ctrl::VbiosVoltPwmV50;
 const MIN_VALID_NDIV: u16 = 16;
 const MAX_VALID_NDIV: u16 = 200;
 
-/// Raised-voltage (`>= 1.00 V`) P0 NAFLL targets (`12.65625 MHz` per NDIV).
+/// Raised-voltage (`>= 0.925 V`) P0 NAFLL targets (`12.65625 MHz` per NDIV).
+/// Keep `XBAR` and `SYS` at `116` (~1468.1 MHz): higher values (`136` / 1721 MHz)
+/// broke PMU I2C telemetry on GP104M (`50490002`).
 pub const P0_RAISED_GPC_NDIV: u16 = 140; // ~1771.9 MHz
-pub const P0_RAISED_XBAR_NDIV: u16 = 132; // ~1670.6 MHz
-pub const P0_RAISED_SYS_NDIV: u16 = 132; // ~1670.6 MHz
+pub const P0_RAISED_XBAR_NDIV: u16 = 116; // ~1468.1 MHz
+pub const P0_RAISED_SYS_NDIV: u16 = 116; // ~1468.1 MHz
 
 /// PRIV-locked boot-voltage (`~830 mV`) conservative P0 NAFLL targets.
 pub const P0_BOOT_VOLT_GPC_NDIV: u16 = 116; // ~1468.1 MHz
@@ -44,7 +46,7 @@ pub const TEMP_HOT_ENTER_C: u32 = 84;
 
 const TARGET_VOLT_UV: u32 = 1_025_000;
 const MAX_VOLT_UV: u32 = 1_050_000;
-const MIN_RAISED_VOLT_UV: u32 = 1_000_000;
+const MIN_RAISED_VOLT_UV: u32 = 925_000;
 const RAMP_STEP_NDIV: u16 = 8;
 const RAMP_DELAY_US: u32 = 500;
 const VR_SETTLE_US: u32 = 2_000;
@@ -114,6 +116,18 @@ fn ramp_domain<R: RegisterIo>(
 pub fn apply_gp104_p0_boost<R: RegisterIo>(
     io: &mut R,
     vbios_pwm: Option<VbiosVoltPwmV50>,
+    delay_us: impl FnMut(u32),
+) -> Option<(Gp104P0Baseline, Gp104P0Outcome)> {
+    apply_gp104_p0_boost_with_volt_raised(io, vbios_pwm, false, delay_us)
+}
+
+/// Same as [`apply_gp104_p0_boost`], but when `pmu_volt_raised` is true the caller has
+/// already raised and verified both `LOGIC` and `SRAM` rails through the PMU, so direct
+/// `VID0_PWM_1` programming is skipped and raised P0 targets are unlocked immediately.
+pub fn apply_gp104_p0_boost_with_volt_raised<R: RegisterIo>(
+    io: &mut R,
+    vbios_pwm: Option<VbiosVoltPwmV50>,
+    pmu_volt_raised: bool,
     mut delay_us: impl FnMut(u32),
 ) -> Option<(Gp104P0Baseline, Gp104P0Outcome)> {
     let pwm_0 = io.read32(VID0_PWM_0).ok()?;
@@ -147,10 +161,11 @@ pub fn apply_gp104_p0_boost<R: RegisterIo>(
         sys_req,
     };
 
-    let mut volt_raised = false;
+    let mut volt_raised = pmu_volt_raised;
     let period = pwm_0 & 0xfff;
     let cur_duty = pwm_1 & 0xfff;
-    if let Some(vp) = vbios_pwm
+    if !pmu_volt_raised
+        && let Some(vp) = vbios_pwm
         && period >= 32
         && vp.offset_scale_uv != 0
         && vp.base_uv >= 0
