@@ -104,15 +104,17 @@ along the way. Host identifiers redacted.
 
 ## GeForce GTX 1080 Mobile (GP104M, `10de:1be0`, 2× 8 GiB), Debian 13 — [full report](FIELD-REPORT-gtx-1080-mobile-gp104m.md)
 
-Development branch `gp104m-gtx1080-mobile` (rebased on `upstream/master` `665d159f`, tested at `fa83adbb`) on
+Development branch `gp104m-gtx1080-mobile` (rebased on `upstream/master` `665d159f`, tested at `4dbb4023`) on
 bare-metal Debian 13 (`7.3.4+deb13-amd64`) with `580.196.11` userspace. Standalone `nvidia_rs_modeset` +
 `nvidia_rs_drm` drives EVO (`0x987d`) GNOME Wayland at `3840×2160@60Hz` on `HDMI-A-1` (`SD-4962` software
 cursor), with CUDA, OpenGL ES 3.2, Vulkan, and H.264 NVDEC/NVENC working alongside the live desktop (0 Xids).
 Paired CUDA Driver API benchmarks vs. proprietary `580.196.11` show `100%` VRAM match (`8,107 MiB`),
 `99.8%` PCIe Gen 3 H2D/D2H parity (`6.47 / 6.58` vs. `6.48 / 6.59 GB/s`), `~100%` launch submit/sync parity
-(`1.64–1.69 µs`), and `6.80–6.84 TFLOPS` FP32 FMA (`78.7%` of stock at safe boot-voltage `1468 MHz` P0,
-`SD-4963`). Remaining gaps: GDDR5X `405 -> 5005 MHz` MCLK, PRIV-locked `VID0_PWM_1` (`706 / 693 mV` decoded via
-Voltage 3.x), and `power.draw: [N/A]` (firmware-locked WPR1 `ExistingWpr::ForeignLocked`, stage `0x14`).
+(`1.68–1.69 µs`), `6.80 TFLOPS` FP32 FMA (`78.7%` of stock at safe boot-voltage `1468 MHz` P0, `SD-4963`),
+exact Voltage 3.x `hwmon` rail readout (`706 / 693 mV`), and live INA3221 `power.draw` (`46.94 / 46.78 W` idle,
+`85.68 W` peak load on GPU 1) via `Gp104LivePmu` reuse. Remaining gaps: GDDR5X `405 -> 5005 MHz` MCLK and
+split-rail Boost 3.0 voltage scaling above `1468 MHz` (`VID1_PWM_0/1` `0x20348/0x2034c` also sits at
+`0x00a0/0x0041` / `0x003f`; raising `VID0` alone triggers `NV_PGRAPH_EXCEPTION_GPC`).
 
 ## GeForce RTX 4070 Ti SUPER (AD102, `10de:2689`, 16 GiB), Fedora 43 — [full report](FIELD-REPORT-rtx-4070-ti-super-ad102-fedora.md)
 
