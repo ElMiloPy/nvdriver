@@ -401,6 +401,8 @@ pub trait Engine {
     /// path on `gpu`. `false` keeps the legacy `0x20801210` answer.
     fn uses_pascal_runtime_ramfc(&self, _gpu: u32) -> bool {
         false
+    }
+
     /// Pre-Volta `OBJFIFO + 0x458` (`_nv028000rm`): value for `RAMFC + 0x9c`
     /// (`NV_RAMFC_FORMATS`, `0x100` = `PB_FERMI1` on Maxwell/Pascal; `None` on Volta+).
     fn ramfc_formats_word(&mut self, _gpu: u32) -> Option<u32> {
@@ -11372,6 +11374,7 @@ mod unit_tests {
             table.group(client, group).unwrap().schedule_pending,
             SchedulePending::None
         );
+    }
 
     #[test]
     fn ramfc_formats_word_defaults_to_none() {
