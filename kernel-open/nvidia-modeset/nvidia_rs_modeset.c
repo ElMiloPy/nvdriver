@@ -5320,9 +5320,12 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					}
 				}
 
-				if (!bar1_ok) {
-					/* Non-ReBAR GPU (e.g. 256 MiB BAR1): allocation landed above BAR1
-					 * or dynamic BAR1 window is full; free and fall through. */
+				if (!bar1_ok && !block_linear) {
+					/* Non-ReBAR GPU (e.g. 256 MiB BAR1): linear CPU-mappable
+					 * allocation landed above BAR1 or dynamic BAR1 window is
+					 * full; free and fall through. GPU-rendered block_linear
+					 * surfaces (Wayland/EGL/GBM) use rm_mem_handle + vram_offset
+					 * for EVO scanout and do not require a CPU BAR1 mapping. */
 					if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem))
 						ida_free(&dev->fb_slot_ida, slot);
 				} else {
